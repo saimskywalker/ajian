@@ -1,0 +1,151 @@
+//! Restoring found items to real files.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use ajian_core::restore::{dest_holds_source, restore};
+use ajian_core::{Error, Flow, ScanOptions, scan};
+use ajian_io::MemSource;
+use ajian_model::{Extent, FoundItem, Origin, Provenance, Sourced, State};
+
+/// A folder of its own for one test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("ajian-core-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+fn item(size: u64, extents: Vec<Extent>) -> FoundItem {
+    FoundItem::new(size, extents, Origin::Filesystem, State::Deleted)
+}
+
+#[test]
+fn restores_a_fragmented_file_byte_for_byte() {
+    let dir = TempDir::new("fragmented");
+    let data = pattern(3 << 20);
+    let source = MemSource::new(data.clone());
+    // Two fragments in reverse order; the last one is longer than needed.
+    let found = item(
+        1_500_000,
+        vec![Extent::new(2 << 20, 1 << 20), Extent::new(4096, 1 << 20)],
+    );
+    let dest = dir.0.join("a").join("b").join("file.bin");
+
+    assert_eq!(restore(&source, &found, &dest).unwrap(), 1_500_000);
+
+    let mut expected = data[2 << 20..3 << 20].to_vec();
+    expected.extend_from_slice(&data[4096..4096 + (1_500_000 - (1 << 20))]);
+    assert_eq!(fs::read(&dest).unwrap(), expected);
+}
+
+#[test]
+fn keeps_the_modification_time() {
+    let dir = TempDir::new("mtime");
+    let source = MemSource::new(pattern(4096));
+    let mut found = item(100, vec![Extent::new(0, 100)]);
+    found.modified = Some(Sourced::new(1_700_000_000, Provenance::Filesystem));
+    let dest = dir.0.join("dated.bin");
+
+    restore(&source, &found, &dest).unwrap();
+
+    let modified = fs::metadata(&dest).unwrap().modified().unwrap();
+    assert_eq!(
+        modified,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+}
+
+#[test]
+fn never_overwrites() {
+    let dir = TempDir::new("overwrite");
+    let source = MemSource::new(pattern(4096));
+    let dest = dir.0.join("kept.bin");
+    fs::write(&dest, b"mine").unwrap();
+
+    let error = restore(&source, &item(10, vec![Extent::new(0, 10)]), &dest).unwrap_err();
+
+    assert!(matches!(error, Error::Write { .. }));
+    assert_eq!(fs::read(&dest).unwrap(), b"mine");
+}
+
+#[test]
+fn extents_outside_the_source_are_refused_and_leave_no_file() {
+    let dir = TempDir::new("outside");
+    let source = MemSource::new(pattern(4096));
+    for found in [
+        item(100, vec![Extent::new(4090, 100)]),
+        item(100, vec![Extent::new(u64::MAX - 5, 100)]),
+        item(100, vec![Extent::new(0, 50)]),
+        item(100, vec![]),
+    ] {
+        let dest = dir.0.join("bad.bin");
+        assert!(matches!(
+            restore(&source, &found, &dest).unwrap_err(),
+            Error::BadExtents
+        ));
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn an_empty_file_is_restored_empty() {
+    let dir = TempDir::new("empty");
+    let source = MemSource::new(pattern(16));
+    let dest = dir.0.join("empty.txt");
+    assert_eq!(restore(&source, &item(0, vec![]), &dest).unwrap(), 0);
+    assert_eq!(fs::read(&dest).unwrap(), b"");
+}
+
+#[test]
+fn a_destination_that_holds_the_source_is_recognised() {
+    let dir = TempDir::new("holds");
+    let image = dir.0.join("images").join("card.img");
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    fs::write(&image, b"x").unwrap();
+    let elsewhere = dir.0.join("out");
+    fs::create_dir_all(&elsewhere).unwrap();
+
+    assert!(dest_holds_source(&image, &dir.0));
+    assert!(dest_holds_source(&image, image.parent().unwrap()));
+    assert!(!dest_holds_source(&image, &elsewhere));
+}
+
+#[test]
+fn a_source_without_a_filesystem_scans_to_nothing() {
+    let source = MemSource::new(vec![0u8; 1 << 16]);
+    let mut seen = 0;
+    let summary = scan(
+        &source,
+        ScanOptions::default(),
+        &mut |_| Flow::Continue,
+        &mut |_| seen += 1,
+    )
+    .unwrap();
+    assert_eq!(summary.deep.unwrap().bytes_scanned, 1 << 16);
+    assert_eq!((summary.items, seen), (0, 0));
+    assert!(summary.volume.is_none());
+}

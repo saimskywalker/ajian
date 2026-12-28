@@ -1,0 +1,28 @@
+# Rust
+/engine/target/
+/target/
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+**/build/
+app.*.symbols
+app.*.map.json
+
+# Benchmark data: downloaded datasets and generated images are never committed
+/bench/data/
+/bench/out/
+*.img
+*.dd
+*.E01
+*.vhd
+*.vhdx
+*.dmg
+
+# Editors and OS
+.idea/
+.vscode/
+*.iml
+*.swp
+.DS_Store

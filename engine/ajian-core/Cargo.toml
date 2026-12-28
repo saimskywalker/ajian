@@ -1,0 +1,19 @@
+[package]
+name = "ajian-core"
+description = "The engine's pipeline: scan a source, restore what was found"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-carve = { path = "../ajian-carve" }
+ajian-formats = { path = "../ajian-formats" }
+ajian-fs = { path = "../ajian-fs" }
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+ajian-rebuild = { path = "../ajian-rebuild" }
+
+[lints]
+workspace = true

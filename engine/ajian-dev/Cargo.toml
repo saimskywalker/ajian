@@ -1,0 +1,16 @@
+[package]
+name = "ajian-dev"
+description = "Internal tool that drives the engine on image files. Never shipped"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-core = { path = "../ajian-core" }
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "ajian-carve"
+description = "Deep scan: find files in raw data by their structure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+ajian-formats = { path = "../ajian-formats" }
+
+[lints]
+workspace = true

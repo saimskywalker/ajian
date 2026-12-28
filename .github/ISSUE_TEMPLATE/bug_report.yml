@@ -1,0 +1,60 @@
+name: Bug report
+description: A file Ajian should have found or repaired, a crash, or something it did wrong
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never attach a real disk image or recovered files.** They contain private data. Describe the case, or reproduce it with the scenario generator in `bench/scenarios/`.
+        Security problems go through the Security tab, not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: 0.1.0, or a commit SHA from main
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 24H2 x64, macOS 26 Apple silicon
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Pancasona (recover)
+        - Rawa Rontek (repair)
+        - Lebur Saketi (erase)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source
+      description: Kind of medium, filesystem and how the files were lost
+      placeholder: SD card 64 GB, exFAT, from a GoPro, files deleted in the camera
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: From Settings, "Copy diagnostic log". It contains no file contents or names.
+      render: text

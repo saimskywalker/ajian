@@ -1,0 +1,879 @@
+{
+  "@@locale": "id",
+  "appName": "Ajian",
+  "close": "Tutup",
+  "cancel": "Batal",
+  "later": "Nanti saja",
+  "soon": "Segera",
+  "back": "Kembali",
+  "change": "Ganti",
+  "navNewScan": "Pindai baru",
+  "navSearch": "Cari",
+  "navSessions": "Sesi tersimpan",
+  "navGuide": "Panduan",
+  "navMain": "Navigasi utama",
+  "collapsePanel": "Ciutkan panel",
+  "expandPanel": "Buka panel",
+  "sectionDevices": "Perangkat",
+  "pancasonaSub": "Pulihkan file terhapus",
+  "rawaRontekSub": "Perbaiki foto dan video",
+  "leburSaketiSub": "Hapus permanen",
+  "simulatedNote": "Data contoh, bukan disk Anda",
+  "settings": "Pengaturan",
+  "noDevices": "Belum ada perangkat terhubung",
+  "sourceSdCard": "Kartu SD",
+  "sourceFlashDrive": "Flashdisk",
+  "sourceExternal": "HDD eksternal",
+  "sourceInternal": "PC ini ({label})",
+  "@sourceInternal": {
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "sourceImage": "Disk image",
+  "refSdCard": "kartu SD ini",
+  "refFlashDrive": "flashdisk ini",
+  "refExternal": "HDD ini",
+  "refInternal": "drive {label}",
+  "@refInternal": {
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "refImage": "file image ini",
+  "mediumFlash": "Flash",
+  "mediumHdd": "HDD",
+  "mediumSsd": "SSD",
+  "mediumImage": "Image",
+  "trimOn": "TRIM aktif",
+  "chanceGood": "Peluang baik",
+  "chanceLow": "Peluang rendah, cari di snapshot dan Recycle Bin",
+  "chanceUnknown": "Peluang dinilai saat pindai",
+  "chanceLowExplain": "Peluang rendah: SSD ini sudah membersihkan sendiri file yang dihapus.",
+  "homeGreeting": "Apa yang ingin kita pulihkan?",
+  "homeWhere": "Di mana file itu sebelumnya tersimpan?",
+  "openImage": "Buka disk image",
+  "allFileTypes": "Semua jenis file",
+  "kindsCount": "{count} jenis file",
+  "@kindsCount": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "fileTypesMenu": "Jenis file yang dicari",
+  "deepScan": "Pindai menyeluruh",
+  "startScan": "Mulai pindai",
+  "readOnlyNote": "Ajian hanya membaca. Jangan simpan apa pun ke {name} sampai pemulihan selesai.",
+  "@readOnlyNote": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recentSessions": "Sesi terakhir",
+  "seeAll": "Lihat semua",
+  "homeNoDrives": "Belum ada drive yang terhubung. Colokkan kartu atau drive, atau buka disk image.",
+  "sessionSummary": "{count} file · {intact} utuh",
+  "@sessionSummary": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "intact": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionSummaryPhotos": "{count} foto · {intact} utuh",
+  "@sessionSummaryPhotos": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "intact": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionSummaryVideos": "{count} video · {intact} utuh",
+  "@sessionSummaryVideos": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "intact": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionSummaryDocs": "{count} dokumen · {intact} utuh",
+  "@sessionSummaryDocs": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "intact": {
+        "type": "String"
+      }
+    }
+  },
+  "kindPhoto": "Foto",
+  "kindVideo": "Video",
+  "kindDocument": "Dokumen",
+  "kindAudio": "Audio",
+  "kindArchive": "Arsip",
+  "kindOther": "Lainnya",
+  "afterV1": "setelah versi 1",
+  "scanTitle": "Memindai {name}",
+  "@scanTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "scanPausedTitle": "Pindai dijeda",
+  "scanDoneTitle": "Pindai selesai",
+  "scanStoppedTitle": "Pindai dihentikan",
+  "stageFilesystem": "Membaca daftar file yang masih tercatat",
+  "stageDeep": "Mencari file di seluruh permukaan disk",
+  "stageHealth": "Mengecek apakah file bisa dibuka",
+  "stageDone": "Semua sudah dicek",
+  "scanBytes": "{done} dari {total}",
+  "@scanBytes": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "scanRemaining": "sekitar {time} lagi",
+  "@scanRemaining": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "scanFound": "{count} file ditemukan",
+  "@scanFound": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "scanChecked": "{count} sudah dicek",
+  "@scanChecked": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "scanProgressLabel": "Kemajuan pindai",
+  "pause": "Jeda",
+  "resume": "Lanjutkan",
+  "stop": "Hentikan",
+  "viewResultsNow": "Lihat hasil sekarang",
+  "viewResults": "Lihat hasil",
+  "scanReadOnly": "Ajian hanya membaca {name}.",
+  "@scanReadOnly": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "scanLatest": "Baru ditemukan",
+  "noActiveScan": "Belum ada pindai yang berjalan.",
+  "crumbPancasona": "Pancasona · Sesi tersimpan",
+  "resultsMetaDone": "{model} · selesai {when} · {count} file ditemukan",
+  "@resultsMetaDone": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      },
+      "when": {
+        "type": "String"
+      },
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "resultsMetaRunning": "{model} · masih memindai · {count} file ditemukan sejauh ini",
+  "@resultsMetaRunning": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      },
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "rescan": "Pindai ulang",
+  "filterByHealth": "Saring menurut kesehatan",
+  "badgeIntact": "Utuh",
+  "badgePartial": "Sebagian",
+  "badgeRepairable": "Bisa diperbaiki",
+  "badgeBroken": "Rusak",
+  "badgeUnchecked": "Belum dicek",
+  "searchHint": "Cari nama file atau folder",
+  "filterKind": "Jenis: {value}",
+  "@filterKind": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "filterState": "Status: {value}",
+  "@filterState": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "stateAll": "semua",
+  "stateDeleted": "terhapus",
+  "stateExisting": "masih ada",
+  "deletedDateUnrecorded": "Tanggal hapus: tidak tercatat di {fs}",
+  "@deletedDateUnrecorded": {
+    "placeholders": {
+      "fs": {
+        "type": "String"
+      }
+    }
+  },
+  "deletedDateUnrecordedTip": "{fs} tidak mencatat kapan file dihapus",
+  "@deletedDateUnrecordedTip": {
+    "placeholders": {
+      "fs": {
+        "type": "String"
+      }
+    }
+  },
+  "sortBy": "Urutkan: {value}",
+  "@sortBy": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "sortFound": "urutan ditemukan",
+  "sortName": "nama",
+  "sortDate": "tanggal",
+  "sortSize": "ukuran",
+  "sortHealth": "kesehatan",
+  "sortReverse": "Balik urutan",
+  "viewGrid": "Tampilan kisi",
+  "viewList": "Tampilan daftar",
+  "foldersTitle": "Folder asli",
+  "timelineTitle": "Linimasa",
+  "allItems": "Semua",
+  "withoutFolder": "Tanpa folder",
+  "withoutFolderNote": "\"Tanpa folder\" berisi file yang ditemukan tanpa catatan folder. Nama dan tanggalnya diambil dari isi foto atau video.",
+  "collectionsTitle": "Koleksi",
+  "collectionEvent": "{date} · {photos} foto, {videos} video",
+  "@collectionEvent": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "photos": {
+        "type": "String"
+      },
+      "videos": {
+        "type": "String"
+      }
+    }
+  },
+  "collectionEventPhotos": "{date} · {photos} foto",
+  "@collectionEventPhotos": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      },
+      "photos": {
+        "type": "String"
+      }
+    }
+  },
+  "collectionCamera": "{camera} · {count} file",
+  "@collectionCamera": {
+    "placeholders": {
+      "camera": {
+        "type": "String"
+      },
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "collectionWhatsapp": "Media WhatsApp · {count}",
+  "@collectionWhatsapp": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "collectionScreenshots": "Screenshot · {count}",
+  "@collectionScreenshots": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "collectionDocuments": "Dokumen · {count}",
+  "@collectionDocuments": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "resultsAnnounce": "{count} file ditampilkan",
+  "@resultsAnnounce": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "emptyNothing": "Belum ada file yang ditemukan.",
+  "emptyFilter": "Tidak ada file yang cocok dengan saringan ini.",
+  "clearFilters": "Hapus saringan",
+  "noNamePhoto": "Foto tanpa nama",
+  "noNameVideo": "Video tanpa nama",
+  "noNameFile": "File tanpa nama",
+  "provFilesystemCard": "dari kartu",
+  "provFilesystem": "dari disk",
+  "provJournal": "dari jurnal",
+  "provRecycleBin": "dari Recycle Bin",
+  "provContentPhoto": "dari foto",
+  "provContentVideo": "dari video",
+  "provContentFile": "dari isi file",
+  "provDerived": "nama dibuat",
+  "provUnrecorded": "tidak tercatat",
+  "selectItem": "Pilih {name} untuk dipulihkan",
+  "@selectItem": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "previewTip": "Klik untuk pratinjau",
+  "badgePartialPhoto": "Sebagian · {percent}% gambar",
+  "@badgePartialPhoto": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "badgePartialVideo": "Sebagian · {played} dari {total}",
+  "@badgePartialVideo": {
+    "placeholders": {
+      "played": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "badgeIntactVideo": "Utuh · {total}",
+  "@badgeIntactVideo": {
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "badgeRepairableIndex": "Bisa diperbaiki · indeks hilang",
+  "badgeRepairableFragmented": "Bisa diperbaiki · terfragmentasi",
+  "scanStillRunning": "Pindai masih berjalan: {percent}%. Hasil terus bertambah.",
+  "@scanStillRunning": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "openScan": "Lihat pindai",
+  "listName": "Nama",
+  "listFolder": "Folder",
+  "listDate": "Tanggal",
+  "listSize": "Ukuran",
+  "listHealth": "Kesehatan",
+  "closePreview": "Tutup pratinjau",
+  "cannotOpen": "Tidak bisa dibuka",
+  "damagedPart": "Bagian rusak, {percent}%",
+  "@damagedPart": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "notOpenableYet": "Belum bisa dibuka",
+  "playVideo": "Putar",
+  "stopPlaying": "Berhenti",
+  "playingAt": "Memutar {at}",
+  "@playingAt": {
+    "placeholders": {
+      "at": {
+        "type": "String"
+      }
+    }
+  },
+  "mockPlayback": "Contoh: mesin tiruan tidak memutar gambar bergerak.",
+  "trackFull": "Bisa diputar penuh",
+  "trackPartial": "Bisa diputar 0:00 sampai {played}",
+  "@trackPartial": {
+    "placeholders": {
+      "played": {
+        "type": "String"
+      }
+    }
+  },
+  "trackNotYet": "Belum bisa diputar",
+  "trackUnknownDuration": "Durasi asli belum diketahui",
+  "explainIntact": "Seluruh file sudah dibuka sampai akhir tanpa kesalahan. Hasil restore akan sama persis dengan yang Anda lihat.",
+  "explainPartial": "Bagian awal utuh. Setelah itu datanya sudah tertimpa file lain, jadi bagian itu tidak bisa kembali.",
+  "explainRepairable": "Data gambar dan suara masih ada, tapi indeks videonya hilang. Rawa Rontek bisa membangun indeks baru dari data itu.",
+  "explainRepairableFragmented": "Videonya tersimpan terpotong-potong. Rawa Rontek bisa menyusun potongannya kembali.",
+  "explainBroken": "Data utamanya sudah tertimpa. File ini tidak bisa dipulihkan, jadi tidak ikut dipilih.",
+  "explainUnchecked": "File ini belum selesai dicek. Lencananya muncul begitu pengecekan sampai ke sini.",
+  "carvedNote": "Ditemukan tanpa folder. Nama dibuat dari tanggal foto.",
+  "carvedNoName": "Ditemukan tanpa folder dan tanpa nama.",
+  "rowFolder": "Folder asli",
+  "rowTaken": "Diambil",
+  "rowRecorded": "Direkam",
+  "rowModified": "Diubah",
+  "rowDevice": "Perangkat",
+  "rowSize": "Ukuran",
+  "rowResolution": "Resolusi",
+  "rowDeleted": "Tanggal hapus",
+  "rowChecked": "Dicek",
+  "rowFound": "Ditemukan",
+  "deletedUnrecorded": "Tidak tercatat",
+  "checkedFull": "Sampai akhir",
+  "checkedFullSrc": "semua bagian dibuka",
+  "checkedStructure": "Strukturnya saja",
+  "checkedNone": "Belum",
+  "originFilesystem": "Dari daftar file disk",
+  "originCarved": "Dari data mentah",
+  "extentsGuess": "letak data diperkirakan",
+  "restoreThisFile": "Pulihkan file ini",
+  "inPlan": "Sudah masuk rencana",
+  "repairWithRawaRontek": "Perbaiki dengan Rawa Rontek",
+  "planTitle": "Rencana pemulihan",
+  "planCount": "{count} file · {size}",
+  "@planCount": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "planAllIntact": "Semua utuh, sudah dicek sampai akhir",
+  "planMixed": "{intact} utuh, {partial} sebagian",
+  "@planMixed": {
+    "placeholders": {
+      "intact": {
+        "type": "String"
+      },
+      "partial": {
+        "type": "String"
+      }
+    }
+  },
+  "planEstimate": "Perkiraan ±{time}",
+  "@planEstimate": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "planEmpty": "Belum ada file yang dipilih. File utuh dipilih otomatis begitu selesai dicek.",
+  "saveTo": "Simpan ke",
+  "noDestination": "Belum dipilih",
+  "chooseFolder": "Pilih folder",
+  "sourceNotAllowed": "{name} sumber tidak bisa dipilih sebagai tujuan.",
+  "@sourceNotAllowed": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "destinationIsSource": "Simpan ke disk lain, bukan {name}.",
+  "@destinationIsSource": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "layoutTitle": "Susunan di dalam folder",
+  "layoutOriginal": "Seperti folder aslinya",
+  "layoutOriginalDesc": "Disarankan. File tanpa folder dikelompokkan per jenis dan bulan.",
+  "layoutByKind": "Per jenis dan tanggal",
+  "layoutByKindDesc": "Foto/2024-08, Video/2024-08, Dokumen/...",
+  "layoutFlat": "Satu folder saja",
+  "layoutFlatDesc": "Semua file berdampingan, nama ganda diberi nomor.",
+  "includePartial": "Simpan juga {count} file \"Sebagian\" ke folder _Sebagian",
+  "@includePartial": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "restoreCountSize": "Pulihkan {count} file ({size})",
+  "@restoreCountSize": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "chooseDestinationFirst": "Pilih folder tujuan dulu.",
+  "restoringTitle": "Memulihkan file",
+  "restoreProgress": "{done} dari {total} file · {bytes}",
+  "@restoreProgress": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      },
+      "bytes": {
+        "type": "String"
+      }
+    }
+  },
+  "restoreCurrent": "Menyimpan {name}",
+  "@restoreCurrent": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "restoreNote": "Setiap file dibaca ulang setelah ditulis.",
+  "restoreProgressLabel": "Kemajuan pemulihan",
+  "doneTitle": "Selesai",
+  "doneSaved": "{count} file tersimpan ({size})",
+  "@doneSaved": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "doneVerified": "{count} sudah dibaca ulang dan cocok dengan aslinya.",
+  "@doneVerified": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "doneFolder": "Disimpan di",
+  "skippedTitle": "Yang tidak ikut disimpan",
+  "skipPartial": "{count} file \"Sebagian\" tidak diminta",
+  "@skipPartial": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "skipFailed": "{count} file gagal ditulis",
+  "@skipFailed": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "openFolder": "Buka folder",
+  "backToResults": "Kembali ke hasil",
+  "simulatedWrite": "Contoh: mesin tiruan tidak menulis file apa pun.",
+  "noRestore": "Belum ada pemulihan yang berjalan.",
+  "reportTitle": "Laporkan masalah",
+  "reportIntro": "Laporan ini membantu kami mencari penyebabnya. Tidak ada nama atau isi file Anda yang ikut.",
+  "reportCode": "Kode: {code}",
+  "@reportCode": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "reportSentence": "Ajian tidak mencatat kesalahan. Laporan ini dibuat atas permintaan Anda.",
+  "reportIncludes": "Yang akan disimpan",
+  "reportItemVersion": "Versi Ajian dan sistem operasi",
+  "reportItemSession": "Jenis dan ukuran drive yang dipindai, dan jumlah file yang ditemukan",
+  "reportItemNote": "Catatan Anda di bawah ini",
+  "reportNoteLabel": "Catatan (opsional)",
+  "reportNoteHint": "Apa yang Anda lakukan sebelum masalah muncul?",
+  "reportOffline": "Pengiriman belum tersambung di versi ini, jadi laporan disimpan ke file.",
+  "reportSave": "Simpan laporan",
+  "reportSaved": "Laporan {id} tersimpan di:",
+  "@reportSaved": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "reportFailed": "Laporan tidak bisa disimpan: {error}",
+  "@reportFailed": {
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsTitle": "Pengaturan",
+  "language": "Bahasa",
+  "languageId": "Bahasa Indonesia",
+  "languageEn": "English",
+  "theme": "Tema",
+  "themeLight": "Terang",
+  "themeDark": "Gelap",
+  "expertMode": "Mode ahli",
+  "expertModeDesc": "Saringan sebagai teks dan rincian teknis.",
+  "updateCheck": "Cek pembaruan",
+  "usageStats": "Statistik penggunaan",
+  "offByDefault": "Mati secara bawaan.",
+  "notInThisBuild": "Belum tersedia di versi ini",
+  "help": "Bantuan",
+  "reportDesc": "Simpan laporan diagnostik untuk dikirim ke kami.",
+  "rrSubtitle": "Perbaiki satu video yang tidak bisa diputar.",
+  "rrDrop": "Letakkan video di sini",
+  "rrDropHint": "MP4 atau MOV. Ajian hanya membaca file itu; hasil perbaikan disimpan sebagai file baru.",
+  "rrChoose": "Pilih video",
+  "rrReference": "Video pembanding (opsional)",
+  "rrReferenceHint": "Video sehat dari kamera atau HP yang sama membantu Ajian mengenali formatnya.",
+  "rrChooseReference": "Pilih video pembanding",
+  "rrStart": "Perbaiki",
+  "rrStageReading": "Membaca data video",
+  "rrStageRebuilding": "Membangun indeks baru",
+  "rrStageChecking": "Mengecek hasilnya sampai akhir",
+  "rrProgressLabel": "Kemajuan perbaikan",
+  "rrBefore": "Sebelum",
+  "rrAfter": "Sesudah",
+  "rrBeforeText": "Tidak bisa diputar",
+  "rrAfterText": "Bisa diputar {played} dari {total}",
+  "@rrAfterText": {
+    "placeholders": {
+      "played": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "rrUnsupported": "Hanya MP4 dan MOV yang bisa diperbaiki di versi 1.",
+  "rrAnother": "Perbaiki video lain",
+  "rrFailed": "Video ini tidak bisa diperbaiki.",
+  "lsSoon": "Segera hadir",
+  "lsBody": "Lebur Saketi menghapus file, ruang kosong atau seluruh drive sampai tidak bisa dipulihkan lagi, dengan cara yang tepat untuk tiap jenis media, lalu membuktikannya dengan pindai pemulihan.",
+  "lsPoint1": "Hapus file, ruang kosong, atau seluruh drive",
+  "lsPoint2": "Cara yang sesuai untuk HDD, SSD dan flash",
+  "lsPoint3": "Sertifikat penghapusan setelah diverifikasi",
+  "lsVersion": "Hadir di versi 2.",
+  "sessionsIntro": "Buka lagi hasil pindai tanpa memindai ulang disknya.",
+  "sessionFinished": "selesai {when}",
+  "@sessionFinished": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionRunning": "masih memindai",
+  "sessionStopped": "dihentikan {when}",
+  "@sessionStopped": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionPaused": "dijeda",
+  "openSession": "Buka {name}",
+  "@openSession": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "guide1Title": "Ajian hanya membaca",
+  "guide1Body": "Ajian tidak pernah menulis ke kartu atau drive yang dipindai. Jangan simpan apa pun ke sana sampai pemulihan selesai.",
+  "guide2Title": "Simpan ke disk lain",
+  "guide2Body": "File yang dipulihkan disimpan ke disk lain, supaya data yang belum dipulihkan tidak tertimpa.",
+  "logoLabel": "Logo Ajian: gunungan pixel",
+  "devBuild": "Versi pengembangan",
+  "devBuildNote": "Gratis dan open source, tanpa batas pemulihan. Aplikasi ini masih dikembangkan.",
+  "rrSoonBody": "Perbaikan foto dan video yang rusak sedang dikerjakan dan belum bisa dipakai di versi ini.",
+  "engineMissing": "Mesin pemulihan tidak ditemukan di aplikasi ini, jadi belum ada yang bisa dipindai. Pasang ulang Ajian.",
+  "imageChoiceTitle": "Buka file image",
+  "imageChoiceHint": "File image adalah salinan utuh sebuah kartu atau drive (.img, .dd, .iso, .bin, .dmg mentah). Foto, video dan dokumen biasa tidak bisa dibuka di sini. Bisa juga diseret ke kotak ini.",
+  "imageDropHere": "Lepaskan file image di sini",
+  "imageWrongType": "File itu bukan disk image yang dikenali. Pakai .img, .dd, .iso, .bin atau .dmg mentah.",
+  "imageOpenFailed": "File image tidak bisa dibuka: {reason}",
+  "@imageOpenFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "scanStartFailed": "Pindai tidak bisa dimulai: {reason}",
+  "@scanStartFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "drivesTitle": "Kartu dan drive eksternal",
+  "drivesRefresh": "Periksa lagi",
+  "drivesEmpty": "Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu tersimpan. Drive akan muncul di sini.",
+  "drivesLater": "Membaca drive secara langsung menyusul di Windows. Untuk sekarang, buka file image dari drive itu.",
+  "drivesWhyCopy": "Ajian hanya membaca: drive disalin dulu ke file image, lalu salinan itu yang dipindai, supaya kartu yang mulai rusak tidak dibebani lebih lama.",
+  "driveCopy": "Salin ke file image dulu",
+  "driveKindSd": "Kartu SD",
+  "driveKindUsb": "Flashdisk",
+  "driveKindExternal": "Drive eksternal",
+  "driveVolume": "volume {name}",
+  "@driveVolume": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "copyTitle": "Menyalin {name} ke file image",
+  "@copyTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "copyAsking": "Pilih folder di disk lain untuk menyimpan file image, lalu izinkan lewat jendela administrator macOS.",
+  "copyBytes": "{done} dari {total}",
+  "@copyBytes": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "copyProgressLabel": "Kemajuan penyalinan",
+  "copySameDrive": "Folder itu ada di drive yang akan disalin. Pilih folder di disk lain.",
+  "copyNoSpace": "Ruang kosong di sana {free}, sedangkan drive ini {need}. Pilih disk yang lebih lega.",
+  "@copyNoSpace": {
+    "placeholders": {
+      "free": {
+        "type": "String"
+      },
+      "need": {
+        "type": "String"
+      }
+    }
+  },
+  "copyNotAllowed": "Izin administrator dibatalkan atau ditolak, jadi drive tidak dibaca dan tidak ada yang disalin.",
+  "copyIncomplete": "Drive berhenti terbaca pada {done} dari {total}. Bagian yang sudah tersalin disimpan di {path} dan bisa dibuka sebagai file image.",
+  "@copyIncomplete": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      },
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "copyWriteFailed": "File image tidak bisa ditulis di folder itu.",
+  "copySystemSaid": "Kata sistem: {detail}",
+  "@copySystemSaid": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "includeExisting": "Sertakan file yang masih ada",
+  "includeExistingTip": "Secara bawaan hanya file terhapus yang ditampilkan dan dipilih, supaya yang tidak pernah hilang tidak ikut dipulihkan.",
+  "scanFailed": "Pindai berhenti karena galat: {reason}",
+  "@scanFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "restoreRefused": "Pemulihan ditolak, tidak ada yang ditulis: {reason}",
+  "@restoreRefused": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionImageMissing": "File image tidak ada lagi di {path}. Daftar file tetap bisa dilihat; untuk pratinjau dan pemulihan, kembalikan file image ke tempat itu.",
+  "@sessionImageMissing": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "sessionImageMissingShort": "File image tidak ditemukan",
+  "sessionsEmpty": "Belum ada sesi tersimpan. Sesi muncul di sini setelah pindai pertama.",
+  "imageChoiceLead": "Sudah punya salinan kartu atau drive?",
+  "drivesInternalLater": "Disk internal komputer ini belum didukung."
+}

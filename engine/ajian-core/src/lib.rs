@@ -1,0 +1,458 @@
+//! The engine's pipeline: scan a source, restore what was found.
+//!
+//! [`scan`] runs every stage that can find files on a source and reports
+//! them as they turn up: first what the filesystem still describes, then
+//! what the deep scan finds in free space. [`restore`] copies a found file to another disk and
+//! reads it back to prove the copy is what the source holds.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+use ajian_carve::{Carver, ExtentReader};
+pub use ajian_carve::{Flow, Progress, Stats as DeepStats};
+use ajian_formats::{Format, Measure};
+use ajian_fs::VolumeInfo;
+use ajian_io::ReadAt;
+use ajian_model::{Extent, FoundItem, Kind, Provenance, Sourced, State};
+
+mod names;
+pub mod restore;
+
+pub use names::Namer;
+
+/// The result type of this crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What can go wrong in a scan or a restore.
+#[derive(Debug)]
+pub enum Error {
+    /// The source could not be read.
+    Io(ajian_io::Error),
+    /// A filesystem on the source could not be read.
+    Fs(ajian_fs::Error),
+    /// The destination could not be written.
+    Write {
+        /// The file or folder that failed.
+        path: PathBuf,
+        /// What the system said.
+        error: std::io::Error,
+    },
+    /// The deep scan could not start.
+    Carve(ajian_carve::Error),
+    /// The item points outside the source or covers fewer bytes than its
+    /// size.
+    BadExtents,
+    /// The copy on the destination differs from the source.
+    VerifyFailed {
+        /// The file that differs.
+        path: PathBuf,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Fs(error) => write!(f, "{error}"),
+            Self::Carve(error) => write!(f, "{error}"),
+            Self::Write { path, error } => write!(f, "cannot write {}: {error}", path.display()),
+            Self::BadExtents => write!(f, "the file's location on the source is not valid"),
+            Self::VerifyFailed { path } => {
+                write!(
+                    f,
+                    "{} differs from the source after writing",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Fs(error) => Some(error),
+            Self::Carve(error) => Some(error),
+            Self::Write { error, .. } => Some(error),
+            Self::BadExtents | Self::VerifyFailed { .. } => None,
+        }
+    }
+}
+
+impl From<ajian_io::Error> for Error {
+    fn from(error: ajian_io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ajian_fs::Error> for Error {
+    fn from(error: ajian_fs::Error) -> Self {
+        Self::Fs(error)
+    }
+}
+
+/// What a scan should do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Whether to search free space for files the filesystem has forgotten.
+    pub deep: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self { deep: true }
+    }
+}
+
+/// What a scan learned about the source as a whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    /// The filesystem found on the source, if any.
+    pub volume: Option<VolumeInfo>,
+    /// How many items were reported.
+    pub items: u64,
+    /// What the deep scan did, when it ran.
+    pub deep: Option<DeepStats>,
+}
+
+/// Scans `source` and reports every file found to `sink`.
+///
+/// The filesystem's files come first. A deleted file whose location the
+/// filesystem can only guess is checked against its own structure; when the
+/// guess does not hold, the deep scan gets the chance to find the file
+/// properly, and the name, folder and dates the filesystem knew are then
+/// given to what the deep scan found at the same place.
+///
+/// A filesystem that cannot be read is not an error for the scan: the
+/// source is then searched as raw data. `progress` reports the deep scan
+/// and can stop it.
+pub fn scan(
+    source: &dyn ReadAt,
+    options: ScanOptions,
+    progress: &mut dyn FnMut(Progress) -> Flow,
+    sink: &mut dyn FnMut(FoundItem),
+) -> Result<ScanSummary> {
+    let formats = ajian_formats::all();
+    let mut items = 0u64;
+    // Deleted files whose guessed location failed the structure check, by
+    // the offset they start at.
+    let mut doubtful: BTreeMap<u64, FoundItem> = BTreeMap::new();
+    let mut known_starts: Vec<u64> = Vec::new();
+    // Space that deleted files known for sure take, and videos in pieces
+    // that wait for the rebuild, with the size the filesystem gave them.
+    let mut claimed: Vec<Extent> = Vec::new();
+    let mut videos: Vec<(FoundItem, Option<u64>)> = Vec::new();
+
+    let mut from_filesystem = |mut item: FoundItem| {
+        if is_apple_double(&item) {
+            item.kind = Kind::Other;
+        }
+        let start = item.extents.first().map(|extent| extent.offset);
+        if let Some(start) = start
+            && options.deep
+            && item.state == State::Deleted
+            && !item.extents_certain
+            && !doubtful.contains_key(&start)
+            && !structure_holds(source, &item)
+        {
+            doubtful.insert(start, item);
+            return;
+        }
+        if let Some(start) = start
+            && item.size > 0
+        {
+            known_starts.push(start);
+        }
+        if item.state == State::Deleted && item.extents_certain {
+            claimed.extend(item.extents.iter().copied());
+        }
+        items = items.saturating_add(1);
+        sink(item);
+    };
+    let volume = match ajian_fs::scan(source, &mut from_filesystem) {
+        Ok(volume) => volume,
+        Err(ajian_fs::Error::Io(error)) => return Err(Error::Io(error)),
+        Err(ajian_fs::Error::Corrupt(_)) => None,
+    };
+
+    let mut deep = None;
+    if options.deep {
+        let (regions, block_size, data_offset) = match &volume {
+            Some(volume) => (
+                volume.unallocated.clone(),
+                volume.cluster_size.max(512),
+                volume.data_offset,
+            ),
+            None => (vec![Extent::new(0, source.size())], 512, 0),
+        };
+        let carver = Carver::new(
+            formats,
+            ajian_carve::Options {
+                block_size,
+                data_offset,
+                known_starts,
+                ..ajian_carve::Options::default()
+            },
+        );
+        let mut from_raw_data = |mut item: FoundItem| {
+            let start = item.extents.first().map(|extent| extent.offset);
+            let mut size_known = None;
+            match start.and_then(|start| doubtful.remove(&start)) {
+                Some(described) => {
+                    size_known = Some(described.size);
+                    item.name = described.name;
+                    item.folder = described.folder;
+                    item.modified = described.modified;
+                    item.created = described.created;
+                    item.deleted_at = described.deleted_at;
+                }
+                None => date_from_content(source, formats, &mut item),
+            }
+            if !item.extents_certain && is_video_container(&item) {
+                videos.push((item, size_known));
+                return;
+            }
+            if item.extents_certain {
+                claimed.extend(item.extents.iter().copied());
+            }
+            items = items.saturating_add(1);
+            sink(item);
+        };
+        let stats = carver
+            .scan(source, &regions, progress, &mut from_raw_data)
+            .map_err(Error::Carve)?;
+        deep = Some(stats);
+
+        // Videos the filesystem and the deep scan could only find cut off
+        // may lie in many pieces; their own index can put them back.
+        let leftovers: Vec<u64> = doubtful
+            .iter()
+            .filter(|(_, item)| is_video_container(item))
+            .map(|(start, _)| *start)
+            .collect();
+        for start in leftovers {
+            if let Some(item) = doubtful.remove(&start) {
+                let size = item.size;
+                videos.push((item, Some(size)));
+            }
+        }
+        if !videos.is_empty() && !stats.stopped {
+            let free = without(&regions, claimed);
+            rebuild_videos(source, &mut videos, &free, block_size, data_offset);
+        }
+        for (item, _) in videos {
+            items = items.saturating_add(1);
+            sink(item);
+        }
+    }
+
+    // What the deep scan could not improve on is still worth showing.
+    for item in doubtful.into_values() {
+        items = items.saturating_add(1);
+        sink(item);
+    }
+    Ok(ScanSummary {
+        volume,
+        items,
+        deep,
+    })
+}
+
+/// Whether the item is a `._name` file that macOS writes next to every file
+/// on a FAT or exFAT volume to keep its extended attributes. It carries the
+/// extension of the real file but holds no picture or video.
+fn is_apple_double(item: &FoundItem) -> bool {
+    item.name
+        .as_ref()
+        .is_some_and(|name| name.value.starts_with("._"))
+}
+
+/// Whether `item` is an MP4 or QuickTime video, by its format or, for a
+/// filesystem entry, by its name.
+fn is_video_container(item: &FoundItem) -> bool {
+    if is_apple_double(item) {
+        return false;
+    }
+    let extension = match &item.format {
+        Some(format) => format.as_str(),
+        None => item
+            .name
+            .as_ref()
+            .and_then(|name| name.value.rsplit_once('.'))
+            .map_or("", |(_, extension)| extension),
+    };
+    ["mp4", "mov", "m4v"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+}
+
+/// Tries to put the videos back from the pieces they lie in, all together
+/// because recordings written at the same time share their clusters. A
+/// video takes the result only when its structure is whole and has the
+/// length its boxes give, which is also the size the filesystem knew.
+fn rebuild_videos(
+    source: &dyn ReadAt,
+    videos: &mut [(FoundItem, Option<u64>)],
+    free: &[Extent],
+    cluster_size: u64,
+    data_offset: u64,
+) {
+    let Some(mp4) = ajian_formats::all()
+        .iter()
+        .find(|format| format.extension() == "mp4")
+    else {
+        return;
+    };
+    let starts: Vec<u64> = videos
+        .iter()
+        .map(|(item, _)| {
+            item.extents
+                .first()
+                .map_or(u64::MAX, |extent| extent.offset)
+        })
+        .collect();
+    let limits = ajian_rebuild::Limits::default();
+    let rebuilt =
+        ajian_rebuild::rebuild_mp4(source, &starts, cluster_size, data_offset, free, &limits);
+    for ((item, size_known), rebuilt) in videos.iter_mut().zip(rebuilt) {
+        let Some(rebuilt) = rebuilt.filter(|r| size_known.is_none_or(|size| size == r.len)) else {
+            continue;
+        };
+        let reader = ExtentReader::new(source, &rebuilt.extents, rebuilt.len);
+        if mp4.measure(&reader, 0, rebuilt.len) == (Measure::Complete { len: rebuilt.len }) {
+            item.size = rebuilt.len;
+            item.extents = rebuilt.extents;
+        }
+    }
+}
+
+/// `regions` without the parts `taken` covers.
+fn without(regions: &[Extent], mut taken: Vec<Extent>) -> Vec<Extent> {
+    // Merged, so that the ends are in order as well.
+    taken.sort_unstable_by_key(|extent| extent.offset);
+    let mut merged: Vec<Extent> = Vec::with_capacity(taken.len());
+    for extent in taken {
+        let end = extent.end().unwrap_or(u64::MAX);
+        match merged.last_mut() {
+            Some(last) if extent.offset <= last.end().unwrap_or(u64::MAX) => {
+                last.len = last.len.max(end.saturating_sub(last.offset));
+            }
+            _ => merged.push(extent),
+        }
+    }
+    let taken = merged;
+    let mut out = Vec::new();
+    for region in regions {
+        let mut from = region.offset;
+        let end = region.end().unwrap_or(u64::MAX);
+        let first = taken.partition_point(|t| t.end().is_some_and(|e| e <= from));
+        for cut in taken.get(first..).unwrap_or_default() {
+            if cut.offset >= end {
+                break;
+            }
+            if cut.offset > from {
+                out.push(Extent::new(from, cut.offset.saturating_sub(from)));
+            }
+            from = from.max(cut.end().unwrap_or(u64::MAX));
+        }
+        if from < end {
+            out.push(Extent::new(from, end.saturating_sub(from)));
+        }
+    }
+    out
+}
+
+/// What a file's own structure says about it. Nothing is decoded: a
+/// picture whose structure is whole can still show wrong colours, which only
+/// the full check can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Structure {
+    /// The structure is whole from the first byte to the last.
+    Whole,
+    /// The file starts like a known format and then breaks off.
+    Cut,
+    /// No known format starts here, so there is nothing to check.
+    Unknown,
+}
+
+/// Follows the structure of `item` at the place the scan found it.
+#[must_use]
+pub fn structure(source: &dyn ReadAt, item: &FoundItem) -> Structure {
+    let reader = ExtentReader::new(source, &item.extents, item.size);
+    let mut verdict = Structure::Unknown;
+    for format in ajian_formats::all() {
+        if !starts_like(&reader, *format) {
+            continue;
+        }
+        if let Measure::Complete { len } = format.measure(&reader, 0, item.size)
+            && len <= item.size
+        {
+            return Structure::Whole;
+        }
+        verdict = Structure::Cut;
+    }
+    verdict
+}
+
+/// Whether the bytes at the item's guessed location form a whole file.
+///
+/// True as well when no known format starts there: then there is nothing to
+/// check the guess against, and the filesystem's word stands.
+fn structure_holds(source: &dyn ReadAt, item: &FoundItem) -> bool {
+    structure(source, item) != Structure::Cut
+}
+
+/// Whether one of the format's signatures is at the start of `reader`.
+fn starts_like(reader: &dyn ReadAt, format: &dyn Format) -> bool {
+    format.signatures().iter().any(|signature| {
+        let mut found = vec![0u8; signature.bytes.len()];
+        !signature.bytes.is_empty()
+            && reader.read_exact_at(signature.offset, &mut found).is_ok()
+            && found == signature.bytes
+    })
+}
+
+/// Gives a carved file the date it records about itself, so that it sorts
+/// and restores with the day the photo or video was taken.
+fn date_from_content(source: &dyn ReadAt, formats: &[&dyn Format], item: &mut FoundItem) {
+    let reader = ExtentReader::new(source, &item.extents, item.size);
+    // The recorded extension may be a more specific one (`docx` from a ZIP
+    // archive), so the format is found by how the file starts.
+    let Some(format) = formats.iter().find(|format| starts_like(&reader, **format)) else {
+        return;
+    };
+    if let Some(taken) = format.metadata(&reader, 0, item.size).taken {
+        item.modified = Some(Sourced::new(taken, Provenance::Content));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str) -> FoundItem {
+        let mut item = FoundItem::new(
+            4096,
+            vec![Extent::new(0, 4096)],
+            ajian_model::Origin::Filesystem,
+            State::Deleted,
+        );
+        item.name = Some(Sourced::new(name.to_owned(), Provenance::Filesystem));
+        item
+    }
+
+    #[test]
+    fn macos_metadata_files_are_recognised_by_name() {
+        assert!(is_apple_double(&named("._foto1.jpg")));
+        assert!(!is_apple_double(&named("foto1.jpg")));
+        assert!(!is_apple_double(&named("_oto1.jpg")));
+        assert!(!is_apple_double(&FoundItem::new(
+            0,
+            vec![],
+            ajian_model::Origin::Carved,
+            State::Deleted
+        )));
+    }
+}

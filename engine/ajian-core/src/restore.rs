@@ -1,0 +1,161 @@
+//! Copy a found file to another disk and prove the copy.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use ajian_io::ReadAt;
+use ajian_model::FoundItem;
+
+use crate::{Error, Result};
+
+/// How much is copied at a time.
+const CHUNK: usize = 1 << 20;
+
+/// Calls `visit` with the item's bytes in file order, in pieces of at most
+/// [`CHUNK`] bytes, and stops early when `visit` returns `false`.
+fn for_each_chunk(
+    source: &dyn ReadAt,
+    item: &FoundItem,
+    visit: &mut dyn FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
+    let mut buffer = vec![0u8; CHUNK];
+    let mut left = item.size;
+    for extent in &item.extents {
+        let mut offset = extent.offset;
+        let mut in_extent = extent.len.min(left);
+        while in_extent > 0 {
+            let want = usize::try_from(in_extent).map_or(CHUNK, |n| n.min(CHUNK));
+            let piece = buffer.get_mut(..want).ok_or(Error::BadExtents)?;
+            source.read_exact_at(offset, piece)?;
+            if !visit(piece)? {
+                return Ok(());
+            }
+            let step = u64::try_from(want).map_err(|_| Error::BadExtents)?;
+            offset = offset.checked_add(step).ok_or(Error::BadExtents)?;
+            in_extent = in_extent.saturating_sub(step);
+            left = left.saturating_sub(step);
+        }
+    }
+    if left > 0 {
+        return Err(Error::BadExtents);
+    }
+    Ok(())
+}
+
+/// Checks that the item's extents lie inside the source and cover its size.
+fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
+    let mut covered = 0u64;
+    for extent in &item.extents {
+        let end = extent.end().ok_or(Error::BadExtents)?;
+        if end > source.size() {
+            // The last extent may run past the file's end, but the bytes the
+            // file needs must exist.
+            let needed = item.size.saturating_sub(covered);
+            let available = source.size().saturating_sub(extent.offset);
+            if needed > available {
+                return Err(Error::BadExtents);
+            }
+        }
+        covered = covered.saturating_add(extent.len);
+    }
+    if covered < item.size {
+        return Err(Error::BadExtents);
+    }
+    Ok(())
+}
+
+/// Writes `item` to the new file `dest`, then reads the file back and
+/// compares it with the source. Returns the number of bytes written.
+///
+/// `dest` must not exist: a restore never overwrites. Missing parent folders
+/// are created. The file gets the item's modification time when it has one.
+/// When anything fails the incomplete file is removed.
+pub fn restore(source: &dyn ReadAt, item: &FoundItem, dest: &Path) -> Result<u64> {
+    check_extents(source, item)?;
+    let write_error = |error| Error::Write {
+        path: dest.to_path_buf(),
+        error,
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|error| Error::Write {
+            path: parent.to_path_buf(),
+            error,
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(write_error)?;
+    let outcome = write_and_verify(source, item, dest, &mut file);
+    drop(file);
+    if outcome.is_err() {
+        // Best effort: the error that matters is the one already in hand.
+        let _ = fs::remove_file(dest);
+    }
+    outcome
+}
+
+fn write_and_verify(
+    source: &dyn ReadAt,
+    item: &FoundItem,
+    dest: &Path,
+    file: &mut File,
+) -> Result<u64> {
+    let write_error = |error| Error::Write {
+        path: dest.to_path_buf(),
+        error,
+    };
+    for_each_chunk(source, item, &mut |piece| {
+        file.write_all(piece).map_err(write_error)?;
+        Ok(true)
+    })?;
+    file.sync_all().map_err(write_error)?;
+
+    let mut written = File::open(dest).map_err(write_error)?;
+    let mut copy = vec![0u8; CHUNK];
+    let mut same = true;
+    for_each_chunk(source, item, &mut |piece| {
+        let Some(part) = copy.get_mut(..piece.len()) else {
+            same = false;
+            return Ok(false);
+        };
+        match written.read_exact(part) {
+            Ok(()) => same = part == piece,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => same = false,
+            Err(error) => return Err(write_error(error)),
+        }
+        Ok(same)
+    })?;
+    let at_end = written.read(&mut [0u8; 1]).map_err(write_error)? == 0;
+    if !same || !at_end {
+        return Err(Error::VerifyFailed {
+            path: dest.to_path_buf(),
+        });
+    }
+
+    if let Some(modified) = &item.modified
+        && let Ok(seconds) = u64::try_from(modified.value)
+        && let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    {
+        // A date the destination cannot store is not a failed restore.
+        let _ = file.set_modified(time);
+    }
+    Ok(item.size)
+}
+
+/// Whether restoring into `dest` would write to the place being recovered:
+/// `source` is the image file or device, and `dest` the destination folder.
+///
+/// True when the source lies inside the destination folder. Whether the
+/// destination is on the same physical drive as a source device is checked
+/// by the caller, which knows the drives.
+#[must_use]
+pub fn dest_holds_source(source: &Path, dest: &Path) -> bool {
+    match (source.canonicalize(), dest.canonicalize()) {
+        (Ok(source), Ok(dest)) => source.starts_with(dest),
+        _ => false,
+    }
+}

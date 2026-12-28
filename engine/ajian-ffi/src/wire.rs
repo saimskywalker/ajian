@@ -1,0 +1,381 @@
+//! The JSON that crosses the library's boundary.
+
+use std::path::PathBuf;
+
+use ajian_model::{Kind, Origin, Provenance, Sourced, State};
+use ajian_session::{Health, KINDS, StoredItem, Tally};
+use serde::{Deserialize, Serialize};
+
+use crate::query::Query;
+
+/// One request, named by its `method`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub(crate) enum Request {
+    /// The size and name of an image file.
+    OpenImage {
+        path: PathBuf,
+    },
+    /// Starts a scan of `image` into the new session file `session`.
+    ScanStart {
+        image: PathBuf,
+        session: PathBuf,
+        #[serde(default = "yes")]
+        deep: bool,
+        /// The kinds to keep; empty keeps every kind.
+        #[serde(default)]
+        kinds: Vec<KindName>,
+    },
+    ScanPoll {
+        job: u64,
+    },
+    ScanPause {
+        job: u64,
+    },
+    ScanResume {
+        job: u64,
+    },
+    ScanStop {
+        job: u64,
+    },
+    /// What a session file scanned and how much it holds.
+    SessionInfo {
+        session: PathBuf,
+    },
+    Page {
+        session: PathBuf,
+        #[serde(default)]
+        query: Query,
+        offset: u64,
+        limit: u32,
+    },
+    Count {
+        session: PathBuf,
+        #[serde(default)]
+        query: Query,
+    },
+    Folders {
+        session: PathBuf,
+    },
+    Totals {
+        session: PathBuf,
+    },
+    Days {
+        session: PathBuf,
+    },
+    Item {
+        session: PathBuf,
+        id: i64,
+    },
+    /// The items with these numbers, in this order; unknown ones are left
+    /// out.
+    Items {
+        session: PathBuf,
+        ids: Vec<i64>,
+    },
+    /// Starts restoring the items `ids` of `session` into the folder `dest`.
+    RestoreStart {
+        image: PathBuf,
+        session: PathBuf,
+        ids: Vec<i64>,
+        dest: PathBuf,
+        /// A new folder to make inside `dest` for this restore.
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    RestorePoll {
+        job: u64,
+    },
+    RestoreCancel {
+        job: u64,
+    },
+    /// Forgets a job. A job that still runs is told to stop.
+    JobClose {
+        job: u64,
+    },
+}
+
+const fn yes() -> bool {
+    true
+}
+
+/// The request for the bytes of a picture.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PreviewRequest {
+    pub(crate) image: PathBuf,
+    pub(crate) session: PathBuf,
+    pub(crate) id: i64,
+    pub(crate) max_bytes: u64,
+}
+
+/// A kind as the app names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KindName {
+    Photo,
+    Video,
+    Document,
+    Audio,
+    Archive,
+    Other,
+}
+
+impl From<KindName> for Kind {
+    fn from(name: KindName) -> Self {
+        match name {
+            KindName::Photo => Self::Photo,
+            KindName::Video => Self::Video,
+            KindName::Document => Self::Document,
+            KindName::Audio => Self::Audio,
+            KindName::Archive => Self::Archive,
+            KindName::Other => Self::Other,
+        }
+    }
+}
+
+/// A state as the app names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StateName {
+    Deleted,
+    Existing,
+}
+
+impl From<StateName> for State {
+    fn from(name: StateName) -> Self {
+        match name {
+            StateName::Deleted => Self::Deleted,
+            StateName::Existing => Self::Existing,
+        }
+    }
+}
+
+const fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Photo => "photo",
+        Kind::Video => "video",
+        Kind::Document => "document",
+        Kind::Audio => "audio",
+        Kind::Archive => "archive",
+        Kind::Other => "other",
+    }
+}
+
+const fn provenance_name(from: Provenance) -> &'static str {
+    match from {
+        Provenance::Filesystem => "filesystem",
+        Provenance::Journal => "journal",
+        Provenance::RecycleBin => "recycle_bin",
+        Provenance::Content => "content",
+        Provenance::Derived => "derived",
+    }
+}
+
+const fn health_name(health: Health) -> &'static str {
+    match health {
+        Health::Unknown => "unknown",
+        Health::Intact => "intact",
+        Health::Partial => "partial",
+        Health::Damaged => "damaged",
+    }
+}
+
+/// The answer to a request that starts a job.
+#[derive(Debug, Serialize)]
+pub(crate) struct Started {
+    pub(crate) job: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Image {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+}
+
+/// A number per kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct KindCounts {
+    pub(crate) photo: u64,
+    pub(crate) video: u64,
+    pub(crate) document: u64,
+    pub(crate) audio: u64,
+    pub(crate) archive: u64,
+    pub(crate) other: u64,
+}
+
+impl KindCounts {
+    pub(crate) fn add(&mut self, kind: Kind, count: u64) {
+        let slot = match kind {
+            Kind::Photo => &mut self.photo,
+            Kind::Video => &mut self.video,
+            Kind::Document => &mut self.document,
+            Kind::Audio => &mut self.audio,
+            Kind::Archive => &mut self.archive,
+            Kind::Other => &mut self.other,
+        };
+        *slot = slot.saturating_add(count);
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SessionInfo {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    /// The path of the image the session scanned.
+    pub(crate) image: String,
+    pub(crate) started: i64,
+    pub(crate) items: u64,
+    pub(crate) found: KindCounts,
+    /// Whether the scan ran to its end.
+    pub(crate) finished: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct WithSource<T> {
+    value: T,
+    from: &'static str,
+}
+
+fn with_source<T>(sourced: Option<Sourced<T>>) -> Option<WithSource<T>> {
+    sourced.map(|sourced| WithSource {
+        value: sourced.value,
+        from: provenance_name(sourced.from),
+    })
+}
+
+/// A found item. Times are seconds since 1970-01-01 UTC.
+#[derive(Debug, Serialize)]
+pub(crate) struct Item {
+    id: i64,
+    name: Option<WithSource<String>>,
+    folder: Option<WithSource<String>>,
+    size: u64,
+    kind: &'static str,
+    state: &'static str,
+    origin: &'static str,
+    format: Option<String>,
+    modified: Option<WithSource<i64>>,
+    created: Option<WithSource<i64>>,
+    deleted_at: Option<WithSource<i64>>,
+    extents_certain: bool,
+    /// What the session says about the contents. Nothing checks them yet,
+    /// so this is "unknown" for every item a scan stores.
+    health: &'static str,
+    /// In how many pieces the file lies on the source.
+    fragments: usize,
+}
+
+impl From<StoredItem> for Item {
+    fn from(stored: StoredItem) -> Self {
+        let item = stored.item;
+        Self {
+            id: stored.id.0,
+            name: with_source(item.name),
+            folder: with_source(item.folder),
+            size: item.size,
+            kind: kind_name(item.kind),
+            state: match item.state {
+                State::Deleted => "deleted",
+                State::Existing => "existing",
+            },
+            origin: match item.origin {
+                Origin::Filesystem => "filesystem",
+                Origin::Carved => "carved",
+            },
+            format: item.format,
+            modified: with_source(item.modified),
+            created: with_source(item.created),
+            deleted_at: with_source(item.deleted_at),
+            extents_certain: item.extents_certain,
+            health: health_name(stored.health),
+            fragments: item.extents.len(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Page {
+    pub(crate) items: Vec<Item>,
+    /// How many items match the query in all.
+    pub(crate) total: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Counts {
+    pub(crate) total: u64,
+    pub(crate) bytes: u64,
+    /// Items per kind that match the query without its kinds.
+    pub(crate) by_kind: KindCounts,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Folder {
+    pub(crate) path: String,
+    /// Items directly in this folder.
+    pub(crate) count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Folders {
+    pub(crate) folders: Vec<Folder>,
+    /// Every item of the session, with or without a folder.
+    pub(crate) total: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Day {
+    /// The start of the day, in seconds since 1970-01-01 UTC.
+    pub(crate) day: i64,
+    pub(crate) count: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct WireTally {
+    count: u64,
+    bytes: u64,
+}
+
+impl From<Tally> for WireTally {
+    fn from(tally: Tally) -> Self {
+        Self {
+            count: tally.count,
+            bytes: tally.bytes,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Named {
+    name: &'static str,
+    #[serde(flatten)]
+    tally: WireTally,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Totals {
+    all: WireTally,
+    by_kind: Vec<Named>,
+    by_health: Vec<Named>,
+}
+
+impl From<&ajian_session::Totals> for Totals {
+    fn from(totals: &ajian_session::Totals) -> Self {
+        Self {
+            all: totals.all.into(),
+            by_kind: KINDS
+                .iter()
+                .map(|kind| Named {
+                    name: kind_name(*kind),
+                    tally: totals.kind(*kind).into(),
+                })
+                .collect(),
+            by_health: Health::ALL
+                .iter()
+                .map(|health| Named {
+                    name: health_name(*health),
+                    tally: totals.health(*health).into(),
+                })
+                .collect(),
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ajian-rebuild"
+description = "Put back files split into many pieces, guided by their own index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+
+[dev-dependencies]
+ajian-carve = { path = "../ajian-carve" }
+ajian-formats = { path = "../ajian-formats" }
+
+[lints]
+workspace = true

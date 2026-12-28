@@ -1,0 +1,16 @@
+[package]
+name = "ajian-session"
+description = "The session store: found items on disk, resumable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-model = { path = "../ajian-model" }
+# SQLite is compiled in, so the app does not depend on a system library.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[lints]
+workspace = true

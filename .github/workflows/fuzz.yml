@@ -1,0 +1,65 @@
+name: Fuzz
+
+on:
+  pull_request:
+    paths:
+      - engine/**
+      - .github/workflows/fuzz.yml
+  schedule:
+    # Every night at 02:30 WIB.
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Seconds per target: a short pass on pull requests, a longer one at night.
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        # engine/rust-toolchain.toml pins stable; libFuzzer needs nightly.
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+      - name: cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      - name: Run every target
+        run: |
+          targets=$(cargo +nightly fuzz list)
+          if [ -z "$targets" ]; then
+            echo "::error::no fuzz targets found in engine/fuzz"
+            exit 1
+          fi
+          failed=""
+          for target in $targets; do
+            echo "::group::$target (${FUZZ_SECONDS}s)"
+            if ! cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS"; then
+              failed="$failed $target"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::crashed:$failed"
+            exit 1
+          fi
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: engine/fuzz/artifacts/**
+          if-no-files-found: ignore
+          retention-days: 30

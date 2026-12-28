@@ -1,0 +1,15 @@
+[package]
+name = "ajian-fs"
+description = "Deleted and existing entries that filesystems still describe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+
+[lints]
+workspace = true

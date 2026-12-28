@@ -1,0 +1,72 @@
+[package]
+name = "ajian-fuzz"
+description = "Fuzz targets for the Ajian engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the engine workspace: this crate builds only on nightly,
+# through `cargo fuzz`.
+[workspace]
+
+[dependencies]
+ajian-formats = { path = "../ajian-formats" }
+ajian-fs = { path = "../ajian-fs" }
+ajian-io = { path = "../ajian-io" }
+ajian-model = { path = "../ajian-model" }
+ajian-part = { path = "../ajian-part" }
+ajian-rebuild = { path = "../ajian-rebuild" }
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fat_scan"
+path = "fuzz_targets/fat_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "io_sources"
+path = "fuzz_targets/io_sources.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_measure"
+path = "fuzz_targets/format_measure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partitions"
+path = "fuzz_targets/partitions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exfat_scan"
+path = "fuzz_targets/exfat_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntfs_scan"
+path = "fuzz_targets/ntfs_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rebuild_mp4"
+path = "fuzz_targets/rebuild_mp4.rs"
+test = false
+doc = false
+bench = false

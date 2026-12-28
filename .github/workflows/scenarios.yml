@@ -1,0 +1,57 @@
+name: Scenarios
+
+on:
+  pull_request:
+    paths:
+      - bench/**
+      - engine/**
+      - .github/workflows/scenarios.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+
+jobs:
+  build:
+    name: Build and verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        timeout-minutes: 8
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -q
+          sudo -E apt-get install -y -q --no-install-recommends dosfstools exfatprogs ntfs-3g ffmpeg testdisk
+      - name: Build
+        run: sudo python3 bench/scenarios/build.py --all
+      - name: Verify
+        run: sudo python3 bench/scenarios/verify.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Baseline (PhotoRec)
+        run: sudo python3 bench/run.py --tool photorec | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build Ajian
+        working-directory: engine
+        run: cargo build --release --locked -p ajian-dev
+      - name: Ajian
+        run: |
+          sudo AJIAN_DEV="$PWD/engine/target/release/ajian-dev" python3 bench/run.py --tool ajian | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: bench/out/results/
+          retention-days: 30
+      - name: Pack
+        if: github.event_name == 'workflow_dispatch'
+        run: sudo tar --zstd -cf scenarios.tar.zst -C bench/out --exclude samples .
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: scenarios
+          path: scenarios.tar.zst
+          retention-days: 14

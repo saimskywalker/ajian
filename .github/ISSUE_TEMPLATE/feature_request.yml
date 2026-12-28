@@ -1,0 +1,20 @@
+name: Feature request
+description: A format, filesystem, device profile, erase method or workflow
+labels: [feature, needs-triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What did you need to recover, repair or erase, and what got in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: For a new device profile, name the device, its settings and whether you can share a sample recording.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

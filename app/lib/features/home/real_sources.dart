@@ -1,0 +1,501 @@
+import 'dart:async';
+
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+
+import '../../engine/empty_engine.dart';
+import '../../engine/models.dart';
+import '../../engine/native_bridge.dart';
+import '../../platform/drives.dart';
+import '../../platform/pickers.dart';
+import '../../router.dart';
+import '../../state/providers.dart';
+import '../../theme/tokens.dart';
+import '../../util/format.dart';
+import '../../widgets/controls.dart';
+import '../scan/session_controller.dart';
+import 'copy_controller.dart';
+import 'drive_card.dart';
+import 'home_controller.dart';
+
+/// The file endings taken as raw disk images.
+const imageExtensions = ['img', 'dd', 'iso', 'bin', 'dmg'];
+
+bool isImageFile(String path) {
+  final dot = path.lastIndexOf('.');
+  return dot >= 0 &&
+      imageExtensions.contains(path.substring(dot + 1).toLowerCase());
+}
+
+/// What can really be scanned: an image file, and on macOS an external
+/// drive by way of a copy.
+class RealSources extends ConsumerStatefulWidget {
+  const RealSources({super.key});
+
+  @override
+  ConsumerState<RealSources> createState() => _RealSourcesState();
+}
+
+class _RealSourcesState extends ConsumerState<RealSources>
+    with WidgetsBindingObserver {
+  bool _hovering = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // A card was probably plugged in while the window was in the back.
+    if (state == AppLifecycleState.resumed) ref.invalidate(drivesProvider);
+  }
+
+  static String _reason(Object error) => switch (error) {
+    EngineFailure(:final message) => message,
+    _ => '$error',
+  };
+
+  /// Adds [path] as a source and selects it. Returns it, or `null` after
+  /// showing why it could not be opened.
+  Future<Source?> _open(String path) async {
+    final l = context.l10n;
+    if (!isImageFile(path)) {
+      setState(() => _error = l.imageWrongType);
+      return null;
+    }
+    try {
+      final source = await ref.read(engineProvider).openImage(path);
+      if (!mounted) return null;
+      ref.read(homeProvider.notifier).select(source.id);
+      setState(() => _error = null);
+      return source;
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = l.imageOpenFailed(_reason(error)));
+      return null;
+    }
+  }
+
+  Future<void> _choose() async {
+    final path = await ref.read(pickersProvider).pickImageFile();
+    if (path != null && mounted) await _open(path);
+  }
+
+  Future<void> _scan(Source source) async {
+    final l = context.l10n;
+    final home = ref.read(homeProvider);
+    try {
+      await ref
+          .read(sessionProvider.notifier)
+          .start(
+            ScanRequest(
+              sourceId: source.id,
+              kinds: home.kinds,
+              deep: home.deep,
+            ),
+          );
+      if (mounted) context.go(Routes.scan);
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = l.scanStartFailed(_reason(error)));
+    }
+  }
+
+  /// Copies [drive] to an image file, then scans the copy.
+  Future<void> _copyAndScan(ExternalDrive drive) async {
+    setState(() => _error = null);
+    final path = await ref.read(copyProvider.notifier).copy(drive);
+    if (path == null || !mounted) return;
+    final source = await _open(path);
+    if (source != null && mounted) await _scan(source);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    final engine = ref.watch(engineProvider);
+    final images = ref.watch(sourcesProvider).value ?? const <Source>[];
+    final selected = ref.watch(selectedSourceProvider);
+    final copy = ref.watch(copyProvider);
+    final error = _error;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (engine is EmptyEngine) ...[
+          _Notice(l.engineMissing),
+          const SizedBox(height: 12),
+        ],
+        const _Drives(),
+        if (copy != null) ...[
+          const SizedBox(height: 12),
+          _CopyPanel(copy: copy),
+        ] else
+          _DriveList(onCopy: _copyAndScan),
+        const SizedBox(height: 22),
+        DropTarget(
+          onDragEntered: (_) => setState(() => _hovering = true),
+          onDragExited: (_) => setState(() => _hovering = false),
+          onDragDone: (details) {
+            setState(() => _hovering = false);
+            if (details.files.isNotEmpty) {
+              unawaited(_open(details.files.first.path));
+            }
+          },
+          child: _ImageChoice(hovering: _hovering, onChoose: _choose),
+        ),
+        if (images.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          for (final source in images)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: DriveCard(
+                source: source,
+                selected: source.id == selected?.id,
+                onTap: () => ref.read(homeProvider.notifier).select(source.id),
+              ),
+            ),
+        ],
+        if (error != null) ...[const SizedBox(height: 10), _Notice(error)],
+      ],
+    );
+  }
+}
+
+/// A message about something that did not work, in plain sight.
+class _Notice extends StatelessWidget {
+  const _Notice(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: AjianColors.sidebar,
+        border: Border.all(color: AjianColors.warning),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(text, style: const TextStyle(fontSize: 14, height: 1.45)),
+    ),
+  );
+}
+
+class _ImageChoice extends StatelessWidget {
+  const _ImageChoice({required this.hovering, required this.onChoose});
+
+  final bool hovering;
+  final VoidCallback onChoose;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+      decoration: BoxDecoration(
+        color: hovering ? AjianColors.primaryTint : AjianColors.ground,
+        border: Border.all(
+          color: hovering ? AjianColors.primary : AjianColors.line,
+          width: hovering ? 2 : 1,
+        ),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 16,
+        runSpacing: 12,
+        children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l.imageChoiceLead,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  hovering ? l.imageDropHere : l.imageChoiceHint,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    height: 1.45,
+                    color: AjianColors.soft,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          OutlinedButton.icon(
+            onPressed: onChoose,
+            icon: const Icon(Icons.folder_open_outlined, size: 18),
+            label: Text(l.imageChoiceTitle),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The heading of the drive list, with the button that asks again.
+class _Drives extends ConsumerWidget {
+  const _Drives();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = context.l10n;
+    final supported = ref.watch(driveServiceProvider).supported;
+    return Row(
+      children: [
+        Expanded(
+          child: Semantics(
+            header: true,
+            child: Text(
+              l.drivesTitle,
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: AjianColors.soft,
+              ),
+            ),
+          ),
+        ),
+        if (supported)
+          SquareIconButton(
+            icon: Icons.refresh,
+            label: l.drivesRefresh,
+            size: 36,
+            outlined: false,
+            onPressed: () => ref.invalidate(drivesProvider),
+          ),
+      ],
+    );
+  }
+}
+
+class _DriveList extends ConsumerWidget {
+  const _DriveList({required this.onCopy});
+
+  final ValueChanged<ExternalDrive> onCopy;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = context.l10n;
+    if (!ref.watch(driveServiceProvider).supported) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Text(l.drivesLater, style: AjianText.muted),
+      );
+    }
+    final drives = ref.watch(drivesProvider).value;
+    if (drives == null) return const SizedBox(height: 28);
+    if (drives.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Text(
+          '${l.drivesEmpty} ${l.drivesInternalLater}',
+          style: AjianText.muted.copyWith(height: 1.5),
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 6),
+        for (final drive in drives)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _DriveRow(drive: drive, onCopy: () => onCopy(drive)),
+          ),
+        const SizedBox(height: 2),
+        Text(l.drivesWhyCopy, style: AjianText.muted.copyWith(height: 1.5)),
+      ],
+    );
+  }
+}
+
+class _DriveRow extends StatelessWidget {
+  const _DriveRow({required this.drive, required this.onCopy});
+
+  final ExternalDrive drive;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    final fmt = context.fmt;
+    final kind = switch (drive.kind) {
+      DriveKind.sdCard => l.driveKindSd,
+      DriveKind.usbStick => l.driveKindUsb,
+      DriveKind.external => l.driveKindExternal,
+    };
+    final volume = drive.volumeName;
+    final facts = [
+      kind,
+      fmt.bytes(drive.sizeBytes),
+      ?drive.filesystem,
+      if (volume != null) l.driveVolume(volume),
+      // Only what the system states; no guess for a drive it does not
+      // describe.
+      if (drive.solidState == true) l.mediumSsd,
+      if (drive.solidState == false) l.mediumHdd,
+    ].join(' · ');
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      decoration: BoxDecoration(
+        color: AjianColors.white,
+        border: Border.all(color: AjianColors.line),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 10,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                drive.kind == DriveKind.sdCard
+                    ? Icons.sd_card_outlined
+                    : drive.kind == DriveKind.usbStick
+                    ? Icons.usb
+                    : Icons.save_outlined,
+                size: 22,
+                color: AjianColors.soft,
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      drive.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      facts,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: AjianText.muted,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          OutlinedButton(onPressed: onCopy, child: Text(l.driveCopy)),
+        ],
+      ),
+    );
+  }
+}
+
+/// The copy that runs, or why it did not.
+class _CopyPanel extends ConsumerWidget {
+  const _CopyPanel({required this.copy});
+
+  final CopyState copy;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l = context.l10n;
+    final fmt = context.fmt;
+    final controller = ref.read(copyProvider.notifier);
+    final progress = copy.progress;
+    final problem = copy.problem;
+    final done = fmt.bytes(progress?.bytesDone ?? 0);
+    final total = fmt.bytes(copy.drive.sizeBytes);
+    if (problem != null) {
+      final detail = copy.detail;
+      final text = switch (problem) {
+        CopyProblem.sameDrive => l.copySameDrive,
+        CopyProblem.noSpace => l.copyNoSpace(
+          fmt.bytes(copy.freeBytes ?? 0),
+          total,
+        ),
+        CopyProblem.notAllowed => l.copyNotAllowed,
+        CopyProblem.incomplete => l.copyIncomplete(
+          done,
+          total,
+          copy.imagePath ?? '',
+        ),
+        CopyProblem.writeFailed => l.copyWriteFailed,
+      };
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _Notice(detail == null ? text : '$text\n${l.copySystemSaid(detail)}'),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: controller.dismiss,
+              child: Text(l.back),
+            ),
+          ),
+        ],
+      );
+    }
+    final started = (progress?.bytesDone ?? 0) > 0;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AjianColors.white,
+        border: Border.all(color: AjianColors.line),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            l.copyTitle(copy.drive.name),
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 10),
+          Semantics(
+            label: l.copyProgressLabel,
+            value: '${((progress?.fraction ?? 0) * 100).round()}%',
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: LinearProgressIndicator(
+                // Until the first bytes arrive the system's prompt is up.
+                value: started ? progress?.fraction : null,
+                minHeight: 8,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            started ? l.copyBytes(done, total) : l.copyAsking,
+            style: AjianText.muted,
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(onPressed: controller.cancel, child: Text(l.cancel)),
+        ],
+      ),
+    );
+  }
+}
