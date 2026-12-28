@@ -68,10 +68,10 @@ The backlog is GitHub Issues. There is no second list.
 
 ## Checks
 
-CI runs on every PR, on Windows, macOS and Linux: `cargo fmt`, `cargo clippy` with
+CI runs on every PR, on Windows and Linux: `cargo fmt`, `cargo clippy` with
 warnings as errors, `cargo test`, and `cargo deny` for dependency licenses.
-The app itself is built in CI on Windows only; build it on a Mac when you
-change something under `app/macos/`.
+macOS is not part of CI. If you have a Mac, run the engine and app tests there
+and say so in the PR; otherwise the maintainer does it before merging.
 A PR merges only when it is green and reviewed.
 
 ## License of contributions
