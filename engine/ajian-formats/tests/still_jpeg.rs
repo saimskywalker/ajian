@@ -427,7 +427,7 @@ fn exif_gives_device_and_time_in_both_byte_orders() {
         picture.exif = Some(tiff(little, "Acme", "Acme Snap 3", "2024:02:29 12:34:56"));
         let meta = metadata("jpg", &picture.build());
         assert_eq!(meta.device.as_deref(), Some("Acme Snap 3"));
-        assert_eq!(meta.taken, Some(1_709_210_096));
+        assert_eq!(meta.taken.map(|t| t.seconds), Some(1_709_210_096));
         assert_eq!((meta.width, meta.height), (Some(4032), Some(3024)));
 
         picture.exif = Some(tiff(little, "NIKON", "Z 6", "0000:00:00 00:00:00"));

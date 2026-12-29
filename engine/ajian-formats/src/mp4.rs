@@ -46,7 +46,8 @@
 use ajian_io::ReadAt;
 use ajian_model::{Kind, kind_of_extension};
 
-use crate::{Format, Measure, Metadata, Signature};
+use crate::util::clean;
+use crate::{Format, Measure, Metadata, Signature, Stamp};
 
 /// The largest `ftyp` box taken as real. Real ones are a few dozen bytes.
 const MAX_FTYP: u64 = 4096;
@@ -454,7 +455,7 @@ struct Moov {
     fragmented: bool,
     /// Where the media the tracks point to ends, counted from the file start.
     media_end: Option<u64>,
-    taken: Option<i64>,
+    taken: Option<Stamp>,
     duration_ms: Option<u64>,
     /// Width and height of the first video track.
     video: Option<(u32, u32)>,
@@ -511,11 +512,13 @@ fn read_mvhd(view: View<'_>, body: u64, moov: &mut Moov) -> Option<()> {
         _ => return None,
     };
     // Zero means the writer had no clock. A time before 1970 means the writer
-    // did not count from 1904; such a value cannot be trusted either.
+    // did not count from 1904; such a value cannot be trusted either. The
+    // format asks for UTC, but many cameras write their local time, so no
+    // offset is claimed.
     moov.taken = created
         .checked_sub(EPOCH_1904)
-        .filter(|_| created != 0)
-        .and_then(|unix| i64::try_from(unix).ok());
+        .and_then(|unix| i64::try_from(unix).ok())
+        .and_then(Stamp::new);
     moov.duration_ms = duration
         .filter(|d| *d != 0)
         .and_then(|d| u128::from(d).checked_mul(1000))
@@ -775,12 +778,7 @@ fn text(view: View<'_>, from: u64, to: u64) -> Option<String> {
         .min(MAX_TEXT);
     let raw = buf.get_mut(..len)?;
     view.read(from, 0, raw)?;
-    let clean: String = String::from_utf8_lossy(raw)
-        .chars()
-        .filter(|c| !c.is_control() && *c != char::REPLACEMENT_CHARACTER)
-        .collect();
-    let clean = clean.trim();
-    (!clean.is_empty()).then(|| clean.to_owned())
+    clean(&String::from_utf8_lossy(raw))
 }
 
 /// Joins maker and model as "make model", without saying the maker twice

@@ -8,10 +8,12 @@ nightly, and `cargo clippy --workspace` and `cargo test --workspace` in
 
 | Target | What it checks |
 |---|---|
+| `exif_metadata` | Reading a JPEG with an arbitrary EXIF block never panics, and every date, offset, orientation and text it gives is in the range it promises. |
 | `fat_scan` | The FAT scan never panics on a FAT12, FAT16 or FAT32 volume made of arbitrary bytes, and every extent and free run it reports lies inside the source. |
 | `ntfs_scan` | The NTFS scan never panics on a volume made of arbitrary bytes, with and without a boot sector, valid record checks and a `$MFT` record written for it, and every extent and free run it reports lies inside the source. |
 | `io_sources` | `Window` and `Cached` over a `MemSource` return the same bytes as a slice of the data, for any window, block size, cache capacity, offset and length. |
 | `partitions` | `partitions` never panics on arbitrary MBR and GPT data (with the GPT checksums repaired, so the entry array is reached), and every partition it reports lies inside the source. |
+| `pdf_metadata` | Reading a PDF with an arbitrary Info dictionary never panics, and every date, offset and text it gives is in the range it promises. |
 | `rebuild_mp4` | `rebuild_mp4` never panics on arbitrary data with up to four files starting in it, and every file it puts back lies in the free space it was given, has exactly the length it reports and shares no cluster with another. |
 | `repair_mp4` | Repairing never panics on a recording and a reference with arbitrary damage or made of arbitrary bytes, and every file it writes passes its own check, measures as whole and uses no more media than the input has. |
 

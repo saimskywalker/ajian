@@ -26,8 +26,8 @@
 use ajian_io::ReadAt;
 use ajian_model::Kind;
 
-use crate::util::{Reader, find, rfind, to_u64};
-use crate::{Format, Measure, Metadata, Signature};
+use crate::util::{Reader, clean, find, rfind, to_u64};
+use crate::{Format, Measure, Metadata, Signature, Stamp};
 
 /// PDF documents.
 pub(crate) struct Pdf;
@@ -120,6 +120,8 @@ impl Format for Pdf {
         if let Some(dict) = info_dictionary(&mut r) {
             meta.title = text_value(&dict, b"/Title");
             meta.author = text_value(&dict, b"/Author");
+            meta.created = date_value(&dict, b"/CreationDate");
+            meta.modified = date_value(&dict, b"/ModDate");
         }
         meta
     }
@@ -337,8 +339,14 @@ fn indirect_reference(bytes: &[u8]) -> Option<(u64, u64)> {
         .then_some((object, generation))
 }
 
-/// The value of `key` in a dictionary when it is a literal string
-/// (`(...)`). Hex strings and references to other objects are left alone.
+/// A date such as `D:20240817140322+07'00'`.
+fn date_value(dict: &[u8], key: &[u8]) -> Option<Stamp> {
+    let text = text_value(dict, key)?;
+    Stamp::parse(text.strip_prefix("D:").unwrap_or(&text).as_bytes())
+}
+
+/// The value of `key` in a dictionary when it is a string: literal (`(...)`)
+/// or hexadecimal (`<...>`). References to other objects are left alone.
 fn text_value(dict: &[u8], key: &[u8]) -> Option<String> {
     let mut rest = dict;
     loop {
@@ -347,6 +355,9 @@ fn text_value(dict: &[u8], key: &[u8]) -> Option<String> {
         // "/Title" must not be the start of a longer name.
         if let Some(body) = skip_space(after).strip_prefix(b"(") {
             return decode(&literal(body)?);
+        }
+        if let Some(body) = skip_space(after).strip_prefix(b"<") {
+            return decode(&hexadecimal(body)?);
         }
     }
 }
@@ -403,6 +414,26 @@ fn literal(body: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// The bytes of a hexadecimal string, given what follows its opening `<`.
+fn hexadecimal(body: &[u8]) -> Option<Vec<u8>> {
+    let body = body.get(..body.iter().position(|b| *b == b'>')?)?;
+    let digits: Vec<u8> = body.iter().copied().filter(|b| !is_space(*b)).collect();
+    if digits.len() > MAX_TEXT.saturating_mul(2) {
+        return None;
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            // A last digit without its partner counts as followed by a zero.
+            let pair = [*pair.first()?, pair.get(1).copied().unwrap_or(b'0')];
+            if !pair.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()
+        })
+        .collect()
+}
+
 /// Text strings are UTF-16 with a byte order mark, UTF-8 with one, or
 /// PDFDocEncoding, which is read as Latin-1 here.
 fn decode(bytes: &[u8]) -> Option<String> {
@@ -417,12 +448,7 @@ fn decode(bytes: &[u8]) -> Option<String> {
     } else {
         bytes.iter().map(|b| char::from(*b)).collect()
     };
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control() && *c != char::REPLACEMENT_CHARACTER)
-        .collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    clean(&text)
 }
 
 #[cfg(test)]
@@ -453,6 +479,16 @@ mod tests {
     }
 
     #[test]
+    fn hexadecimal_strings() {
+        assert_eq!(hexadecimal(b"52 69\n67>").unwrap(), b"Rig");
+        assert_eq!(hexadecimal(b"527>").unwrap(), b"Rp");
+        assert!(hexadecimal(b"5269").is_none());
+        assert!(hexadecimal(b"</Title 1 >>").is_none());
+        assert!(hexadecimal(b"+1>").is_none());
+        assert!(hexadecimal(&[&[b'4'; 5000][..], b">"].concat()).is_none());
+    }
+
+    #[test]
     fn text_encodings() {
         assert_eq!(decode(b"Caf\xE9").as_deref(), Some("Caf\u{e9}"));
         assert_eq!(decode(b"\xFE\xFF\0H\0i").as_deref(), Some("Hi"));
@@ -464,7 +500,7 @@ mod tests {
     fn values_by_key() {
         let dict = b"<< /TitleExtra (no) /Title (Yes) /Author <FEFF0041> /Subject 4 0 R >>";
         assert_eq!(text_value(dict, b"/Title").as_deref(), Some("Yes"));
-        assert_eq!(text_value(dict, b"/Author"), None);
+        assert_eq!(text_value(dict, b"/Author").as_deref(), Some("A"));
         assert_eq!(text_value(dict, b"/Subject"), None);
         assert_eq!(indirect_reference(b"12 0 R"), Some((12, 0)));
         assert_eq!(indirect_reference(b"12 0 obj"), None);

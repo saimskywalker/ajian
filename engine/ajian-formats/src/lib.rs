@@ -16,8 +16,11 @@ mod jpeg;
 mod mp4;
 mod pdf;
 mod png;
+mod time;
 mod util;
 mod zip;
+
+pub use time::Stamp;
 
 /// Bytes that a format's files have at a fixed place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +52,16 @@ pub enum Measure {
 /// What a file records about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Metadata {
-    /// When the photo was taken or the recording started, in seconds since
-    /// 1970-01-01 UTC. Camera times without a zone are read as UTC.
-    pub taken: Option<i64>,
+    /// When the photo was taken or the recording started.
+    pub taken: Option<Stamp>,
+    /// When a document was made.
+    pub created: Option<Stamp>,
+    /// When a document was last changed.
+    pub modified: Option<Stamp>,
     /// The camera or phone, as "make model".
     pub device: Option<String>,
+    /// How to turn a photo to show it upright: 1 to 8, as EXIF counts.
+    pub orientation: Option<u16>,
     /// A document's title.
     pub title: Option<String>,
     /// A document's author.

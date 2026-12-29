@@ -114,6 +114,7 @@ impl Format for Jpeg {
                 if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
                     let exif = exif::parse(tiff);
                     meta.device = exif.device();
+                    meta.orientation = exif.orientation;
                     meta.taken = exif.taken;
                     exif_read = true;
                 }

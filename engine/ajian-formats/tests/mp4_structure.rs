@@ -13,7 +13,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ajian_formats::{Format, Measure, Metadata};
+use ajian_formats::{Format, Measure, Metadata, Stamp};
 use ajian_io::{MemSource, ReadAt};
 use ajian_model::Kind;
 
@@ -678,7 +678,11 @@ fn nothing_is_read_past_the_limit_or_inside_mdat() {
 #[test]
 fn metadata_from_the_movie_and_track_headers() {
     let expected = Metadata {
-        taken: Some(TAKEN),
+        taken: Some(Stamp {
+            seconds: TAKEN,
+            millis: None,
+            offset: None,
+        }),
         duration_ms: Some(2500),
         width: Some(1920),
         height: Some(1080),
@@ -700,7 +704,10 @@ fn metadata_from_version_1_headers() {
         ..SPEC
     };
     let found = metadata(&moov_last(&spec));
-    assert_eq!(found.taken, Some(TAKEN));
+    assert_eq!(
+        found.taken.map(|t| (t.seconds, t.offset)),
+        Some((TAKEN, None))
+    );
     assert_eq!(found.duration_ms, Some(7_200_000));
     assert_eq!((found.width, found.height), (Some(3840), Some(2160)));
 }
@@ -733,8 +740,8 @@ fn unknown_times_and_durations_stay_unknown() {
             ..SPEC
         };
         // Version 0 keeps 32 bits, which is the year 2040; version 1 keeps
-        // a time no clock can show.
-        assert_eq!(unknown(far).taken.is_some(), !wide);
+        // a time no clock can show. Neither is believed.
+        assert_eq!(unknown(far).taken, None);
     }
     assert_eq!(metadata(&fragmented()).duration_ms, None);
     assert_eq!(metadata(&fragmented()).width, Some(1920));
@@ -748,7 +755,10 @@ fn device_from_every_place_it_is_written() {
             assert_eq!(measure(&file), complete(&file));
             let found = metadata(&file);
             assert_eq!(found.device.as_deref(), Some("Acme Cam 9"));
-            assert_eq!(found.taken, Some(TAKEN));
+            assert_eq!(
+                found.taken.map(|t| (t.seconds, t.offset)),
+                Some((TAKEN, None))
+            );
         }
     }
     assert_eq!(metadata(&moov_last(&SPEC)).device, None);
