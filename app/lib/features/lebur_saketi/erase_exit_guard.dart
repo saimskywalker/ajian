@@ -79,8 +79,8 @@ class _EraseExitGuardState extends ConsumerState<EraseExitGuard> {
   }
 
   Future<AppExitResponse> _exitRequested() async {
-    // Before anything here can fail: macOS then asks with a question of its
-    // own, which this app does not see.
+    // First of all: when the answer does not reach macOS, it asks with a
+    // question of its own, which this app does not see.
     ref.read(interruptionsProvider).exitRequested();
     final erasing = ref.read(eraseProvider).step == EraseStep.erasing;
     final unattended = ref.read(eraseProvider.notifier).unattended;

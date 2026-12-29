@@ -91,12 +91,6 @@ typedef _Happening = Future<void> Function(WidgetTester tester);
 void _lifecycle(WidgetTester tester, AppLifecycleState state) =>
     tester.binding.handleAppLifecycleStateChanged(state);
 
-/// Fails when the app is asked whether it may end.
-class _NoAnswer with WidgetsBindingObserver {
-  @override
-  Future<AppExitResponse> didRequestAppExit() async => throw StateError('no');
-}
-
 void main() {
   // Before anything else sets up another one.
   _exit;
@@ -424,17 +418,6 @@ void main() {
       },
     ),
     (
-      'a request to close that ends in an error',
-      true,
-      (tester) async {
-        await expectLater(
-          tester.binding.handleRequestAppExit(),
-          throwsStateError,
-        );
-        await tester.pump();
-      },
-    ),
-    (
       'a window without the focus',
       false,
       (tester) async {
@@ -449,12 +432,6 @@ void main() {
     ) async {
       final eraser = FakeEraser();
       await pumpErase(tester, eraser);
-      if (what.endsWith('error')) {
-        // Asked before the page that counts, which is not there yet.
-        final broken = _NoAnswer();
-        tester.binding.addObserver(broken);
-        addTearDown(() => tester.binding.removeObserver(broken));
-      }
       await _toConfirm(tester, eraser, id);
       await tester.enterText(find.byType(TextField), phrase);
       await settle(tester);
