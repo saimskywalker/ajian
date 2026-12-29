@@ -200,6 +200,35 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('on Windows the row says what to do in its window', (
+    tester,
+  ) async {
+    final engine = PromptEngine(access: AccessFailure.refused);
+    const card = ExternalDrive(
+      id: 'PhysicalDrive2',
+      node: r'\\.\PhysicalDrive2',
+      name: 'STORAGE DEVICE',
+      sizeBytes: 32 * 1000 * 1000 * 1000,
+      kind: DriveKind.sdCard,
+      registryId: 7,
+    );
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [card], prompt: AdminPrompt.windows),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    expect(find.text(_waiting), findsOneWidget);
+    expect(find.textContaining('Pilih “Ya” di jendela Windows'), findsOne);
+    expect(engine.drives.single.devicePath, r'\\.\PhysicalDrive2');
+    expect(engine.drives.single.registryId, 7);
+    engine.answer();
+    await settle(tester);
+    expect(find.textContaining('Windows tidak memberi izin'), findsOne);
+    expect(find.textContaining('macOS'), findsNothing);
+  });
+
   testWidgets('a cancelled prompt reads nothing and can be tried again', (
     tester,
   ) async {

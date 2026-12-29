@@ -30,7 +30,7 @@ bool isImageFile(String path) {
       imageExtensions.contains(path.substring(dot + 1).toLowerCase());
 }
 
-/// What can really be scanned: on macOS an external drive, read directly
+/// What can really be scanned: on macOS and Windows an external drive, read directly
 /// after the system's administrator prompt or by way of a copy, and an
 /// image file.
 class RealSources extends ConsumerStatefulWidget {
@@ -277,9 +277,10 @@ class _Drives extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
-    final supported = ref.watch(driveServiceProvider).supported;
+    final service = ref.watch(driveServiceProvider);
     return Row(
       children: [
+        if (service.trial) ...[Tag(l.drivesTrial), const SizedBox(width: 8)],
         Expanded(
           child: Semantics(
             header: true,
@@ -293,7 +294,7 @@ class _Drives extends ConsumerWidget {
             ),
           ),
         ),
-        if (supported)
+        if (service.supported)
           SquareIconButton(
             icon: Icons.refresh,
             label: l.drivesRefresh,
@@ -315,7 +316,8 @@ class _DriveList extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
-    if (!ref.watch(driveServiceProvider).supported) {
+    final service = ref.watch(driveServiceProvider);
+    if (!service.supported) {
       return Padding(
         padding: const EdgeInsets.only(top: 6),
         child: Text(l.drivesLater, style: AjianText.muted),
@@ -346,7 +348,10 @@ class _DriveList extends ConsumerWidget {
             ),
           ),
         const SizedBox(height: 2),
-        Text(l.drivesWhyCopy, style: AjianText.muted.copyWith(height: 1.5)),
+        Text(switch (service.prompt) {
+          AdminPrompt.macos => l.drivesWhyCopy,
+          AdminPrompt.windows => l.drivesWhyWindows,
+        }, style: AjianText.muted.copyWith(height: 1.5)),
       ],
     );
   }
@@ -380,6 +385,8 @@ class _DriveRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
     final fmt = context.fmt;
+    final service = ref.watch(driveServiceProvider);
+    final windows = service.prompt == AdminPrompt.windows;
     final direct = ref.watch(directProvider);
     final active = ref.watch(sessionProvider);
     final mine = direct?.drive.id == drive.id ? direct : null;
@@ -420,8 +427,8 @@ class _DriveRow extends ConsumerWidget {
         : l.driveScanDrive;
     final problem = switch (state) {
       _RowState.cancelled => l.driveCancelled,
-      _RowState.refused => l.driveRefused,
-      _RowState.timedOut => l.driveTimedOut,
+      _RowState.refused => windows ? l.driveRefusedWindows : l.driveRefused,
+      _RowState.timedOut => windows ? l.driveTimedOutWindows : l.driveTimedOut,
       _RowState.replaced => l.driveReplaced,
       _RowState.noCard => l.driveNoCard,
       _RowState.failed => l.driveFailed,
@@ -460,13 +467,14 @@ class _DriveRow extends ConsumerWidget {
         ),
       ],
       _ => <Widget>[
-        TextButton(
-          onPressed: busy ? null : onCopy,
-          style: TextButton.styleFrom(
-            textStyle: const TextStyle(fontSize: 13.5),
+        if (service.copies)
+          TextButton(
+            onPressed: busy ? null : onCopy,
+            style: TextButton.styleFrom(
+              textStyle: const TextStyle(fontSize: 13.5),
+            ),
+            child: Text(l.driveCopy),
           ),
-          child: Text(l.driveCopy),
-        ),
         FilledButton(
           onPressed: busy ? null : onScan,
           child: Text(problem == null ? scanLabel : l.driveRetry),
@@ -548,7 +556,7 @@ class _DriveRow extends ConsumerWidget {
               Semantics(
                 liveRegion: true,
                 child: Text(
-                  l.driveWaitingHint,
+                  windows ? l.driveWaitingHintWindows : l.driveWaitingHint,
                   style: AjianText.muted.copyWith(height: 1.45),
                 ),
               ),

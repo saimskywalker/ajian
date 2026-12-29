@@ -3,7 +3,9 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../engine/native_bridge.dart';
 import 'plist.dart';
+import 'windows_drives.dart';
 
 /// What a drive is, as far as the system says.
 enum DriveKind { sdCard, usbStick, external }
@@ -20,6 +22,7 @@ class ExternalDrive {
     this.volumeName,
     this.mountPoints = const [],
     this.registryId,
+    this.node,
   });
 
   /// The system's name of the whole disk, such as `disk4`.
@@ -49,8 +52,11 @@ class ExternalDrive {
   /// not known for certain.
   final int? registryId;
 
-  /// The device as a whole, unbuffered: what a copy reads.
-  String get rawNode => '/dev/r$id';
+  /// The path of the device, where it does not follow from [id].
+  final String? node;
+
+  /// The device as a whole, unbuffered: what a scan and a copy read.
+  String get rawNode => node ?? '/dev/r$id';
 }
 
 /// The external disks in the output of `diskutil list -plist physical`,
@@ -237,11 +243,25 @@ class CopyProgress {
       bytesTotal == 0 ? 0 : (bytesDone / bytesTotal).clamp(0, 1).toDouble();
 }
 
+/// Whose window asks for permission before a drive is read. The texts name
+/// it and say what to do there.
+enum AdminPrompt { macos, windows }
+
 /// The drives of this computer, and copying one to an image file. Nothing
 /// here writes to a drive.
 abstract interface class DriveService {
   /// `false` where drives cannot be read yet; then [list] is empty.
   bool get supported;
+
+  /// Whose window asks.
+  AdminPrompt get prompt;
+
+  /// Whether [copyToImage] works here.
+  bool get copies;
+
+  /// Whether reading drives is still being tried out here, which the list
+  /// then says.
+  bool get trial;
 
   /// The external drives connected now. Never the internal disk.
   Future<List<ExternalDrive>> list();
@@ -256,13 +276,22 @@ abstract interface class DriveService {
   Stream<CopyProgress> copyToImage(ExternalDrive drive, String imagePath);
 }
 
-/// Where drives cannot be read yet (Windows and Linux, until the helper
-/// exists).
+/// Where drives cannot be read yet: Linux, and Windows as long as
+/// [windowsDrivesOn] is off.
 class NoDriveService implements DriveService {
   const NoDriveService();
 
   @override
   bool get supported => false;
+
+  @override
+  AdminPrompt get prompt => AdminPrompt.macos;
+
+  @override
+  bool get copies => false;
+
+  @override
+  bool get trial => false;
 
   @override
   Future<List<ExternalDrive>> list() async => const [];
@@ -296,6 +325,15 @@ class MacDriveService implements DriveService {
 
   @override
   bool get supported => true;
+
+  @override
+  AdminPrompt get prompt => AdminPrompt.macos;
+
+  @override
+  bool get copies => true;
+
+  @override
+  bool get trial => false;
 
   static Future<String?> _diskutil(List<String> arguments) async {
     try {
@@ -533,6 +571,11 @@ class MacDriveService implements DriveService {
   }
 }
 
-final driveServiceProvider = Provider<DriveService>(
-  (ref) => Platform.isMacOS ? const MacDriveService() : const NoDriveService(),
-);
+final driveServiceProvider = Provider<DriveService>((ref) {
+  if (Platform.isMacOS) return const MacDriveService();
+  if (Platform.isWindows && windowsDrivesOn) {
+    final bridge = NativeBridge.tryOpen();
+    if (bridge != null) return WindowsDriveService(bridge.call);
+  }
+  return const NoDriveService();
+});

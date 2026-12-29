@@ -98,6 +98,25 @@ add_dependencies(${BINARY_NAME} ajian_engine)
 install(FILES "${ENGINE_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# The helper that opens a drive after the question Windows asks. It runs with
+# administrator rights, so it carries the C runtime in itself: nothing is
+# loaded from the app's folder (see engine/ajian-broker/build.rs). That needs
+# a target folder of its own.
+set(BROKER_TARGET_DIR "${ENGINE_DIR}/target/broker")
+set(BROKER_PROGRAM "${BROKER_TARGET_DIR}/release/ajian-broker.exe")
+add_custom_target(ajian_broker ALL
+  COMMAND "${CMAKE_COMMAND}" -E env
+    "RUSTFLAGS=-C target-feature=+crt-static"
+    "${CARGO}" build --release -p ajian-broker
+    --target-dir "${BROKER_TARGET_DIR}"
+  WORKING_DIRECTORY "${ENGINE_DIR}"
+  BYPRODUCTS "${BROKER_PROGRAM}"
+  COMMENT "Building the drive helper"
+  VERBATIM)
+add_dependencies(${BINARY_NAME} ajian_broker)
+install(PROGRAMS "${BROKER_PROGRAM}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"

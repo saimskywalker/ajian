@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../engine/models.dart';
+import '../../platform/drives.dart';
 import '../../platform/pickers.dart';
 import '../../router.dart';
 import '../../state/providers.dart';
@@ -171,7 +172,11 @@ class _Finished extends ConsumerWidget {
                     driveDisconnectedFailure => l.restoreDriveGone,
                     sameDriveFailure => l.restoreSameDrive,
                     holdsImageFailure => l.restoreHoldsImage,
-                    unknownDriveFailure => l.restoreUnknownDrive,
+                    unknownDriveFailure =>
+                      ref.watch(driveServiceProvider).prompt ==
+                              AdminPrompt.windows
+                          ? l.restoreUnknownDriveWindows
+                          : l.restoreUnknownDrive,
                     brokenFailure => l.restoreStopped,
                     _ => l.restoreRefused,
                   },
