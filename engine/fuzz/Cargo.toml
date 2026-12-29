@@ -19,6 +19,7 @@ ajian-io = { path = "../ajian-io" }
 ajian-model = { path = "../ajian-model" }
 ajian-part = { path = "../ajian-part" }
 ajian-rebuild = { path = "../ajian-rebuild" }
+ajian-repair = { path = "../ajian-repair" }
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 
@@ -67,6 +68,13 @@ bench = false
 [[bin]]
 name = "rebuild_mp4"
 path = "fuzz_targets/rebuild_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repair_mp4"
+path = "fuzz_targets/repair_mp4.rs"
 test = false
 doc = false
 bench = false
