@@ -1,150 +1,96 @@
-import 'dart:async';
-
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../engine/models.dart';
+import '../../engine/repairer.dart';
 import '../../platform/pickers.dart';
-import '../../state/providers.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
-import '../../widgets/controls.dart';
-import '../../widgets/pixel_art.dart';
+import '../lebur_saketi/erase_widgets.dart';
+import 'repair_controller.dart';
+import 'repair_form.dart';
+import 'repair_result.dart';
+import 'repair_widgets.dart';
 
-/// Rawa Rontek: repair one video that will not play. Drop it, add a
-/// healthy video from the same device when there is one, and see what
-/// plays afterwards.
-class RawaRontekScreen extends ConsumerStatefulWidget {
+/// Rawa Rontek: gives one video that will not play a new index, in a new
+/// file. Choose it, say where the new file goes, watch, and read what the
+/// engine knows about the result.
+class RawaRontekScreen extends ConsumerWidget {
   const RawaRontekScreen({super.key});
 
   @override
-  ConsumerState<RawaRontekScreen> createState() => _RawaRontekScreenState();
-}
-
-class _RawaRontekScreenState extends ConsumerState<RawaRontekScreen> {
-  String? _video;
-  String? _reference;
-  bool _unsupported = false;
-  bool _hovering = false;
-  RepairProgress? _progress;
-  StreamSubscription<RepairProgress>? _watch;
-
-  @override
-  void dispose() {
-    _watch?.cancel();
-    super.dispose();
-  }
-
-  static bool _isVideo(String path) {
-    final lower = path.toLowerCase();
-    return lower.endsWith('.mp4') || lower.endsWith('.mov');
-  }
-
-  void _accept(String path) => setState(() {
-    _unsupported = !_isVideo(path);
-    if (!_unsupported) _video = path;
-    _progress = null;
-  });
-
-  Future<void> _choose() async {
-    final path = await ref.read(pickersProvider).pickVideoFile();
-    if (path != null && mounted) _accept(path);
-  }
-
-  Future<void> _chooseReference() async {
-    final path = await ref.read(pickersProvider).pickVideoFile();
-    if (path != null && mounted) setState(() => _reference = path);
-  }
-
-  void _repair() {
-    final video = _video;
-    if (video == null) return;
-    unawaited(_watch?.cancel());
-    _watch = ref
-        .read(engineProvider)
-        .repairVideo(video, referencePath: _reference)
-        .listen((progress) => setState(() => _progress = progress));
-  }
-
-  void _reset() {
-    unawaited(_watch?.cancel());
-    setState(() {
-      _video = null;
-      _reference = null;
-      _progress = null;
-      _unsupported = false;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
-    final video = _video;
-    final progress = _progress;
-    if (!ref.watch(demoProvider)) {
-      return SimplePage(
+    if (ref.watch(repairerProvider) == null) {
+      return ErasePage(
         title: 'Rawa Rontek',
         subtitle: l.rawaRontekSub,
-        leading: const PixelArt(PixelSprite.pieces, height: 24),
+        mark: repairMark,
         children: [
-          AjianCard(
-            radius: 22,
-            padding: const EdgeInsets.all(22),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Tag(l.lsSoon),
-                const SizedBox(height: 12),
-                Text(
-                  l.rrSoonBody,
-                  style: const TextStyle(fontSize: 15, height: 1.55),
-                ),
-              ],
-            ),
+          EraseCard(
+            children: [
+              Text(
+                l.rrNoEngine,
+                style: const TextStyle(fontSize: 15, height: 1.55),
+              ),
+            ],
           ),
         ],
       );
     }
-    return SimplePage(
+    final flow = ref.watch(repairProvider);
+    // A new key for every step: each starts at its top, with fresh state.
+    final key = ValueKey(flow.step);
+    return switch (flow.step) {
+      RepairStep.choose => _Choose(key: key),
+      RepairStep.prepare => RepairForm(key: key, flow: flow),
+      RepairStep.running => _Running(key: key, status: flow.status),
+      RepairStep.done => RepairDone(
+        key: key,
+        flow: flow,
+        report: flow.status!.report!,
+      ),
+      RepairStep.failed => RepairFailed(key: key, flow: flow),
+    };
+  }
+}
+
+class _Choose extends ConsumerStatefulWidget {
+  const _Choose({super.key});
+
+  @override
+  ConsumerState<_Choose> createState() => _ChooseState();
+}
+
+class _ChooseState extends ConsumerState<_Choose> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    final control = ref.read(repairProvider.notifier);
+    return ErasePage(
       title: 'Rawa Rontek',
       subtitle: l.rrSubtitle,
-      leading: const PixelArt(PixelSprite.pieces, height: 24),
+      mark: repairMark,
       children: [
-        if (video == null)
-          DropTarget(
-            onDragEntered: (_) => setState(() => _hovering = true),
-            onDragExited: (_) => setState(() => _hovering = false),
-            onDragDone: (details) {
-              setState(() => _hovering = false);
-              if (details.files.isNotEmpty) _accept(details.files.first.path);
-            },
-            child: _DropZone(hovering: _hovering, onChoose: _choose),
-          )
-        else if (progress == null)
-          _Chosen(
-            video: video,
-            reference: _reference,
-            onChooseReference: _chooseReference,
-            onRepair: _repair,
-            onReset: _reset,
-          )
-        else
-          _Result(video: video, progress: progress, onReset: _reset),
-        if (_unsupported) ...[
-          const SizedBox(height: 12),
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              l.rrUnsupported,
-              style: const TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                color: AjianColors.warning,
-              ),
+        DropTarget(
+          onDragEntered: (_) => setState(() => _hovering = true),
+          onDragExited: (_) => setState(() => _hovering = false),
+          onDragDone: (details) {
+            setState(() => _hovering = false);
+            final file = details.files.firstOrNull;
+            if (file != null) control.chooseVideo(file.path);
+          },
+          child: _DropZone(
+            hovering: _hovering,
+            onChoose: () => control.pick(
+              ref.read(pickersProvider).pickVideoFile,
+              control.chooseVideo,
             ),
           ),
-        ],
+        ),
+        const RepairNoticeText(),
       ],
     );
   }
@@ -160,6 +106,7 @@ class _DropZone extends StatelessWidget {
   Widget build(BuildContext context) {
     final l = context.l10n;
     return Container(
+      width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 48),
       decoration: BoxDecoration(
         color: hovering ? AjianColors.primaryTint : AjianColors.white,
@@ -179,7 +126,11 @@ class _DropZone extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 12),
-          Text(l.rrDrop, style: AjianText.dialogTitle),
+          Text(
+            l.rrDrop,
+            textAlign: TextAlign.center,
+            style: AjianText.dialogTitle,
+          ),
           const SizedBox(height: 6),
           Text(
             l.rrDropHint,
@@ -194,179 +145,70 @@ class _DropZone extends StatelessWidget {
   }
 }
 
-class _Chosen extends StatelessWidget {
-  const _Chosen({
-    required this.video,
-    required this.reference,
-    required this.onChooseReference,
-    required this.onRepair,
-    required this.onReset,
-  });
+class _Running extends ConsumerWidget {
+  const _Running({super.key, required this.status});
 
-  final String video;
-  final String? reference;
-  final VoidCallback onChooseReference;
-  final VoidCallback onRepair;
-  final VoidCallback onReset;
-
-  @override
-  Widget build(BuildContext context) {
-    final l = context.l10n;
-    return AjianCard(
-      radius: 22,
-      padding: const EdgeInsets.all(22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(video, style: AjianText.mono),
-          const SizedBox(height: 18),
-          Text(l.rrReference, style: AjianText.label),
-          const SizedBox(height: 4),
-          Text(l.rrReferenceHint, style: AjianText.small.copyWith(height: 1.5)),
-          const SizedBox(height: 8),
-          if (reference != null) ...[
-            Text(reference!, style: AjianText.mono),
-            const SizedBox(height: 8),
-          ],
-          OutlinedButton(
-            onPressed: onChooseReference,
-            child: Text(l.rrChooseReference),
-          ),
-          const Divider(height: 36),
-          Wrap(
-            spacing: 10,
-            children: [
-              FilledButton(onPressed: onRepair, child: Text(l.rrStart)),
-              OutlinedButton(onPressed: onReset, child: Text(l.cancel)),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Result extends ConsumerWidget {
-  const _Result({
-    required this.video,
-    required this.progress,
-    required this.onReset,
-  });
-
-  final String video;
-  final RepairProgress progress;
-  final VoidCallback onReset;
+  /// `null` until the engine answered for the first time.
+  final RepairStatus? status;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
-    final fmt = context.fmt;
-    final done = progress.stage == RepairStage.done;
-    final failed = progress.stage == RepairStage.failed;
-    return AjianCard(
-      radius: 22,
-      padding: const EdgeInsets.all(22),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(video, style: AjianText.mono),
-          const SizedBox(height: 16),
-          if (!done && !failed) ...[
-            Text(
-              switch (progress.stage) {
-                RepairStage.reading => l.rrStageReading,
-                RepairStage.rebuilding => l.rrStageRebuilding,
-                _ => l.rrStageChecking,
-              },
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+    final status = this.status;
+    final stage = status?.stage ?? RepairStage.reading;
+    final stopping = status?.stopping ?? false;
+    final part = status == null || status.total == 0
+        ? 0.0
+        : (status.done / status.total).clamp(0.0, 1.0);
+    final percent = '${(part * 100).floor()}%';
+    return ErasePage(
+      title: stopping ? l.rrStopping : l.rrRunning,
+      mark: repairMark,
+      children: [
+        EraseCard(
+          children: [
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                switch (stage) {
+                  RepairStage.reading => l.rrStageReading,
+                  RepairStage.writing => l.rrStageWriting,
+                  RepairStage.checking => l.rrStageChecking,
+                },
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Semantics(
               label: l.rrProgressLabel,
-              value: '${(progress.fraction * 100).round()}%',
+              value: percent,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: progress.fraction,
-                  minHeight: 8,
-                ),
+                child: LinearProgressIndicator(value: part, minHeight: 8),
               ),
             ),
-          ] else if (failed)
-            Text(
-              l.rrFailed,
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: AjianColors.warning,
-              ),
-            )
-          else ...[
-            Row(
-              children: [
-                Expanded(
-                  child: _Side(
-                    title: l.rrBefore,
-                    text: l.rrBeforeText,
-                    good: false,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _Side(
-                    title: l.rrAfter,
-                    text: l.rrAfterText(
-                      fmt.clock(progress.playable ?? Duration.zero),
-                      fmt.clock(progress.duration ?? Duration.zero),
-                    ),
-                    good: true,
-                  ),
-                ),
-              ],
-            ),
-            if (ref.watch(engineProvider).isSimulated) ...[
-              const SizedBox(height: 12),
-              Text(l.simulatedWrite, style: AjianText.muted),
+            const SizedBox(height: 10),
+            Text(l.rrProgress(percent)),
+            if (stage == RepairStage.reading) ...[
+              const SizedBox(height: 6),
+              Text(l.rrReadingNote, style: AjianText.muted),
             ],
+            const SizedBox(height: 14),
+            Text(l.rrStopNote, style: AjianText.muted.copyWith(height: 1.45)),
+            RepairActions([
+              OutlinedButton(
+                onPressed: stopping
+                    ? null
+                    : ref.read(repairProvider.notifier).stop,
+                child: Text(l.stop),
+              ),
+            ]),
           ],
-          if (done || failed) ...[
-            const SizedBox(height: 16),
-            OutlinedButton(onPressed: onReset, child: Text(l.rrAnother)),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _Side extends StatelessWidget {
-  const _Side({required this.title, required this.text, required this.good});
-
-  final String title;
-  final String text;
-  final bool good;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(14),
-    decoration: BoxDecoration(
-      color: good ? AjianColors.intactBg : AjianColors.brokenBg,
-      borderRadius: BorderRadius.circular(14),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(title, style: AjianText.small),
-        const SizedBox(height: 4),
-        Text(
-          text,
-          style: TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
-            color: good ? AjianColors.intactFg : AjianColors.brokenFg,
-          ),
         ),
       ],
-    ),
-  );
+    );
+  }
 }

@@ -54,6 +54,7 @@ dependencies = [
  "ajian-erase",
  "ajian-io",
  "ajian-model",
+ "ajian-repair",
  "ajian-session",
  "libc",
  "serde",

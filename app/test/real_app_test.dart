@@ -67,12 +67,10 @@ void main() {
     expect(find.text('Belum ada perangkat terhubung'), findsOneWidget);
     // Nothing to scan yet.
     expect(_enabled(tester, 'Mulai pindai'), isFalse);
-    // Rawa Rontek is marked as coming.
-    expect(find.text('Segera'), findsOneWidget);
-
+    // Without the engine nobody repairs, and nothing pretends to.
     await tester.tap(find.text('Rawa Rontek'));
     await settle(tester);
-    expect(find.textContaining('belum bisa dipakai'), findsOneWidget);
+    expect(find.textContaining('perbaikan video tidak bisa dipakai'), findsOne);
     expect(find.text('Pilih video'), findsNothing);
 
     await tester.tap(find.text('Sesi tersimpan'));

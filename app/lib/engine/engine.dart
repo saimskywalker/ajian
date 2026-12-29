@@ -94,10 +94,6 @@ abstract interface class Engine {
   /// carries the summary; cancelling the subscription stops the restore.
   Stream<RestoreProgress> restore(RestoreRequest request, String destination);
 
-  /// Rawa Rontek: rebuilds one broken video file. [referencePath] is a
-  /// healthy video from the same device, when the engine needs one.
-  Stream<RepairProgress> repairVideo(String path, {String? referencePath});
-
   /// Releases everything the engine holds.
   Future<void> dispose();
 }

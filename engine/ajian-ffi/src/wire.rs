@@ -169,6 +169,21 @@ pub(crate) enum Request {
     EraseStop {
         job: u64,
     },
+    /// Starts repairing the video `broken` into the new file `output`, which
+    /// must not exist. `reference` is a healthy video of the same camera.
+    /// Both are only read.
+    RepairStart {
+        broken: PathBuf,
+        #[serde(default)]
+        reference: Option<PathBuf>,
+        output: PathBuf,
+    },
+    RepairPoll {
+        job: u64,
+    },
+    RepairStop {
+        job: u64,
+    },
     /// Forgets a job. A job that still runs is told to stop.
     JobClose {
         job: u64,

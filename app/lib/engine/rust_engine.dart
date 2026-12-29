@@ -1069,10 +1069,6 @@ class RustEngine implements Engine {
   }
 
   @override
-  Stream<RepairProgress> repairVideo(String path, {String? referencePath}) =>
-      throw UnsupportedError('The engine cannot repair videos yet');
-
-  @override
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;

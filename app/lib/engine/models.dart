@@ -796,23 +796,3 @@ class RestoreProgress {
   double get fraction =>
       bytesTotal == 0 ? 0 : (bytesDone / bytesTotal).clamp(0, 1).toDouble();
 }
-
-enum RepairStage { reading, rebuilding, checking, done, failed }
-
-/// One step of a Rawa Rontek repair. The last one has [stage] done or
-/// failed.
-class RepairProgress {
-  const RepairProgress({
-    required this.stage,
-    required this.fraction,
-    this.playable,
-    this.duration,
-  });
-
-  final RepairStage stage;
-  final double fraction;
-
-  /// After a repair: how much of the video plays.
-  final Duration? playable;
-  final Duration? duration;
-}

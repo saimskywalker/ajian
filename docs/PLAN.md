@@ -111,7 +111,9 @@ before building the app. It is the product.
       `media_kit` for video), provenance of names and dates, restore plan
       (intact only by default), restore with verification, summary and CSV
       report.
-- [ ] Rawa Rontek: drop a video, before and after, save.
+- [x] Rawa Rontek: drop an MP4 or MOV, add a healthy video when needed, save
+      the repair as a new file, and say what is known and what is not. Pictures
+      are not decoded yet, so there is no before and after.
 - [ ] Sessions: list, resume, reopen.
 - [ ] Long scans: keep the computer awake while a scan or restore runs,
       keep running in the menu bar or tray when the window is closed,

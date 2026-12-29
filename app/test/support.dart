@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:ajian/app.dart';
 import 'package:ajian/engine/engine.dart';
 import 'package:ajian/engine/mock_engine.dart';
+import 'package:ajian/features/rawa_rontek/repair_controller.dart';
 import 'package:ajian/platform/drives.dart';
 import 'package:ajian/platform/pickers.dart';
 import 'package:ajian/state/providers.dart';
@@ -220,6 +221,7 @@ Future<void> pumpRealApp(
           return used;
         }),
         driveServiceProvider.overrideWithValue(drives ?? FakeDrives()),
+        repairerProvider.overrideWithValue(null),
         pickersProvider.overrideWithValue(pickers ?? FakePickers()),
       ],
       child: const AjianApp(),

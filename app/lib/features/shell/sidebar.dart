@@ -13,6 +13,7 @@ import '../../platform/drives.dart';
 import '../home/copy_controller.dart';
 import '../home/home_controller.dart';
 import '../lebur_saketi/erase_controller.dart';
+import '../rawa_rontek/repair_controller.dart';
 import '../scan/session_controller.dart';
 import '../shared/source_text.dart';
 import 'app_shell.dart';
@@ -250,7 +251,9 @@ class _Modes extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
-    final demo = ref.watch(demoProvider);
+    final repairing = ref.watch(
+      repairProvider.select((flow) => flow.step == RepairStep.running),
+    );
     final erasing = ref.watch(
       eraseProvider.select((flow) => flow.step == EraseStep.erasing),
     );
@@ -268,8 +271,7 @@ class _Modes extends ConsumerWidget {
           leading: const PixelArt(PixelSprite.pieces, height: 14),
           label: 'Rawa Rontek',
           subtitle: l.rawaRontekSub,
-          // The repair engine does not exist yet; only the demo plays it.
-          tag: demo ? null : l.soon,
+          tag: repairing ? l.lsRunningTag : null,
           active: location == Routes.rawaRontek,
           collapsed: collapsed,
           onTap: () => context.go(Routes.rawaRontek),
