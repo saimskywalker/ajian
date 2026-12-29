@@ -37,6 +37,15 @@ fn not_started(code: u32) -> OpenError {
     }
 }
 
+/// The answer while an earlier question is still on the screen: it belongs
+/// to a scan that was given up, and only the user can close it.
+fn still_asking() -> OpenError {
+    OpenError {
+        code: "asking",
+        message: "an earlier administrator prompt is still open".to_owned(),
+    }
+}
+
 /// The value of the handle in this process, or why the broker gave none.
 fn handed_over(exit_code: u32) -> Result<u32, OpenError> {
     match Outcome::from_exit_code(exit_code) {
@@ -85,7 +94,7 @@ mod call {
         GetForegroundWindow, GetWindowThreadProcessId, SW_HIDE,
     };
 
-    use super::{handed_over, not_started};
+    use super::{handed_over, not_started, still_asking};
     use crate::device::OpenError;
 
     /// How long the question may stay unanswered.
@@ -119,7 +128,7 @@ mod call {
         disk: u32,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<File, OpenError> {
-        let asking = Asking::new().ok_or_else(|| "an earlier question is still open".to_owned())?;
+        let asking = Asking::new().ok_or_else(still_asking)?;
         let (say, hear) = mpsc::channel();
         thread::Builder::new()
             .name("ajian-uac".to_owned())
@@ -261,6 +270,7 @@ mod tests {
         for code in [0, 2] {
             assert_eq!(not_started(code).code, "failed");
         }
+        assert_eq!(still_asking().code, "asking");
         assert_eq!(handed_over(0x2F8).ok(), Some(0x2F8));
         let refused = |why: Refusal| handed_over(why.exit_code()).unwrap_err();
         assert_eq!(refused(Refusal::NoSuchDisk).code, "replaced");

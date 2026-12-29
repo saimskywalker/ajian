@@ -137,6 +137,23 @@ pub fn extents(answer: &[u8]) -> Option<Vec<u32>> {
     Some(disks)
 }
 
+/// `ERROR_MEDIA_CHANGED`.
+pub const MEDIA_CHANGED: i32 = 1110;
+
+/// Whether the Windows error `code` says that the device behind a handle is
+/// no longer the one that was opened: it does not exist any more, or its
+/// card was changed or taken out.
+#[must_use]
+pub const fn is_disconnect(code: i32) -> bool {
+    matches!(
+        code,
+        // ERROR_DEV_NOT_EXIST, ERROR_NO_SUCH_DEVICE,
+        // ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE,
+        // ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED.
+        55 | 433 | MEDIA_CHANGED | 1112 | 1167 | 1617
+    )
+}
+
 /// How a drive is connected, as far as it matters here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bus {

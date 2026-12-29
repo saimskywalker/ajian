@@ -520,6 +520,9 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&Arc<ScanJob>) -> Opened + Send 
             message,
             access: Some(code),
         };
+        // Before the user is asked for permission.
+        device::refuse_session_place(&scan.device, &scan.session)
+            .map_err(|message| not_read(message, "session_place"))?;
         let opened = device::open(&scan.device, &scan.expected, scan.direct, &|| {
             job.stopping()
         })
@@ -528,7 +531,7 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&Arc<ScanJob>) -> Opened + Send 
             return Err(not_read("the scan was cancelled".to_owned(), "cancelled"));
         }
         device::refuse_same_drive(&opened, &scan.session)
-            .map_err(|message| not_read(message, "failed"))?;
+            .map_err(|message| not_read(message, "session_place"))?;
         let size = opened.size();
         let info = SourceInfo {
             name: scan.name,

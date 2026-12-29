@@ -33,6 +33,8 @@ use crate::jobs::lock;
 #[cfg(target_os = "macos")]
 use crate::media;
 use crate::ranges::Ranges;
+#[cfg(any(windows, test))]
+use crate::watch::{Stop, Watch};
 // The same questions, asked of Windows.
 #[cfg(windows)]
 use crate::windisk::{self as media, geometry};
@@ -102,6 +104,16 @@ enum Identity {
 }
 
 impl Identity {
+    /// Whether `other` is the same drive. On Windows a card in it may be
+    /// another one: that is for [`Watch`] to say.
+    fn is_same_drive(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        if let (Self::Disk(one), Self::Disk(two)) = (self, other) {
+            return one.is_same_drive(two);
+        }
+        self == other
+    }
+
     /// The number the app knows the drive by.
     fn id(&self) -> Option<u64> {
         match self {
@@ -217,53 +229,86 @@ fn is_open_as(medium: &media::Identity, file: &File) -> std::result::Result<bool
     media::is_disk(file, medium.chain).map_err(|media::Unknown| Missing::Unknown)
 }
 
-/// Whether the card in the drive is still the one that was opened.
-type SameMedium = Box<dyn Fn(&File) -> bool + Send + Sync>;
-
-/// The open file of a drive that keeps its name, and its open handle, when
-/// its card is swapped, as Windows has them. What was read from another card
-/// is an error, never data.
+/// The open file of a drive. On Windows it keeps its name, and its open
+/// handle, when its card is swapped: what was read from another card is an
+/// error, never data.
 struct Watched {
     drive: DeviceFile,
     /// `None` where the open file ends with its card.
-    same: Option<SameMedium>,
+    #[cfg(any(windows, test))]
+    watch: Option<Watch>,
 }
 
 impl Watched {
+    /// Watches the card `identity` names, if it can be changed.
     #[cfg(windows)]
-    fn new(drive: DeviceFile, identity: &Identity) -> Self {
-        let same = match identity {
-            Identity::Disk(disk) => match disk.medium {
-                media::Medium::Present(Some(count)) => {
-                    let same: SameMedium = Box::new(move |file| media::same_medium(file, count));
-                    Some(same)
-                }
-                _ => None,
-            },
-            Identity::Unnamed(_) => None,
+    fn new(
+        drive: DeviceFile,
+        identity: &Identity,
+        block: usize,
+    ) -> std::result::Result<Self, OpenError> {
+        let watch = match identity {
+            Identity::Disk(media::Identity {
+                medium: media::Medium::Present(Some(count)),
+                ..
+            }) => {
+                let reader = media::CardReader(drive.file().try_clone().map_err(text)?);
+                let watch = Watch::new(Box::new(reader), &drive, block, *count);
+                Some(watch.map_err(|stop| match stop {
+                    Stop::Gone => OpenError::replaced(),
+                    Stop::Unsure(why) => why.into(),
+                    Stop::Read(error) => text(error).into(),
+                })?)
+            }
+            _ => None,
         };
-        Self { drive, same }
+        Ok(Self { drive, watch })
     }
 
     #[cfg(not(windows))]
-    fn new(drive: DeviceFile, _identity: &Identity) -> Self {
-        Self { drive, same: None }
+    #[allow(clippy::unnecessary_wraps)]
+    fn new(
+        drive: DeviceFile,
+        _identity: &Identity,
+        _block: usize,
+    ) -> std::result::Result<Self, OpenError> {
+        Ok(Self {
+            drive,
+            #[cfg(test)]
+            watch: None,
+        })
+    }
+
+    /// Whether the card is still the one that was opened; `None` when that
+    /// cannot be said now.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn is_same_card(&self) -> Option<bool> {
+        #[cfg(any(windows, test))]
+        if let Some(watch) = &self.watch {
+            return match watch.settle(&self.drive) {
+                Ok(()) => Some(true),
+                Err(Stop::Gone) => Some(false),
+                Err(_) => None,
+            };
+        }
+        Some(true)
     }
 }
 
 impl ReadAt for Watched {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
-        let result = self.drive.read_at(offset, buf);
-        // After the read: a card swapped before or during it is noticed.
-        if let Some(same) = &self.same
-            && !same(self.drive.file())
-        {
-            return Err(ajian_io::Error::Read {
-                offset,
-                source: io::Error::from_raw_os_error(MEDIUM_CHANGED),
-            });
+        #[cfg(any(windows, test))]
+        if let Some(watch) = &self.watch {
+            let failed = |source| ajian_io::Error::Read { offset, source };
+            return watch
+                .read_at(&self.drive, offset, buf)
+                .map_err(|stop| match stop {
+                    Stop::Gone => failed(io::Error::from_raw_os_error(MEDIUM_CHANGED)),
+                    Stop::Unsure(why) => failed(io::Error::other(why)),
+                    Stop::Read(error) => error,
+                });
         }
-        result
+        self.drive.read_at(offset, buf)
     }
 
     fn size(&self) -> u64 {
@@ -275,7 +320,7 @@ impl ReadAt for Watched {
 /// elsewhere any that says the device has gone will do.
 #[cfg(windows)]
 const MEDIUM_CHANGED: i32 = media::MEDIA_CHANGED;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 const MEDIUM_CHANGED: i32 = libc::ENXIO;
 
 /// What the drive could not read.
@@ -351,7 +396,10 @@ impl Device {
             return Err(OpenError::replaced());
         }
         let reader = Cached::new(
-            Aligned::new(Watched::new(DeviceFile::new(file, size), &identity), block),
+            Aligned::new(
+                Watched::new(DeviceFile::new(file, size), &identity, block)?,
+                block,
+            ),
             CACHE_BLOCK,
             CACHE_BLOCKS,
         );
@@ -393,7 +441,13 @@ impl Device {
     /// nothing remembered.
     fn again(&self, expected: &Expected) -> std::result::Result<Self, OpenError> {
         let file = self.file().try_clone().map_err(text)?;
-        Self::new(self.path.clone(), file, expected)
+        let mut device = Self::new(self.path.clone(), file, expected)?;
+        // The count in it may have risen since, for the same card. Asked
+        // after the new one looked at the card, so that it is that one.
+        if device.identity != self.identity && self.replaced() == Some(false) {
+            device.identity = self.identity.clone();
+        }
+        Ok(device)
     }
 
     /// Whether the drive is still there: it is the one under its name, and
@@ -416,8 +470,10 @@ impl Device {
     /// remembers it if so. `None` when the system does not say.
     fn replaced(&self) -> Option<bool> {
         let replaced = match identity_at(&self.path, Some(self.file())) {
-            Ok(there) => there != self.identity,
-            Err(Missing::Gone) => true,
+            Ok(there) if there.is_same_drive(&self.identity) => {
+                !self.reader.inner().inner().is_same_card()?
+            }
+            Ok(_) | Err(Missing::Gone) => true,
             Err(Missing::Unknown) => return None,
         };
         if replaced {
@@ -502,7 +558,9 @@ impl ReadAt for Device {
 /// Why a drive did not open.
 pub(crate) struct OpenError {
     /// For the app: `cancelled`, `refused`, `timed_out`, `replaced` (another
-    /// drive is in its place), `no_card` or `failed`.
+    /// drive is in its place), `no_card`, `asking` (an earlier question is
+    /// still open), `session_place` (its results would be written to it, or
+    /// nobody can say so) or `failed`.
     pub(crate) code: &'static str,
     pub(crate) message: String,
 }
@@ -928,21 +986,38 @@ fn existing_folder(dest: &Path) -> Result<&Path> {
 /// the same physical drive counts, not only the one being scanned. Refuses
 /// as well when the system does not say. The folder need not exist yet.
 pub(crate) fn refuse_same_drive(device: &Device, dest: &Path) -> Result<()> {
+    refuse_place(&device.identity, device.path(), dest)
+}
+
+fn refuse_place(identity: &Identity, source: &Path, dest: &Path) -> Result<()> {
     // Where `missing/..` leads is only known once `missing` exists.
     if dest.components().any(|part| part == Component::ParentDir) {
         return Err("the destination folder must not contain `..`".to_owned());
     }
     let folder = existing_folder(dest)?;
-    let same = match &device.identity {
+    let same = match identity {
         #[cfg(any(target_os = "macos", windows))]
         Identity::Disk(medium) => media::folder_is_on(&medium.chain, folder)?,
         // A file standing in for a drive, in tests.
-        _ => dest_holds_source(device.path(), dest) || folder == device.path(),
+        _ => dest_holds_source(source, dest) || folder == source,
     };
     if same {
         return Err(SAME_DRIVE.to_owned());
     }
     Ok(())
+}
+
+/// As [`refuse_same_drive`] for the session file `session`, before the
+/// drive at `path` is opened and the user is asked for anything. What
+/// cannot be said about the drive itself is left to the opening.
+pub(crate) fn refuse_session_place(path: &Path, session: &Path) -> Result<()> {
+    if !READS_DRIVES || raw_disk(path).is_none() {
+        return Ok(());
+    }
+    let Ok(identity) = identity_at(path, None) else {
+        return Ok(());
+    };
+    refuse_place(&identity, path, session)
 }
 
 /// Opens the new folder `folder` and refuses as [`refuse_same_drive`] does,
@@ -966,6 +1041,8 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::watch::Count;
+    use crate::watch::tests::Slot;
 
     const ANY: Expected = Expected {
         size: None,
@@ -1044,25 +1121,31 @@ mod tests {
         }
     }
 
+    /// A device whose file stands in for the card in `reader`.
+    fn watched(folder: &Folder, reader: &Slot) -> Device {
+        let mut device = opened(folder, 4 * CACHE_BLOCK);
+        let file = OpenOptions::new().read(true).open(device.path()).unwrap();
+        let drive = DeviceFile::new(file, device.size());
+        // What is asked about the card is answered by `reader`.
+        let watch = Watch::new(Box::new(reader.clone()), &drive, 512, 0).unwrap();
+        let watched = Watched {
+            drive,
+            watch: Some(watch),
+        };
+        device.reader = Cached::new(Aligned::new(watched, 512), CACHE_BLOCK, CACHE_BLOCKS);
+        device
+    }
+
     /// A reader whose card is swapped: the open file goes on reading.
     #[test]
     fn nothing_is_read_from_another_card() {
-        use std::sync::atomic::AtomicBool;
-
         let folder = Folder::new("card");
-        let mut device = opened(&folder, 4 * CACHE_BLOCK);
-        let same = Arc::new(AtomicBool::new(true));
-        let asked = Arc::clone(&same);
-        let file = device.file().try_clone().unwrap();
-        let size = device.size();
-        let watched = Watched {
-            drive: DeviceFile::new(file, size),
-            same: Some(Box::new(move |_| asked.load(Ordering::Relaxed))),
-        };
-        device.reader = Cached::new(Aligned::new(watched, 512), CACHE_BLOCK, CACHE_BLOCKS);
+        let reader = Slot::new(vec![7u8; 4 * CACHE_BLOCK]);
+        let device = watched(&folder, &reader);
         let mut buf = [0u8; 16];
         assert_eq!(device.read_at(0, &mut buf).unwrap(), 16);
-        same.store(false, Ordering::Relaxed);
+        // Nothing on it is telling, so the count is enough.
+        reader.set(|fake| fake.count += 1);
         // The data would come, and is not given out.
         let far = u64::try_from(2 * CACHE_BLOCK).unwrap();
         assert!(device.read_at(far, &mut buf).is_err());
@@ -1070,6 +1153,46 @@ mod tests {
         // Not even what is remembered, and it counts as no bad place.
         assert!(device.read_at(0, &mut buf).is_err());
         assert_eq!(device.unreadable(), 0);
+        // The same when it is only asked.
+        let folder = Folder::new("card-asked");
+        let reader = Slot::new(vec![7u8; 4 * CACHE_BLOCK]);
+        let device = watched(&folder, &reader);
+        assert_eq!(device.answers(), Some(true));
+        reader.set(|fake| fake.count += 1);
+        assert_eq!(device.answers(), Some(false));
+        assert!(device.gone());
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_asked_about_fails_the_read_only() {
+        let folder = Folder::new("card-unsure");
+        let reader = Slot::new(vec![7u8; 4 * CACHE_BLOCK]);
+        let device = watched(&folder, &reader);
+        // Once through the cache, and once without it.
+        reader.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned()); 2].into());
+        let mut buf = [0u8; 16];
+        assert!(device.read_at(0, &mut buf).is_err());
+        assert!(!device.gone());
+        assert_eq!(device.unreadable(), 16);
+        assert_eq!(device.read_at(0, &mut buf).unwrap(), 16);
+        assert_eq!(device.unreadable(), 0);
+    }
+
+    #[test]
+    fn a_session_file_may_only_be_kept_elsewhere() {
+        let folder = Folder::new("session-place");
+        let session = folder.0.join("one.ajian");
+        // A file standing in for a drive is looked at once it is open.
+        let file = folder.0.join("drive");
+        assert_eq!(refuse_session_place(&file, &session), Ok(()));
+        // The computer's own drive, which nobody opens for this.
+        #[cfg(target_os = "macos")]
+        {
+            let own = (0..32)
+                .map(|n| PathBuf::from(format!("/dev/disk{n}")))
+                .find(|disk| refuse_session_place(disk, &session) == Err(SAME_DRIVE.to_owned()));
+            assert!(own.is_some());
+        }
     }
 
     #[cfg(not(windows))]

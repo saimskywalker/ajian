@@ -36,6 +36,8 @@ mod scan;
 #[cfg(any(windows, test))]
 mod uac;
 #[cfg(any(windows, test))]
+mod watch;
+#[cfg(any(windows, test))]
 mod windisk;
 mod wire;
 

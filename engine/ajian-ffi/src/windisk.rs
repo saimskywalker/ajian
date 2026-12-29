@@ -5,8 +5,8 @@
 //! same on cheap cards. A drive is therefore told apart by its place in the
 //! system's list of devices together with the moment it arrived there, and a
 //! card in a reader also by how often the reader has seen its card change:
-//! the reader stays when only the card is swapped, and an open handle then
-//! goes on reading, from the other card.
+//! the reader stays when only the card is swapped. Once the drive is open,
+//! `watch.rs` decides what a new count means.
 //!
 //! A destination is followed from the open folder to its volume, and from
 //! there to every drive the volume lies on. It only counts as another drive
@@ -19,7 +19,9 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ajian_broker::disk::{Bus, Description};
+pub(crate) use ajian_broker::disk::{MEDIA_CHANGED, is_disconnect};
 
+use crate::watch::{Count, READY_TRIES};
 use crate::wire::DriveKind;
 
 /// Whether there is a card or disk in the drive.
@@ -63,6 +65,14 @@ impl Identity {
     }
 }
 
+#[cfg(windows)]
+impl Identity {
+    /// Whether `other` is the same drive, whatever card is in it.
+    pub(crate) fn is_same_drive(&self, other: &Self) -> bool {
+        (self.chain, self.arrived, &self.instance) == (other.chain, other.arrived, &other.instance)
+    }
+}
+
 /// The system did not answer, or not with certainty.
 #[derive(Debug)]
 pub(crate) struct Unknown;
@@ -93,22 +103,6 @@ fn texts(list: &[u16]) -> Vec<String> {
         .collect()
 }
 
-/// Whether the Windows error `code` says that the device behind a handle is
-/// no longer the one that was opened: it does not exist any more, or its
-/// card was changed or taken out.
-pub(crate) const fn is_disconnect(code: i32) -> bool {
-    matches!(
-        code,
-        // ERROR_DEV_NOT_EXIST, ERROR_NO_SUCH_DEVICE,
-        // ERROR_MEDIA_CHANGED, ERROR_NO_MEDIA_IN_DRIVE,
-        // ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED.
-        55 | 433 | MEDIA_CHANGED | 1112 | 1167 | 1617
-    )
-}
-
-/// `ERROR_MEDIA_CHANGED`.
-pub(crate) const MEDIA_CHANGED: i32 = 1110;
-
 /// Whether the Windows error `code` says that nothing is under a name, or
 /// that the device behind it has gone.
 const fn is_absent(code: i32) -> bool {
@@ -116,20 +110,62 @@ const fn is_absent(code: i32) -> bool {
     matches!(code, 2 | 3) || is_disconnect(code)
 }
 
-/// What the answer about the card means. `count` is how often it was
-/// changed. A reader says "not ready" (`ERROR_NOT_READY`) when it is empty.
-fn medium_of(count: Result<Option<u32>, Option<i32>>) -> Result<Medium, Unknown> {
-    match count {
+/// `ERROR_NOT_READY`: what an empty reader says, and a drive that starts.
+const NOT_READY: i32 = 21;
+
+/// What the answer about the card means; `answer` is how often it was
+/// changed, or the Windows error.
+fn count_of(answer: Result<Option<u32>, Option<i32>>) -> Count {
+    match answer {
+        Ok(Some(count)) => Count::Is(count),
+        Err(Some(NOT_READY)) => Count::NotReady,
+        // Among them "the media has changed": whoever asks is told that the
+        // handle is of no more use.
+        Err(Some(code)) if is_disconnect(code) => Count::Gone,
         // Without the count nobody would notice a swapped card.
-        Ok(count) => count.map(|n| Medium::Present(Some(n))).ok_or(Unknown),
-        Err(Some(21 | 1112)) => Ok(Medium::Absent),
-        Err(_) => Err(Unknown),
+        Ok(None) => Count::Failed("the drive does not count its cards".to_owned()),
+        Err(code) => Count::Failed(format!(
+            "the drive does not say which card it holds: error {}",
+            code.unwrap_or(0)
+        )),
     }
+}
+
+/// Whether the Windows error `code`, from a read, only says that the card
+/// may have changed or that the drive is not ready. What it is, the count
+/// tells.
+const fn is_restart(code: i32) -> bool {
+    matches!(code, NOT_READY | MEDIA_CHANGED)
+}
+
+/// The card in a drive, for a list or before it is opened. `count` asks for
+/// it as [`count_of`] takes it, `pause` waits before it is asked again.
+fn medium_of(
+    count: &dyn Fn() -> Result<Option<u32>, Option<i32>>,
+    pause: &dyn Fn(),
+) -> Result<Medium, Unknown> {
+    const NO_MEDIA: i32 = 1112;
+
+    for number in 0..READY_TRIES {
+        if number > 0 {
+            pause();
+        }
+        let answer = count();
+        if answer == Err(Some(NO_MEDIA)) {
+            break;
+        }
+        match count_of(answer) {
+            Count::Is(count) => return Ok(Medium::Present(Some(count))),
+            Count::NotReady => {}
+            Count::Gone | Count::Failed(_) => return Err(Unknown),
+        }
+    }
+    Ok(Medium::Absent)
 }
 
 #[cfg(windows)]
 pub(crate) use call::{
-    folder_is_on, geometry, identify, is_disk, list, open_folder_is_on, same_medium,
+    CardReader, folder_is_on, geometry, identify, is_disk, list, open_folder_is_on,
 };
 
 #[cfg(windows)]
@@ -165,15 +201,17 @@ mod call {
     };
     use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_DISK;
 
-    use super::{Identity, Medium, Unknown, is_absent, kind_of, medium_of, texts};
+    use super::{
+        Identity, Medium, Unknown, count_of, is_absent, is_restart, kind_of, medium_of, texts,
+    };
     use crate::Result;
     use crate::device::UNKNOWN_DRIVE;
+    use crate::watch::{Count, Reader};
     use crate::wire::Drive;
 
-    /// How often a drive that says it is empty is asked again, and how long
-    /// to wait in between: one that is busy says the same.
-    const TRIES: u32 = 3;
-    const BETWEEN_TRIES: Duration = Duration::from_millis(50);
+    /// How long to wait before a drive that is not ready is asked again:
+    /// about four seconds in all.
+    const BETWEEN_TRIES: Duration = Duration::from_millis(250);
 
     /// The most units a list of names may have.
     const MAX_LIST: usize = 1 << 20;
@@ -284,33 +322,32 @@ mod call {
         known.then_some(time)
     }
 
-    /// The card in the drive behind `file` now.
-    fn medium_in(file: &File) -> std::result::Result<Medium, Unknown> {
-        let mut answer = Err(Unknown);
-        for number in 0..TRIES {
-            if number > 0 {
-                thread::sleep(BETWEEN_TRIES);
-            }
-            answer = medium_of(
-                ask(file, Query::MediaCount)
-                    .map(|answer| disk::media_count(&answer))
-                    .map_err(|error| error.raw_os_error()),
-            );
-            if matches!(answer, Ok(Medium::Present(_))) {
-                break;
-            }
-        }
-        answer
+    /// How often the card in the drive behind `file` was changed.
+    fn count_in(file: &File) -> std::result::Result<Option<u32>, Option<i32>> {
+        ask(file, Query::MediaCount)
+            .map(|answer| disk::media_count(&answer))
+            .map_err(|error| error.raw_os_error())
     }
 
-    /// Whether the card behind `file` is still the one with the count
-    /// `count`, as far as the reader says. Asked after every read, so that
-    /// nothing read from another card is given out.
-    pub(crate) fn same_medium(file: &File, count: u32) -> bool {
-        match ask(file, Query::MediaCount) {
-            Ok(answer) => disk::media_count(&answer).is_none_or(|now| now == count),
-            // Taken out, or not known: whoever reads on finds out.
-            Err(_) => true,
+    /// A drive whose card can be changed, open for reading.
+    pub(crate) struct CardReader(pub(crate) File);
+
+    impl Reader for CardReader {
+        fn count(&self) -> Count {
+            count_of(count_in(&self.0))
+        }
+
+        fn size(&self) -> Option<u64> {
+            let (sector, count) = geometry(&self.0)?;
+            count.checked_mul(u64::from(sector))
+        }
+
+        fn is_restart(&self, error: &io::Error) -> bool {
+            error.raw_os_error().is_some_and(is_restart)
+        }
+
+        fn pause(&self) {
+            thread::sleep(BETWEEN_TRIES);
         }
     }
 
@@ -338,7 +375,7 @@ mod call {
         let instance = instance_of(interface).ok_or(Unknown)?;
         let arrived = arrival_of(&instance).ok_or(Unknown)?;
         let medium = if description.removable {
-            medium_in(file)?
+            medium_of(&|| count_in(file), &|| thread::sleep(BETWEEN_TRIES))?
         } else {
             Medium::Present(None)
         };
@@ -468,11 +505,13 @@ mod call {
             if !description.is_external() {
                 continue;
             }
-            // An empty reader has no size, and one that cannot be told from
-            // the next cannot be scanned.
-            let (Some((sector, count)), Ok(identity)) =
-                (geometry(&file), identity(&interface, &file, &description))
-            else {
+            // An empty reader has no size. It is not waited for: many have
+            // several slots, and the list is asked for often.
+            let Some((sector, count)) = geometry(&file) else {
+                continue;
+            };
+            // One that cannot be told from the next cannot be scanned.
+            let Ok(identity) = identity(&interface, &file, &description) else {
                 continue;
             };
             let own: Vec<&str> = volumes
@@ -650,14 +689,27 @@ mod tests {
 
     #[test]
     fn a_missing_card_a_missing_answer_and_a_lost_drive_differ() {
+        let medium = |answers: &[Result<Option<u32>, Option<i32>>]| {
+            let asked = std::cell::Cell::new(0usize);
+            let next = || {
+                let at = asked.replace(asked.get() + 1);
+                answers[at.min(answers.len() - 1)]
+            };
+            (medium_of(&next, &|| ()), asked.get())
+        };
+        let present = Medium::Present(Some(3));
+        assert!(matches!(medium(&[Ok(Some(3))]), (Ok(found), 1) if found == present));
+        // One that is only starting, and one that stays empty.
+        let starting = [Err(Some(21)), Err(Some(21)), Ok(Some(3))];
+        assert!(matches!(medium(&starting), (Ok(found), 3) if found == present));
+        assert!(matches!(medium(&[Err(Some(21))]), (Ok(Medium::Absent), 16)));
         assert!(matches!(
-            medium_of(Ok(Some(3))),
-            Ok(Medium::Present(Some(3)))
+            medium(&[Err(Some(1112))]),
+            (Ok(Medium::Absent), 1)
         ));
-        assert!(matches!(medium_of(Err(Some(21))), Ok(Medium::Absent)));
-        assert!(medium_of(Ok(None)).is_err());
-        assert!(medium_of(Err(Some(1))).is_err());
-        assert!(medium_of(Err(None)).is_err());
+        for unknown in [Ok(None), Err(Some(1)), Err(Some(1110)), Err(None)] {
+            assert!(matches!(medium(&[unknown]), (Err(Unknown), 1)));
+        }
         // Bad sectors, a failed device and a busy one say nothing yet.
         for code in [21, 23, 27, 31, 121, 1117] {
             assert!(!is_disconnect(code) && !is_absent(code), "{code}");
@@ -666,5 +718,21 @@ mod tests {
             assert!(is_disconnect(code) && is_absent(code), "{code}");
         }
         assert!(is_absent(2) && !is_disconnect(2));
+    }
+
+    #[test]
+    fn a_failed_question_about_the_card_never_counts_as_the_same_card() {
+        assert_eq!(count_of(Ok(Some(4))), Count::Is(4));
+        // The media has changed, there is none, the drive was pulled out.
+        for code in [1110, 1112, 433, 1167] {
+            assert_eq!(count_of(Err(Some(code))), Count::Gone, "{code}");
+        }
+        assert_eq!(count_of(Err(Some(21))), Count::NotReady);
+        for other in [Ok(None), Err(Some(1)), Err(Some(1117)), Err(None)] {
+            assert!(matches!(count_of(other), Count::Failed(_)));
+        }
+        // The same error from a read is only a reason to ask.
+        assert!(is_restart(1110) && is_restart(21));
+        assert!(!is_restart(23) && !is_restart(1112) && !is_restart(1167));
     }
 }

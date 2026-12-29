@@ -44,8 +44,10 @@ const MAX_ANSWER: usize = 64 << 10;
 const MAX_PATH: usize = 32 << 10;
 
 /// The rights a handle to a drive may have, and no others: to read it and
-/// its attributes, and to wait for it (`FILE_GENERIC_READ`). Everything that
-/// can change a drive needs another one.
+/// its attributes, and to wait for it (`FILE_GENERIC_READ`). Writing data
+/// needs another one. A few control codes that do more than ask, such as
+/// ejecting a card, are allowed with these too; this code sends none of
+/// them, only the questions in [`Query`].
 const READ_RIGHTS: u32 = 0x0012_0089;
 
 fn check(result: i32) -> io::Result<()> {
@@ -437,7 +439,22 @@ pub fn adopt(handle: u32, disk: u32) -> io::Result<File> {
     // closed unless it turns out to be the drive. A value that is no handle
     // makes the first question fail.
     let file = ManuallyDrop::new(unsafe { File::from_raw_handle(raw) });
-    if number_of(&file)? != disk {
+    let there = match number_of(&file) {
+        Ok(there) => there,
+        Err(error) => {
+            // The drive was pulled out on the way. The value comes from the
+            // broker this process started, and it is a handle to a device
+            // that has gone, with the very rights the broker gives: that is
+            // the one it made, so it is closed here. Anything less certain
+            // is left alone.
+            let left = error.raw_os_error().is_some_and(disk::is_disconnect);
+            if left && is_read_only(&file).unwrap_or(false) {
+                drop(ManuallyDrop::into_inner(file));
+            }
+            return Err(error);
+        }
+    };
+    if there != disk {
         return Err(io::Error::other("the helper handed over another drive"));
     }
     // The drive that was asked for: it was made for this process, and is
