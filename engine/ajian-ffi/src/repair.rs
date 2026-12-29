@@ -3,6 +3,7 @@
 //! `ajian-repair` does the work and keeps the promises: the broken video and
 //! the reference are only read, and nothing that exists is overwritten.
 
+use std::fs;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,12 @@ impl RepairJob {
     }
 
     fn run(&self, broken: &Path, reference: Option<&Path>, output: &Path) {
+        // Opening a pipe waits until somebody writes to it, which may be
+        // never. A path that cannot be looked at is for the engine to refuse.
+        let special = |path: &Path| fs::metadata(path).is_ok_and(|data| !data.is_file());
+        if special(broken) || reference.is_some_and(special) {
+            return self.fail(Failure::not_a_file());
+        }
         let mut progress = |progress: Progress| {
             let mut state = lock(&self.state);
             state.stage = stage_name(progress.stage);

@@ -257,3 +257,26 @@ fn a_path_that_is_not_complete_starts_nothing() {
         assert_eq!(answer["error"], "a path is not complete", "{answer}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_with_the_name_of_a_video_is_refused() {
+    let dir = TempDir::new("pipe");
+    let (made, _) = pair();
+    let broken = dir.file("broken.mp4", &made.headless());
+    let pipe = dir.0.join("pipe.mp4");
+    let link = dir.0.join("link.mp4");
+    let run = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(run.unwrap().success());
+    std::os::unix::fs::symlink(&pipe, &link).unwrap();
+    let output = dir.0.join("new.mp4");
+    for (broken, reference) in [
+        (&pipe, None),
+        (&link, None),
+        (&dir.0, None),
+        (&broken, Some(pipe.as_path())),
+    ] {
+        assert_eq!(failure(broken, reference, &output), "read", "{broken:?}");
+    }
+    assert!(!output.exists());
+}

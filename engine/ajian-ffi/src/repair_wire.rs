@@ -57,11 +57,20 @@ pub(crate) const fn stage_name(stage: Stage) -> &'static str {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Failure {
     code: &'static str,
-    /// The engine's own words, for the log.
+    /// The engine's own words, for the log. Without paths: they are private,
+    /// and a name may be made to fake a line of the log.
     detail: Option<String>,
 }
 
 impl Failure {
+    /// One of the videos is no ordinary file.
+    pub(crate) fn not_a_file() -> Self {
+        Self {
+            code: "read",
+            detail: Some("not an ordinary file".to_owned()),
+        }
+    }
+
     /// The engine failed in a way it does not foresee, so an unfinished file
     /// may be left.
     pub(crate) const fn unexpected() -> Self {
@@ -93,9 +102,16 @@ impl From<&Error> for Failure {
             },
             _ => "other",
         };
+        let detail = match error {
+            Error::OutputExists(_) => "the output already exists".to_owned(),
+            Error::Read(ajian_io::Error::Open { source, .. }) => {
+                format!("cannot open a video: {source}")
+            }
+            error => error.to_string(),
+        };
         Self {
             code,
-            detail: Some(error.to_string()),
+            detail: Some(detail),
         }
     }
 }
@@ -226,7 +242,26 @@ mod tests {
         ] {
             let failure = Failure::from(&error);
             assert_eq!(failure.code, code);
-            assert_eq!(failure.detail, Some(error.to_string()));
+            if !matches!(error, Error::OutputExists(_)) {
+                assert_eq!(failure.detail, Some(error.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn no_path_reaches_the_log() {
+        let path = || PathBuf::from("/home/me/secret\nAjian: fake");
+        let open = ajian_io::Error::Open {
+            path: path(),
+            source: ErrorKind::PermissionDenied.into(),
+        };
+        for (error, words) in [
+            (Error::OutputExists(path()), "already exists"),
+            (Error::Read(open), "cannot open a video: permission denied"),
+        ] {
+            let detail = Failure::from(&error).detail.unwrap_or_default();
+            assert!(detail.contains(words), "{detail}");
+            assert!(!detail.contains("secret"), "{detail}");
         }
     }
 
