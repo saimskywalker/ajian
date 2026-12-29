@@ -8,6 +8,7 @@ analyzer:
     - build/**
     - windows/**
     - macos/**
+    - linux/**
     - lib/l10n/gen/**
 
 linter:

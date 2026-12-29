@@ -216,7 +216,8 @@ abstract interface class DriveService {
   Stream<CopyProgress> copyToImage(ExternalDrive drive, String imagePath);
 }
 
-/// Where drives cannot be read yet (Windows, until the helper exists).
+/// Where drives cannot be read yet (Windows and Linux, until the helper
+/// exists).
 class NoDriveService implements DriveService {
   const NoDriveService();
 

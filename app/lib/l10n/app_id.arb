@@ -775,7 +775,7 @@
   "drivesTitle": "Kartu dan drive eksternal",
   "drivesRefresh": "Periksa lagi",
   "drivesEmpty": "Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu tersimpan. Drive akan muncul di sini.",
-  "drivesLater": "Membaca drive secara langsung menyusul di Windows. Untuk sekarang, buka file image dari drive itu.",
+  "drivesLater": "Ajian belum bisa membaca drive secara langsung di sistem operasi ini. Untuk sekarang, buka file image dari drive itu.",
   "drivesWhyCopy": "Ajian hanya membaca: drive disalin dulu ke file image, lalu salinan itu yang dipindai, supaya kartu yang mulai rusak tidak dibebani lebih lama.",
   "driveCopy": "Salin ke file image dulu",
   "driveKindSd": "Kartu SD",

@@ -89,6 +89,7 @@ set(ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../engine")
 set(ENGINE_LIBRARY "${ENGINE_DIR}/target/release/ajian_ffi.dll")
 add_custom_target(ajian_engine ALL
   COMMAND "${CARGO}" build --release -p ajian-ffi
+    --target-dir "${ENGINE_DIR}/target"
   WORKING_DIRECTORY "${ENGINE_DIR}"
   BYPRODUCTS "${ENGINE_LIBRARY}"
   COMMENT "Building the Rust engine"

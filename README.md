@@ -1,7 +1,7 @@
 # Ajian
 
 Bring deleted files back from SD cards, flash drives and disk images. A free
-and open source desktop app for macOS and Windows, with a recovery engine
+and open source desktop app for macOS, Windows and Linux, with a recovery engine
 written in Rust and an interface in Flutter, in Indonesian and English.
 
 ![The start screen: choose where the files were stored](docs/images/home.png)
@@ -53,7 +53,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 
 | | State |
 |---|---|
-| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows app is built in CI but hardly tried |
+| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows and Linux apps have hardly been tried |
 | Deleted files on FAT12/16/32, exFAT and NTFS | Works |
 | Deep scan for JPEG, PNG, HEIC, MP4, MOV, PDF, ZIP and Office files | Works |
 | Copy a card or drive to an image first, then scan it (macOS) | Built, not yet tried on many real cards |
@@ -74,8 +74,10 @@ You need [Flutter](https://docs.flutter.dev/get-started/install) 3.47.7 and
 ```sh
 cd app
 flutter pub get
-flutter run -d macos        # or -d windows
+flutter run -d macos        # or -d windows, -d linux
 ```
+
+On Linux, first install `clang cmake ninja-build pkg-config libgtk-3-dev`.
 
 To look around with sample data and no disk:
 

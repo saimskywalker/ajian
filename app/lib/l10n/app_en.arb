@@ -309,7 +309,7 @@
   "drivesTitle": "Cards and external drives",
   "drivesRefresh": "Check again",
   "drivesEmpty": "Plug in the SD card, flash drive or external hard drive where the files used to be. It will appear here.",
-  "drivesLater": "Reading drives directly comes later on Windows. For now, open an image file of the drive.",
+  "drivesLater": "Ajian cannot read drives directly on this operating system yet. For now, open an image file of the drive.",
   "drivesWhyCopy": "Ajian only reads: the drive is copied to an image file first and the copy is scanned, so a failing card is not worked any longer than needed.",
   "driveCopy": "Copy to an image file first",
   "driveKindSd": "SD card",

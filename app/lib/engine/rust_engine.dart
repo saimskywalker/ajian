@@ -693,7 +693,10 @@ class RustEngine implements Engine {
     final name = 'Ajian ${day.year}-${two(day.month)}-${two(day.day)} $session'
         .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1f]'), '_')
         .replaceAll(RegExp(r'[. ]+$'), '');
-    return name.length > 120 ? name.substring(0, 120).trimRight() : name;
+    // Linux counts bytes, 255 at most; a letter takes up to four.
+    return name.runes.length > 60
+        ? String.fromCharCodes(name.runes.take(60)).trimRight()
+        : name;
   }
 
   @override

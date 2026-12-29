@@ -1,13 +1,13 @@
 # Ajian app
 
-The desktop interface of Ajian, in Flutter, for macOS and Windows.
+The desktop interface of Ajian, in Flutter, for macOS, Windows and Linux.
 
 The interface talks to the recovery engine through one interface,
 `lib/engine/engine.dart`. For the demo and the tests, `MockEngine`
 answers with made-up disks, so every screen can be built and tried.
 
     flutter pub get
-    flutter run -d macos        # or -d windows
+    flutter run -d macos        # or -d windows, -d linux
     flutter analyze
     flutter test
 

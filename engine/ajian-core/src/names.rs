@@ -14,6 +14,13 @@ const RESERVED: [&str; 22] = [
 /// The longest name part kept, in characters.
 const MAX_PART: usize = 200;
 
+/// The longest name part kept, in UTF-8 bytes. Linux takes 255, and
+/// [`Namer::unique`] may still add a number.
+const MAX_PART_BYTES: usize = 240;
+
+/// An ending longer than this is cut like the rest of the name.
+const MAX_EXTENSION: usize = 16;
+
 /// Gives every restored file a path of its own below the destination.
 ///
 /// Names and folders come from the source, which is untrusted: every part is
@@ -95,8 +102,8 @@ fn safe_part(part: &str) -> Option<String> {
             c if c.is_control() => '_',
             c => c,
         })
-        .take(MAX_PART)
         .collect();
+    let cleaned = shorten(cleaned.trim());
     let cleaned = cleaned.trim().trim_end_matches(['.', ' ']);
     if cleaned.is_empty() {
         return None;
@@ -109,6 +116,33 @@ fn safe_part(part: &str) -> Option<String> {
         return Some(format!("_{cleaned}"));
     }
     Some(cleaned.to_owned())
+}
+
+/// `name` within [`MAX_PART`] and [`MAX_PART_BYTES`], with its extension kept.
+fn shorten(name: &str) -> String {
+    let fits = |chars: usize, bytes: usize| chars <= MAX_PART && bytes <= MAX_PART_BYTES;
+    if fits(name.chars().count(), name.len()) {
+        return name.to_owned();
+    }
+    let (stem, ending) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len().saturating_sub(dot) <= MAX_EXTENSION => {
+            name.split_at(dot)
+        }
+        _ => (name, ""),
+    };
+    let mut chars = ending.chars().count();
+    let mut bytes = ending.len();
+    let mut short = String::new();
+    for c in stem.chars() {
+        chars = chars.saturating_add(1);
+        bytes = bytes.saturating_add(c.len_utf8());
+        if !fits(chars, bytes) {
+            break;
+        }
+        short.push(c);
+    }
+    short.push_str(ending);
+    short
 }
 
 #[cfg(test)]
@@ -172,6 +206,28 @@ mod tests {
             namer.path_for(&carved),
             PathBuf::from("Tanpa folder").join("file_000000004000.jpg")
         );
+    }
+
+    #[test]
+    fn long_names_fit_every_filesystem_and_keep_their_ending() {
+        let mut namer = Namer::new();
+        for letter in ["\u{5199}", "\u{0416}", "a", "\u{1F600}"] {
+            let long = item(
+                Some(&letter.repeat(400)),
+                Some(&format!("{}.JPG", letter.repeat(400))),
+                Origin::Filesystem,
+            );
+            for _ in 0..3 {
+                let path = namer.path_for(&long);
+                for part in path.iter().map(|part| part.to_string_lossy()) {
+                    assert!(part.len() <= 255 && part.chars().count() <= 210);
+                }
+                assert!(path.to_string_lossy().ends_with(".JPG"));
+            }
+        }
+        // An "extension" that is itself too long is no extension.
+        let odd = safe_part(&format!("a.{}", "b".repeat(400)));
+        assert_eq!(odd.map(|name| name.len()), Some(MAX_PART));
     }
 
     #[test]
