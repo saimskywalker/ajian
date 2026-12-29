@@ -3,16 +3,23 @@
 //! On macOS a drive is opened through the system's `authopen` (see
 //! `authopen.rs`): one administrator prompt, then the app reads the raw
 //! device itself, read-only. The open drive is kept here by session file
-//! for as long as the app runs, so the session's previews and restores read
-//! the same drive without asking again. After a restart, or once the drive
-//! is gone, the session says so and the drive has to be scanned again.
+//! until the user releases it or the app ends, so the session's previews and
+//! restores read the same drive without asking again, and so does another
+//! scan of it. After a restart, or once the drive is gone, the session says
+//! so and the drive has to be scanned again.
+//!
+//! A name such as `disk4` goes to whatever is plugged in next. Drives are
+//! therefore told apart by the number the system's registry gave them, which
+//! is never used twice.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ajian_core::restore::dest_holds_source;
 use ajian_io::{Aligned, Cached, DeviceFile, ImageFile, ReadAt};
@@ -22,7 +29,8 @@ use ajian_session::Session;
 use crate::authopen::geometry;
 use crate::jobs::lock;
 #[cfg(target_os = "macos")]
-use crate::media::folder_is_on;
+use crate::media;
+use crate::ranges::Ranges;
 use crate::{Result, text};
 
 /// What a session's source identifier starts with when it scanned a drive;
@@ -42,6 +50,10 @@ pub(crate) const DISCONNECTED: &str = "the drive was disconnected";
 pub(crate) const SAME_DRIVE: &str =
     "the destination is on the drive being recovered; choose another disk";
 
+/// How the error starts when nobody can say which drive a destination is on,
+/// such as a mounted disk image. The app looks for it.
+pub(crate) const UNKNOWN_DRIVE: &str = "cannot tell which drive the destination is on";
+
 /// What a system other than macOS answers: Windows and Linux need the
 /// broker, which does not exist yet.
 const NOT_SUPPORTED: &str =
@@ -54,11 +66,111 @@ const CACHE_BLOCKS: usize = 64;
 /// The block size assumed when the device does not say.
 const DEFAULT_BLOCK: usize = 512;
 
+/// How long a drive may take to say that it is still there.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// Which drive this is, whatever its node is called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Identity {
+    /// A disk, by its medium in the system's registry.
+    #[cfg(target_os = "macos")]
+    Disk(media::Identity),
+    /// A file standing in for a drive, in tests.
+    #[cfg(unix)]
+    File { device: u64, inode: u64 },
+    /// The system gives files no number; also only in tests.
+    #[cfg(not(unix))]
+    Unnamed(PathBuf),
+}
+
+impl Identity {
+    /// The number the app knows the drive by.
+    fn id(&self) -> Option<u64> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Disk(medium) => Some(medium.id),
+            #[cfg(unix)]
+            Self::File { inode, .. } => Some(*inode),
+            #[cfg(not(unix))]
+            Self::Unnamed(_) => None,
+        }
+    }
+}
+
+/// What a file that is no disk is known by.
+#[cfg(unix)]
+fn file_identity(_path: &Path, meta: &fs::Metadata) -> Identity {
+    use std::os::unix::fs::MetadataExt;
+
+    Identity::File {
+        device: meta.dev(),
+        inode: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path, _meta: &fs::Metadata) -> Identity {
+    Identity::Unnamed(path.to_path_buf())
+}
+
+/// What is at `path` now; with `file`, only if that is what the open file
+/// reads. `None` when it is not, or nothing is there.
+fn identity_at(path: &Path, file: Option<&File>) -> Option<Identity> {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = disk_name(path) {
+        use std::os::unix::fs::MetadataExt;
+
+        // The registry may change while it is read: then it is asked again.
+        let medium = (0..3).find_map(|_| media::identify(&name))?;
+        if let Some(file) = file {
+            let node = file.metadata().ok()?.rdev();
+            if !medium.has_node(libc::dev_t::try_from(node).ok()?) {
+                return None;
+            }
+        }
+        return Some(Identity::Disk(medium));
+    }
+    let there = file_identity(path, &fs::metadata(path).ok()?);
+    if let Some(file) = file
+        && file_identity(path, &file.metadata().ok()?) != there
+    {
+        return None;
+    }
+    Some(there)
+}
+
+/// What the drive could not read.
+#[derive(Debug, Default)]
+struct Losses {
+    /// What was asked for and never came.
+    bad: Ranges,
+    /// What came after a larger read around it had failed.
+    good: Ranges,
+}
+
+impl Losses {
+    fn failed(&mut self, start: u64, end: u64) {
+        for (from, to) in self.good.missing(start, end) {
+            self.bad.add(from, to);
+        }
+    }
+
+    fn came(&mut self, start: u64, end: u64) {
+        if self.bad.remove(start, end) {
+            self.good.add(start, end);
+        }
+    }
+}
+
 /// A drive, open for reading.
 pub(crate) struct Device {
     /// The device node, such as `/dev/rdisk4`.
     path: PathBuf,
+    identity: Identity,
     reader: Cached<Aligned<DeviceFile>>,
+    losses: Mutex<Losses>,
+    /// Set while a thread waits for the drive to say it is there.
+    checking: AtomicBool,
     /// Set once the system says the device is no longer there. It does not
     /// come back: a card put in again is a new device.
     gone: AtomicBool,
@@ -66,22 +178,33 @@ pub(crate) struct Device {
 
 impl Device {
     /// Reads `file`, opened read-only from `path`, as a drive: whole blocks
-    /// of the size the device states, through a cache.
-    fn new(path: PathBuf, file: File) -> Result<Self> {
+    /// of the size the device states, through a cache. `expected` is the
+    /// drive the user chose.
+    fn new(path: PathBuf, file: File, expected: &Expected) -> std::result::Result<Self, OpenError> {
+        let identity = identity_at(&path, Some(&file)).ok_or_else(OpenError::replaced)?;
+        if expected.id.is_some() && identity.id().is_some() && identity.id() != expected.id {
+            return Err(OpenError::replaced());
+        }
         let (block, size) = match geometry(&file) {
             Some((block, count)) => {
                 let block = usize::try_from(block).unwrap_or(DEFAULT_BLOCK);
                 let size = u64::try_from(block)
                     .ok()
                     .and_then(|b| b.checked_mul(count))
-                    .ok_or("the drive reports a size that is too large")?;
+                    .ok_or_else(|| "the drive reports a size that is too large".to_owned())?;
                 (block, size)
             }
             // Not a disk: a file standing in for one, in tests.
             None => (DEFAULT_BLOCK, file.metadata().map_err(text)?.len()),
         };
         if size == 0 {
-            return Err("the drive has no data to read; is a card in the reader?".to_owned());
+            return Err(OpenError {
+                code: "no_card",
+                message: "the drive has no data to read; is a card in the reader?".to_owned(),
+            });
+        }
+        if expected.size.is_some_and(|expected| expected != size) {
+            return Err(OpenError::replaced());
         }
         let reader = Cached::new(
             Aligned::new(DeviceFile::new(file, size), block),
@@ -90,7 +213,10 @@ impl Device {
         );
         Ok(Self {
             path,
+            identity,
             reader,
+            losses: Mutex::default(),
+            checking: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         })
     }
@@ -109,16 +235,27 @@ impl Device {
         self.gone.load(Ordering::Relaxed)
     }
 
-    /// As if the drive had been pulled out.
-    #[cfg(test)]
-    pub(crate) fn pull_out(&self) {
-        self.gone.store(true, Ordering::Relaxed);
+    /// How many bytes were asked for and could not be read.
+    pub(crate) fn unreadable(&self) -> u64 {
+        lock(&self.losses).bad.total()
     }
 
-    /// Whether the drive is still there: its first block is read again,
-    /// past the cache. A block that is only unreadable does not count.
+    /// The same drive opened once more, to be read from the start with
+    /// nothing remembered.
+    fn again(&self, expected: &Expected) -> std::result::Result<Self, OpenError> {
+        let file = self.file().try_clone().map_err(text)?;
+        Self::new(self.path.clone(), file, expected)
+    }
+
+    /// Whether the drive is still there: it is the one under its name, and
+    /// its first block is read again, past the cache. A block that is only
+    /// unreadable does not count.
     fn answers(&self) -> bool {
         if self.gone() {
+            return false;
+        }
+        if identity_at(&self.path, Some(self.file())).as_ref() != Some(&self.identity) {
+            self.gone.store(true, Ordering::Relaxed);
             return false;
         }
         let mut first = [0u8; 1];
@@ -159,7 +296,8 @@ fn is_disconnect(_error: &io::Error) -> bool {
 impl ReadAt for Device {
     /// Reads through the cache. The cache reads whole blocks, so one bad
     /// sector would hide everything around it: when it fails, just what was
-    /// asked for is read. After the drive is gone nothing is tried again.
+    /// asked for is read, and the cache is left out around that place from
+    /// then on. After the drive is gone nothing is tried again.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
         if self.gone() {
             return Err(ajian_io::Error::Read {
@@ -167,16 +305,31 @@ impl ReadAt for Device {
                 source: io::Error::other(DISCONNECTED),
             });
         }
-        match self.reader.read_at(offset, buf) {
-            Err(error) if !self.left(&error) => self
-                .reader
-                .inner()
-                .read_at(offset, buf)
-                .inspect_err(|error| {
-                    self.left(error);
-                }),
-            result => result,
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let end = offset.saturating_add(len).min(self.size());
+        let block = u64::try_from(CACHE_BLOCK).unwrap_or(1);
+        let around = (
+            offset.saturating_sub(offset.checked_rem(block).unwrap_or(0)),
+            end.checked_next_multiple_of(block).unwrap_or(end),
+        );
+        let known_bad = lock(&self.losses).bad.touches(around.0, around.1);
+        if !known_bad {
+            match self.reader.read_at(offset, buf) {
+                Err(error) if !self.left(&error) => {}
+                result => return result,
+            }
         }
+        let result = self.reader.inner().read_at(offset, buf);
+        match &result {
+            Ok(n) => {
+                let read = offset.saturating_add(u64::try_from(*n).unwrap_or(0));
+                lock(&self.losses).came(offset, read);
+            }
+            // That a drive left says nothing about the place asked for.
+            Err(error) if self.left(error) => {}
+            Err(_) => lock(&self.losses).failed(offset, end),
+        }
+        result
     }
 
     fn size(&self) -> u64 {
@@ -186,9 +339,27 @@ impl ReadAt for Device {
 
 /// Why a drive did not open.
 pub(crate) struct OpenError {
-    /// For the app: `cancelled`, `refused`, `timed_out` or `failed`.
+    /// For the app: `cancelled`, `refused`, `timed_out`, `replaced` (another
+    /// drive is in its place), `no_card` or `failed`.
     pub(crate) code: &'static str,
     pub(crate) message: String,
+}
+
+impl OpenError {
+    fn replaced() -> Self {
+        Self {
+            code: "replaced",
+            message: "another drive is connected in its place; look at the list again".to_owned(),
+        }
+    }
+}
+
+/// The drive the user was shown.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Expected {
+    pub(crate) size: Option<u64>,
+    /// The number the system's registry gave its medium.
+    pub(crate) id: Option<u64>,
 }
 
 impl From<String> for OpenError {
@@ -216,45 +387,68 @@ fn raw_disk(path: &Path) -> Option<PathBuf> {
 
 /// Opens the drive at `path` for reading.
 ///
-/// Normally through the system's administrator prompt; this blocks until
-/// the user has answered it or `cancelled` says to give up. `expected` is
-/// the size the user was shown: a drive of another size took the place of
+/// A drive that is open already and still answers is read again without
+/// asking. Otherwise it goes through the system's administrator prompt; this
+/// blocks until the user has answered it or `cancelled` says to give up.
+/// `expected` is the drive the user was shown: another one took the place of
 /// the one they chose, and is not read. With `direct`, the path is opened
 /// as this user, without a prompt: that only works for what the user may
 /// read anyway, such as a disk image attached with `hdiutil`, and is how
 /// the tests read a real device node.
 pub(crate) fn open(
     path: &Path,
-    expected: Option<u64>,
+    expected: &Expected,
     direct: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> std::result::Result<Device, OpenError> {
-    let device = if direct {
+    let raw = raw_disk(path);
+    let path = raw.as_deref().unwrap_or(path);
+    if let Some(device) = open_already(path) {
+        // It is the one there now; when the user chose another, this says so.
+        return device.again(expected);
+    }
+    if direct {
+        // Only macOS can tell what else lies on a real drive (`media.rs`);
+        // elsewhere only a file may stand in for one. Checked before the
+        // opening, which for a device can have effects of its own.
+        let stand_in = fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .is_file();
+        if !stand_in && !cfg!(target_os = "macos") {
+            return Err(NOT_SUPPORTED.to_owned().into());
+        }
+        if !stand_in && raw.is_none() {
+            return Err(not_whole(path));
+        }
         let file = OpenOptions::new()
             .read(true)
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // Only macOS can tell what else lies on a real drive (`media.rs`);
-        // elsewhere only a file may stand in for one.
-        if !cfg!(target_os = "macos") && !file.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err(NOT_SUPPORTED.to_owned().into());
-        }
-        Device::new(path.to_path_buf(), file)?
-    } else {
-        let Some(raw) = raw_disk(path) else {
-            return Err(format!("{} is not a whole disk", path.display()).into());
-        };
-        let file = open_with_prompt(&raw, cancelled)?;
-        Device::new(raw, file)?
-    };
-    if expected.is_some_and(|size| size != device.size()) {
-        return Err(
-            "another drive is connected in its place; look at the list again"
-                .to_owned()
-                .into(),
-        );
+        return Device::new(path.to_path_buf(), file, expected);
     }
-    Ok(device)
+    let Some(raw) = &raw else {
+        return Err(not_whole(path));
+    };
+    if cfg!(target_os = "macos") {
+        // Without its number, nobody could tell that this is the drive the
+        // user chose. No password is asked for a drive that is not.
+        if expected.id.is_none() {
+            return Err("the request does not say which drive was chosen"
+                .to_owned()
+                .into());
+        }
+        match identity_at(raw, None) {
+            Some(there) if there.id() == expected.id => {}
+            Some(_) => return Err(OpenError::replaced()),
+            None => return Err(format!("{} is not there any more", raw.display()).into()),
+        }
+    }
+    let file = open_with_prompt(raw, cancelled)?;
+    Device::new(raw.clone(), file, expected)
+}
+
+fn not_whole(path: &Path) -> OpenError {
+    format!("{} is not a whole disk", path.display()).into()
 }
 
 /// Disks are asked for their geometry on Unix only.
@@ -285,33 +479,147 @@ fn open_with_prompt(
 
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, Arc<Device>>>> = LazyLock::new(Mutex::default);
 
-/// Keeps `device` open for the session file `session`.
-pub(crate) fn keep(session: &Path, device: Arc<Device>) {
-    lock(&OPEN).insert(session.to_path_buf(), device);
+/// Keeps `device` open for the session file `session`. The other sessions
+/// of the same drive read it from now on, so that it is open once. Those of
+/// a drive that was in its place before have lost theirs.
+pub(crate) fn keep(session: &Path, device: &Arc<Device>) {
+    let mut open = lock(&OPEN);
+    open.retain(|_, old| old.path != device.path || old.identity == device.identity);
+    for old in open.values_mut() {
+        if old.identity == device.identity {
+            *old = Arc::clone(device);
+        }
+    }
+    open.insert(session.to_path_buf(), Arc::clone(device));
 }
 
-/// Lets go of the drive of `session`. A scan or restore that still reads
-/// it keeps it open until it ends.
-pub(crate) fn close(session: &Path) {
+/// Forgets that `session` has a drive. Other sessions keep it.
+pub(crate) fn forget(session: &Path) {
     lock(&OPEN).remove(session);
+}
+
+/// Lets go of the drive of `session`, for every session that reads it. A
+/// scan or restore that still reads it keeps it open until it ends.
+pub(crate) fn release(session: &Path) {
+    if let Some(device) = kept(session) {
+        drop_all(&device);
+    }
+}
+
+fn drop_all(device: &Device) {
+    lock(&OPEN).retain(|_, kept| kept.identity != device.identity);
 }
 
 fn kept(session: &Path) -> Option<Arc<Device>> {
     lock(&OPEN).get(session).cloned()
 }
 
-/// Whether the drive of `session` is open and still gives data. A drive
-/// that stopped giving data is let go of: a card that was pulled out and
-/// put back has to be opened again anyway.
-pub(crate) fn is_open(session: &Path) -> bool {
-    let Some(device) = kept(session) else {
-        return false;
-    };
-    if device.answers() {
-        return true;
+/// The open drive at `path`, if it is still the one there and answers.
+fn open_already(path: &Path) -> Option<Arc<Device>> {
+    let device = lock(&OPEN)
+        .values()
+        .find(|device| device.path == path)
+        .cloned()?;
+    answers_now(&device).then_some(device)
+}
+
+/// Whether `device` says in time that it is still there.
+fn answers_now(device: &Arc<Device>) -> bool {
+    let started = Instant::now();
+    loop {
+        if let Some(Some(answer)) = answers_soon(std::slice::from_ref(device)).first() {
+            return *answer;
+        }
+        // Somebody else is asking it: that takes a moment.
+        if started.elapsed() >= ANSWER_LIMIT {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    lock(&OPEN).remove(session);
-    false
+}
+
+/// Whether each drive of `devices` is still there and gives data; `None`
+/// when it did not say in time. They are asked at the same time, since one
+/// that is failing may take long.
+fn answers_soon(devices: &[Arc<Device>]) -> Vec<Option<bool>> {
+    let started = Instant::now();
+    let waiting: Vec<Option<mpsc::Receiver<bool>>> = devices
+        .iter()
+        .map(|device| {
+            // One that still has not answered an earlier question is not
+            // asked again: the threads would pile up.
+            if device.checking.swap(true, Ordering::AcqRel) {
+                return None;
+            }
+            let (say, hear) = mpsc::channel();
+            let asked = Arc::clone(device);
+            let spawned = thread::Builder::new()
+                .name("ajian-drive-check".to_owned())
+                .spawn(move || {
+                    let answer = asked.answers();
+                    asked.checking.store(false, Ordering::Release);
+                    let _ = say.send(answer);
+                });
+            if spawned.is_err() {
+                device.checking.store(false, Ordering::Release);
+                return None;
+            }
+            Some(hear)
+        })
+        .collect();
+    waiting
+        .into_iter()
+        .zip(devices)
+        .map(|(hear, device)| {
+            if device.gone() {
+                return Some(false);
+            }
+            let left = ANSWER_LIMIT.saturating_sub(started.elapsed());
+            hear?.recv_timeout(left).ok()
+        })
+        .collect()
+}
+
+/// Whether the drive of each of `sessions` is open and still gives data;
+/// `None` when it does not say in time. A drive that stopped giving data is
+/// let go of: a card that was pulled out and put back has to be opened
+/// again anyway.
+pub(crate) fn are_open(sessions: &[PathBuf]) -> Vec<Option<bool>> {
+    let kept: Vec<Option<Arc<Device>>> = sessions.iter().map(|session| kept(session)).collect();
+    // Every drive is asked once, however many sessions read it.
+    let mut drives: Vec<Arc<Device>> = Vec::new();
+    for device in kept.iter().flatten() {
+        if !drives.iter().any(|known| Arc::ptr_eq(known, device)) {
+            drives.push(Arc::clone(device));
+        }
+    }
+    let answers = answers_soon(&drives);
+    for (drive, answer) in drives.iter().zip(&answers) {
+        if *answer == Some(false) {
+            drop_all(drive);
+        }
+    }
+    kept.iter()
+        .map(|device| match device {
+            None => Some(false),
+            Some(device) => drives
+                .iter()
+                .zip(&answers)
+                .find(|(drive, _)| Arc::ptr_eq(drive, device))
+                .and_then(|(_, answer)| *answer),
+        })
+        .collect()
+}
+
+/// As [`are_open`], for one session.
+pub(crate) fn is_open(session: &Path) -> Option<bool> {
+    are_open(&[session.to_path_buf()]).into_iter().next()?
+}
+
+/// As if the drive of `session` had been pulled out.
+#[cfg(test)]
+pub(crate) fn pull_out(session: &Path) {
+    kept(session).unwrap().gone.store(true, Ordering::Relaxed);
 }
 
 /// The device node a session of a drive scanned, from its source
@@ -320,24 +628,42 @@ pub(crate) fn node_of(identifier: &str) -> Option<&str> {
     identifier.strip_prefix(IDENTIFIER_PREFIX)
 }
 
-/// Where a session reads from: its open drive, or the image file `image`.
+/// Where a session reads from.
+pub(crate) struct Source {
+    pub(crate) reader: Arc<dyn ReadAt>,
+    /// The same once more, when it is a drive. It stays open as long as
+    /// this value, whoever releases it meanwhile.
+    pub(crate) device: Option<Arc<Device>>,
+}
+
+/// What `session` reads: its open drive, or the image file `image`.
 pub(crate) fn source_of(
     session_path: &Path,
     session: &Session,
     image: Option<&Path>,
-) -> Result<Arc<dyn ReadAt>> {
+) -> Result<Source> {
     let info = session.source().map_err(text)?;
     if node_of(&info.identifier).is_some() {
         let device = kept(session_path).ok_or(NOT_OPEN)?;
-        return Ok(device);
+        return Ok(Source {
+            reader: Arc::clone(&device) as Arc<dyn ReadAt>,
+            device: Some(device),
+        });
     }
     let image = image.ok_or("the request names no image file")?;
-    Ok(Arc::new(ImageFile::open(image).map_err(text)?))
+    Ok(Source {
+        reader: Arc::new(ImageFile::open(image).map_err(text)?),
+        device: None,
+    })
 }
 
-/// The open drive of a session, if it scanned one.
-pub(crate) fn of_session(session_path: &Path) -> Option<Arc<Device>> {
-    kept(session_path)
+/// An error unless `device` answers now.
+pub(crate) fn require(device: &Arc<Device>) -> Result<()> {
+    if answers_now(device) {
+        Ok(())
+    } else {
+        Err(NOT_OPEN.to_owned())
+    }
 }
 
 /// The name of the disk behind a device node: `disk4` for `/dev/rdisk4`.
@@ -345,6 +671,23 @@ fn disk_name(node: &Path) -> Option<String> {
     let raw = raw_disk(node)?;
     let name = raw.file_name()?.to_str()?;
     name.strip_prefix('r').map(str::to_owned)
+}
+
+/// The nearest folder at or above `dest` that exists: a folder that does not
+/// exist yet is made in it.
+fn existing_folder(dest: &Path) -> Result<&Path> {
+    for path in dest.ancestors() {
+        match fs::metadata(path) {
+            Ok(_) => return Ok(path),
+            // Not a link to something that is missing: where that leads
+            // cannot be said.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(path).is_err() => {}
+            Err(error) => return Err(format!("{UNKNOWN_DRIVE}: {}: {error}", path.display())),
+        }
+    }
+    Err("the destination is not a full path".to_owned())
 }
 
 /// Refuses `dest` when writing there would write to `device`: any volume of
@@ -355,15 +698,12 @@ pub(crate) fn refuse_same_drive(device: &Device, dest: &Path) -> Result<()> {
     if dest.components().any(|part| part == Component::ParentDir) {
         return Err("the destination folder must not contain `..`".to_owned());
     }
-    // A folder that does not exist yet is made in the nearest one that does.
-    let folder = dest
-        .ancestors()
-        .find(|path| path.exists())
-        .ok_or("the destination is not a full path")?;
-    let same = match disk_name(device.path()) {
-        Some(disk) => folder_is_on(&disk, folder)?,
+    let folder = existing_folder(dest)?;
+    let same = match &device.identity {
+        #[cfg(target_os = "macos")]
+        Identity::Disk(medium) => media::folder_is_on(&medium.chain, folder)?,
         // A file standing in for a drive, in tests.
-        None => dest_holds_source(device.path(), dest),
+        _ => dest_holds_source(device.path(), dest) || folder == device.path(),
     };
     if same {
         return Err(SAME_DRIVE.to_owned());
@@ -371,21 +711,23 @@ pub(crate) fn refuse_same_drive(device: &Device, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// No other system opens a real drive, so this is never reached there; the
-/// safe answer all the same.
-#[cfg(not(target_os = "macos"))]
-fn folder_is_on(_disk: &str, folder: &Path) -> Result<bool> {
-    Err(format!(
-        "cannot tell which drive {} is on",
-        folder.display()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
+
+    const ANY: Expected = Expected {
+        size: None,
+        id: None,
+    };
+
+    fn sized(size: u64) -> Expected {
+        Expected {
+            size: Some(size),
+            id: None,
+        }
+    }
 
     #[test]
     fn only_whole_disks_go_to_the_helper() {
@@ -420,7 +762,7 @@ mod tests {
 
     #[test]
     fn a_path_that_is_not_a_disk_is_refused_before_any_prompt() {
-        let error = open(Path::new("/etc/hosts"), None, false, &|| false)
+        let error = open(Path::new("/etc/hosts"), &ANY, false, &|| false)
             .err()
             .unwrap();
         assert_eq!(error.code, "failed");
@@ -431,9 +773,9 @@ mod tests {
     fn an_empty_file_is_no_drive() {
         let path = std::env::temp_dir().join(format!("ajian-empty-drive-{}", std::process::id()));
         fs::write(&path, b"").unwrap();
-        let error = open(&path, None, true, &|| false).err().unwrap();
+        let error = open(&path, &ANY, true, &|| false).err().unwrap();
         let _ = fs::remove_file(&path);
-        assert!(error.message.contains("no data"));
+        assert_eq!(error.code, "no_card");
     }
 
     struct Folder(PathBuf);
@@ -455,7 +797,7 @@ mod tests {
     fn opened(folder: &Folder, len: usize) -> Device {
         let path = folder.0.join("drive");
         fs::write(&path, vec![7u8; len]).unwrap();
-        open(&path, None, true, &|| false).ok().unwrap()
+        open(&path, &ANY, true, &|| false).ok().unwrap()
     }
 
     #[test]
@@ -475,9 +817,9 @@ mod tests {
         let folder = Folder::new("swapped");
         let path = folder.0.join("drive");
         fs::write(&path, vec![0u8; 8192]).unwrap();
-        assert!(open(&path, Some(8192), true, &|| false).is_ok());
-        let error = open(&path, Some(4096), true, &|| false).err().unwrap();
-        assert!(error.message.contains("another drive"));
+        assert!(open(&path, &sized(8192), true, &|| false).is_ok());
+        let error = open(&path, &sized(4096), true, &|| false).err().unwrap();
+        assert_eq!(error.code, "replaced");
     }
 
     #[test]
@@ -512,5 +854,128 @@ mod tests {
             refuse_same_drive(&device, &other.0.join("new").join("one")),
             Ok(())
         );
+    }
+
+    /// Two cards of the same model have the same size: only their numbers
+    /// tell them apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_of_the_same_size_in_its_place_is_not_taken_for_it() {
+        let folder = Folder::new("same-size");
+        let device = opened(&folder, 4096);
+        let path = device.path().to_path_buf();
+        let chosen = Expected {
+            size: Some(4096),
+            id: device.identity.id(),
+        };
+        assert!(open(&path, &chosen, true, &|| false).is_ok());
+        assert!(device.answers());
+
+        let other = folder.0.join("other");
+        fs::write(&other, vec![9u8; 4096]).unwrap();
+        fs::rename(&other, &path).unwrap();
+        let error = open(&path, &chosen, true, &|| false).err().unwrap();
+        assert_eq!(error.code, "replaced");
+        // The one that was open is known to be gone, too.
+        let device = Arc::new(device);
+        assert_eq!(require(&device), Err(NOT_OPEN.to_owned()));
+        assert!(device.gone());
+    }
+
+    #[test]
+    fn a_drive_is_open_once_and_can_be_let_go_of() {
+        let folder = Folder::new("once");
+        let device = Arc::new(opened(&folder, 4096));
+        let (one, two) = (folder.0.join("one"), folder.0.join("two"));
+        keep(&one, &device);
+        // Scanned again: the drive that is open is used, not the path.
+        let again = Arc::new(open(device.path(), &ANY, false, &|| false).ok().unwrap());
+        keep(&two, &again);
+        assert!(Arc::ptr_eq(&kept(&one).unwrap(), &again));
+        assert_eq!(are_open(&[one.clone(), two.clone()]), [Some(true); 2]);
+        assert_eq!(is_open(&folder.0.join("three")), Some(false));
+        // One session less, and then none.
+        forget(&two);
+        assert_eq!(is_open(&one), Some(true));
+        keep(&two, &again);
+        release(&one);
+        assert_eq!(are_open(&[one, two]), [Some(false); 2]);
+        assert!(open(device.path(), &ANY, false, &|| false).is_err());
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_holds_nobody_up() {
+        let folder = Folder::new("busy");
+        let device = Arc::new(opened(&folder, 4096));
+        let session = folder.0.join("one");
+        keep(&session, &device);
+        device.checking.store(true, Ordering::Release);
+        assert_eq!(is_open(&session), None);
+        // Not knowing does not let go of it.
+        device.checking.store(false, Ordering::Release);
+        assert_eq!(is_open(&session), Some(true));
+        release(&session);
+    }
+
+    /// The drive says it is larger than what can be read, by a real failed
+    /// read of the system.
+    #[test]
+    fn what_a_drive_cannot_read_is_counted_once() {
+        const KIB: usize = 1024;
+        let folder = Folder::new("losses");
+        let device = opened(&folder, 2048 * KIB);
+        let file = OpenOptions::new().write(true).open(device.path()).unwrap();
+        file.set_len(1024 * 1024 + 64 * 1024).unwrap();
+        let mut buf = vec![0u8; 1024 * KIB];
+
+        assert_eq!(device.read_at(0, &mut buf).unwrap(), 1024 * KIB);
+        assert_eq!(device.unreadable(), 0);
+        for _ in 0..2 {
+            let read = device.read_at(1024 * 1024, &mut buf);
+            assert!(matches!(read, Err(ajian_io::Error::Read { .. })));
+            assert_eq!(device.unreadable(), 1024 * 1024);
+        }
+        // A smaller read gets what is there, although the block of the
+        // cache around it fails; and that stays known.
+        let mut piece = vec![0u8; 64 * KIB];
+        assert_eq!(device.read_at(1024 * 1024, &mut piece).unwrap(), 64 * KIB);
+        assert!(piece.iter().all(|b| *b == 7));
+        assert_eq!(device.unreadable(), 960 * 1024);
+        assert!(device.read_at(1024 * 1024, &mut buf).is_err());
+        assert_eq!(device.unreadable(), 960 * 1024);
+        assert!(!device.gone());
+        // Scanned again, it starts with nothing held against it.
+        assert_eq!(device.again(&ANY).ok().unwrap().unreadable(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_nobody_can_place_is_refused() {
+        let folder = Folder::new("dest-odd");
+        let device = opened(&folder, 512);
+        let other = Folder::new("dest-odd-other");
+        let link = other.0.join("link");
+        std::os::unix::fs::symlink(other.0.join("nowhere"), &link).unwrap();
+        let file = other.0.join("file");
+        fs::write(&file, b"x").unwrap();
+        for dest in [link.join("out"), file.join("out")] {
+            let error = refuse_same_drive(&device, &dest).unwrap_err();
+            assert!(error.starts_with(UNKNOWN_DRIVE), "{error}");
+        }
+        assert!(refuse_same_drive(&device, Path::new("relative")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_partition_is_no_drive() {
+        let error = open(Path::new("/dev/null"), &ANY, true, &|| false)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("not a whole disk"));
+        // The prompt is not even shown without knowing which drive is meant.
+        let error = open(Path::new("/dev/disk9999"), &ANY, false, &|| false)
+            .err()
+            .unwrap();
+        assert!(error.message.contains("which drive"));
     }
 }

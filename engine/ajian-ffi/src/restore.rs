@@ -13,7 +13,7 @@ use ajian_io::ReadAt;
 use ajian_session::{ItemId, Session};
 use serde::Serialize;
 
-use crate::device::{self, DISCONNECTED};
+use crate::device::{self, DISCONNECTED, Device, Source};
 use crate::jobs::{self, Job, lock};
 use crate::{Result, text};
 
@@ -25,6 +25,9 @@ struct FileResult {
     path: Option<String>,
     /// Why it was not written.
     error: Option<String>,
+    /// Whether that is because the source could not be read; otherwise the
+    /// destination is to blame.
+    unreadable: bool,
 }
 
 /// The state of a restore, as the app polls it.
@@ -41,6 +44,8 @@ pub(crate) struct RestoreState {
     saved: u64,
     saved_bytes: u64,
     failed: u64,
+    /// Those of the failed ones the source could not give.
+    unreadable: u64,
     done: bool,
     cancelled: bool,
     /// Why the restore as a whole could not go on.
@@ -84,7 +89,12 @@ impl RestoreJob {
                 state.saved = state.saved.saturating_add(1);
                 state.saved_bytes = state.saved_bytes.saturating_add(bytes);
             }
-            None => state.failed = state.failed.saturating_add(1),
+            None => {
+                state.failed = state.failed.saturating_add(1);
+                if result.unreadable {
+                    state.unreadable = state.unreadable.saturating_add(1);
+                }
+            }
         }
         state.results.push(result);
     }
@@ -134,9 +144,12 @@ pub(crate) fn start(
     folder: Option<&str>,
 ) -> Result<Started> {
     let session = Session::open(session_path).map_err(text)?;
-    let source = device::source_of(session_path, &session, image)?;
-    let drive = device::of_session(session_path);
-    if let Some(drive) = &drive {
+    // One lookup for the reading and the check: a drive released meanwhile
+    // must not leave the reading without the check.
+    let Source { reader, device } = device::source_of(session_path, &session, image)?;
+    if let Some(drive) = &device {
+        // First whether it is there: without it no destination can be judged.
+        device::require(drive)?;
         device::refuse_same_drive(drive, dest)?;
     }
     if let Some(image) = image
@@ -165,11 +178,14 @@ pub(crate) fn start(
         .spawn(move || {
             // A panic must end the job, not leave it running for ever.
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                run(&job, source.as_ref(), &session, &ids, &target)?;
-                match drive {
-                    Some(drive) if drive.gone() => Err(DISCONNECTED.to_owned()),
-                    _ => Ok(()),
-                }
+                run(
+                    &job,
+                    reader.as_ref(),
+                    device.as_deref(),
+                    &session,
+                    &ids,
+                    &target,
+                )
             }));
             let mut state = lock(&job.state);
             state.error = match outcome {
@@ -191,6 +207,7 @@ pub(crate) fn start(
 fn run(
     job: &RestoreJob,
     source: &dyn ReadAt,
+    device: Option<&Device>,
     session: &Session,
     ids: &[i64],
     target: &Path,
@@ -209,22 +226,32 @@ fn run(
         if job.cancel.load(Ordering::Relaxed) {
             break;
         }
-        let failed = |error: String| FileResult {
+        let failed = |error: String, unreadable: bool| FileResult {
             id: *id,
             path: None,
             error: Some(error),
+            unreadable,
         };
         let item = match session.item(ItemId(*id)) {
             Ok(Some(stored)) => stored.item,
             Ok(None) => {
-                job.record(0, failed("the session has no such item".to_owned()), None);
+                job.record(
+                    0,
+                    failed("the session has no such item".to_owned(), true),
+                    None,
+                );
                 continue;
             }
             Err(error) => {
-                job.record(0, failed(text(error)), None);
+                job.record(0, failed(text(error), true), None);
                 continue;
             }
         };
+        if device.is_some_and(Device::gone) {
+            // Nothing more can be read; each file says so without a try.
+            job.record(item.size, failed(DISCONNECTED.to_owned(), true), None);
+            continue;
+        }
         let relative = namer.path_for(&item);
         let path = target.join(&relative);
         lock(&job.state).current = Some(relative.to_string_lossy().into_owned());
@@ -237,11 +264,167 @@ fn run(
                     id: *id,
                     path: Some(path.to_string_lossy().into_owned()),
                     error: None,
+                    unreadable: false,
                 },
                 Some(bytes),
             ),
-            Err(error) => job.record(item.size, failed(text(error)), None),
+            Err(error) => {
+                let unreadable = matches!(
+                    error,
+                    ajian_core::Error::Io(_) | ajian_core::Error::BadExtents
+                );
+                job.record(item.size, failed(text(error), unreadable), None);
+            }
         }
     }
+    if device.is_some_and(Device::gone) {
+        return Err(DISCONNECTED.to_owned());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ajian_model::{Extent, FoundItem, Origin, State};
+    use ajian_session::SourceInfo;
+
+    use super::*;
+    use crate::device::{Expected, IDENTIFIER_PREFIX};
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_drive(session: &Path, drive: &Path) {
+        let opened = device::open(drive, &Expected::default(), true, &|| false);
+        device::keep(session, &Arc::new(opened.ok().unwrap()));
+    }
+
+    /// A session of a stand-in drive with one item per kilobyte, and the
+    /// drive open.
+    fn session(name: &str) -> (Folder, PathBuf, Vec<i64>) {
+        let folder =
+            std::env::temp_dir().join(format!("ajian-restore-{name}-{}", std::process::id()));
+        fs::create_dir_all(folder.join("out")).unwrap();
+        fs::create_dir_all(folder.join("card")).unwrap();
+        let drive = folder.join("card").join("drive");
+        fs::write(&drive, vec![7u8; 4096]).unwrap();
+        let path = folder.join("one.ajian");
+        let info = SourceInfo {
+            name: "x".to_owned(),
+            size: 4096,
+            identifier: format!("{IDENTIFIER_PREFIX}{}", drive.display()),
+            started: 0,
+        };
+        let items: Vec<FoundItem> = (0..4)
+            .map(|n| {
+                FoundItem::new(
+                    1024,
+                    vec![Extent::new(n * 1024, 1024)],
+                    Origin::Filesystem,
+                    State::Deleted,
+                )
+            })
+            .collect();
+        let ids = Session::create(&path, &info)
+            .unwrap()
+            .add_items(&items)
+            .unwrap();
+        open_drive(&path, &drive);
+        let ids = ids.into_iter().map(|id| id.0).collect();
+        (Folder(folder), path, ids)
+    }
+
+    fn wait(job: u64) -> RestoreState {
+        let started = Instant::now();
+        loop {
+            let state = jobs::restore(job).unwrap().snapshot();
+            if state.done {
+                return state;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_missing_drive_is_said_first_and_nothing_is_made() {
+        let (folder, path, ids) = session("missing");
+        let new = folder.0.join("out").join("new");
+        // Even for a destination that would be refused as well.
+        for dest in [&folder.0.join("card"), &new] {
+            device::pull_out(&path);
+            let refused = start(None, &path, ids.clone(), dest, Some("Ajian")).err();
+            assert_eq!(refused.as_deref(), Some(device::NOT_OPEN));
+            assert!(!new.exists());
+            open_drive(&path, &folder.0.join("card").join("drive"));
+        }
+        device::release(&path);
+    }
+
+    /// The reader and the check come from one lookup.
+    #[test]
+    fn a_drive_released_during_the_start_is_still_protected() {
+        let (folder, path, _) = session("released");
+        let opened = Session::open(&path).unwrap();
+        let source = device::source_of(&path, &opened, None).unwrap();
+        device::release(&path);
+        let drive = source.device.unwrap();
+        assert!(device::require(&drive).is_ok());
+        assert_eq!(
+            device::refuse_same_drive(&drive, &folder.0.join("card")),
+            Err(device::SAME_DRIVE.to_owned())
+        );
+        // From here on, the session has no drive.
+        assert!(device::source_of(&path, &opened, None).is_err());
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_not_blamed_on_the_destination() {
+        let (folder, path, ids) = session("unreadable");
+        let drive = folder.0.join("card").join("drive");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&drive)
+            .unwrap()
+            .set_len(2048)
+            .unwrap();
+        let started = start(None, &path, ids, &folder.0.join("out"), None).unwrap();
+        let state = wait(started.job);
+        assert_eq!((state.saved, state.failed, state.unreadable), (2, 2, 2));
+        assert_eq!(state.error, None);
+        device::release(&path);
+    }
+
+    #[test]
+    fn a_drive_that_leaves_ends_the_restore() {
+        let (folder, path, ids) = session("leaves");
+        let opened = Session::open(&path).unwrap();
+        let source = device::source_of(&path, &opened, None).unwrap();
+        device::pull_out(&path);
+        let job = RestoreJob {
+            cancel: AtomicBool::new(false),
+            state: Mutex::default(),
+        };
+        let out = folder.0.join("out");
+        let ended = run(
+            &job,
+            source.reader.as_ref(),
+            source.device.as_deref(),
+            &opened,
+            &ids,
+            &out,
+        );
+        assert_eq!(ended, Err(DISCONNECTED.to_owned()));
+        let state = job.snapshot();
+        assert_eq!((state.saved, state.failed, state.unreadable), (0, 4, 4));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        device::release(&path);
+    }
 }

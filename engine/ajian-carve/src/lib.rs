@@ -36,6 +36,13 @@ pub use reader::ExtentReader;
 /// How much is read from the source at a time.
 const CHUNK: u64 = 1 << 20;
 
+/// How much is read at a time in a chunk that failed as a whole.
+const PIECE: u64 = 64 << 10;
+
+/// After this many failed pieces in a row the rest of a chunk is given up:
+/// a dying drive may take seconds for each.
+const MAX_FAILED_PIECES: u32 = 4;
+
 /// Signatures that end further into a file than this are not searched for.
 const MAX_HEAD: usize = 1 << 16;
 
@@ -241,8 +248,9 @@ impl<'a> Carver<'a> {
     /// extent for the whole source. `progress` is called before every chunk
     /// and can stop the scan; the result then holds what was done so far.
     ///
-    /// A chunk that cannot be read is skipped and counted: bad sectors do
-    /// not end a scan.
+    /// A chunk that cannot be read is read again in smaller pieces. What
+    /// still cannot be read is skipped and counted: bad sectors do not end a
+    /// scan.
     ///
     /// Whole files reach `sink` in the order of their offsets. A file whose
     /// structure breaks off is held back until the scan has passed the space
@@ -342,6 +350,56 @@ fn read_full(source: &dyn ReadAt, offset: u64, buf: &mut [u8]) -> ajian_io::Resu
     Ok(done)
 }
 
+/// Reads the chunk at `pos` in pieces, after it failed as a whole: its first
+/// `body` bytes, and then the few bytes behind them that a signature at the
+/// end needs. The parts of the body that cannot be read are added to `holes`
+/// and left as zeros. Returns how much of `buf` may be looked at.
+fn read_pieces(
+    source: &dyn ReadAt,
+    pos: u64,
+    buf: &mut [u8],
+    body: usize,
+    block: u64,
+    holes: &mut Vec<Extent>,
+) -> usize {
+    buf.fill(0);
+    // Whole blocks, so that a block is never read by halves.
+    let piece = PIECE
+        .checked_div(block)
+        .unwrap_or(1)
+        .max(1)
+        .saturating_mul(block);
+    let piece = usize::try_from(piece).unwrap_or(usize::MAX);
+    let at = |from: usize| pos.saturating_add(u64::try_from(from).unwrap_or(u64::MAX));
+    let mut failed = 0u32;
+    let mut from = 0usize;
+    while from < body {
+        let mut to = from.saturating_add(piece).min(body);
+        let read = failed < MAX_FAILED_PIECES
+            && buf
+                .get_mut(from..to)
+                .is_some_and(|part| read_full(source, at(from), part).is_ok());
+        if read {
+            failed = 0;
+        } else {
+            failed = failed.saturating_add(1);
+            if failed > MAX_FAILED_PIECES {
+                to = body;
+            }
+            if let Some(part) = buf.get_mut(from..to) {
+                // A read that failed may have filled a part.
+                part.fill(0);
+            }
+            holes.push(Extent::new(at(from), at(to).saturating_sub(at(from))));
+        }
+        from = to;
+    }
+    let behind = buf
+        .get_mut(body..)
+        .and_then(|rest| read_full(source, at(body), rest).ok());
+    body.saturating_add(behind.unwrap_or(0))
+}
+
 /// A file whose structure breaks off, waiting for its gap search.
 struct Pending {
     start: u64,
@@ -432,19 +490,36 @@ impl Run<'_, '_> {
                 let Some(target) = buf.get_mut(..want) else {
                     break;
                 };
-                let data = match read_full(self.source, pos, target) {
-                    Ok(n) => buf.get(..n).unwrap_or_default(),
+                // The parts of the chunk that cannot be read, in order.
+                let mut holes: Vec<Extent> = Vec::new();
+                let filled = match read_full(self.source, pos, target) {
+                    Ok(n) => n,
                     Err(_) => {
                         self.stats.read_errors = self.stats.read_errors.saturating_add(1);
+                        let filled = if small_blocks {
+                            read_pieces(self.source, pos, target, wanted_body, block, &mut holes)
+                        } else {
+                            holes.push(Extent::new(pos, chunk_len));
+                            0
+                        };
+                        let lost = holes.iter().fold(0u64, |sum, h| sum.saturating_add(h.len));
                         self.stats.bytes_unreadable =
-                            self.stats.bytes_unreadable.saturating_add(chunk_len);
-                        next = carver.align_up(chunk_end);
-                        continue;
+                            self.stats.bytes_unreadable.saturating_add(lost);
+                        filled
                     }
                 };
+                let data = buf.get(..filled).unwrap_or_default();
 
                 let mut candidate = Some(pos);
                 while let Some(at) = candidate.filter(|&at| at < chunk_end) {
+                    let hole = holes
+                        .iter()
+                        .filter_map(|hole| Some((hole.offset, hole.end()?)))
+                        .find(|&(start, end)| start <= at && at < end);
+                    if let Some((_, end)) = hole {
+                        candidate = carver.align_up(end);
+                        continue;
+                    }
                     let head = usize::try_from(at.saturating_sub(pos))
                         .ok()
                         .and_then(|from| data.get(from..))

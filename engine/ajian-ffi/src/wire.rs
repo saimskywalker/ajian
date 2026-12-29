@@ -38,6 +38,13 @@ pub(crate) enum Request {
         /// one they chose, and is refused.
         #[serde(default)]
         size: Option<u64>,
+        /// The number the system's registry gave the drive's medium. Another
+        /// drive has another one, even with the same name and size.
+        #[serde(default)]
+        registry_id: Option<u64>,
+        /// What kind of drive it is, for the texts about its session.
+        #[serde(default)]
+        kind: Option<DriveKind>,
         session: PathBuf,
         #[serde(default = "yes")]
         deep: bool,
@@ -61,16 +68,21 @@ pub(crate) enum Request {
     ScanStop {
         job: u64,
     },
+    /// Ends a scan as if it had never been started: its session file is
+    /// removed and its drive let go of.
+    ScanCancel {
+        job: u64,
+    },
     /// What a session file scanned and how much it holds.
     SessionInfo {
         session: PathBuf,
     },
-    /// Whether the drive of a session is open and still gives data.
+    /// Whether the drives of these sessions are open and still give data.
     DeviceStatus {
-        session: PathBuf,
+        sessions: Vec<PathBuf>,
     },
-    /// Lets go of the drive of a session. Its previews and restores then
-    /// need the drive scanned again.
+    /// Lets go of the drive of a session, for every session that reads it.
+    /// Previews and restores then need the drive scanned again.
     DeviceClose {
         session: PathBuf,
     },
@@ -201,6 +213,32 @@ impl From<KindName> for Kind {
     }
 }
 
+/// What kind of drive a session scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DriveKind {
+    SdCard,
+    UsbStick,
+    External,
+}
+
+impl DriveKind {
+    /// The number a session file keeps for it.
+    pub(crate) const fn number(self) -> u64 {
+        match self {
+            Self::SdCard => 1,
+            Self::UsbStick => 2,
+            Self::External => 3,
+        }
+    }
+
+    pub(crate) fn from_number(number: u64) -> Option<Self> {
+        [Self::SdCard, Self::UsbStick, Self::External]
+            .into_iter()
+            .find(|kind| kind.number() == number)
+    }
+}
+
 /// A state as the app names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,7 +294,9 @@ pub(crate) struct Started {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct DeviceStatus {
-    pub(crate) open: bool,
+    /// One answer per session, in the order they were named; `None` when
+    /// the drive did not say in time.
+    pub(crate) open: Vec<Option<bool>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,9 +339,12 @@ pub(crate) struct SessionInfo {
     pub(crate) image: String,
     /// The device node of the drive the session scanned, if it scanned one.
     pub(crate) device: Option<String>,
+    /// What kind of drive that was, if the app said so.
+    pub(crate) drive_kind: Option<DriveKind>,
     /// Whether that drive is open in this run of the app and still gives
-    /// data; previews and restores need it.
-    pub(crate) device_open: bool,
+    /// data; previews and restores need it. `None` when it does not say in
+    /// time.
+    pub(crate) device_open: Option<bool>,
     pub(crate) started: i64,
     pub(crate) items: u64,
     pub(crate) found: KindCounts,
@@ -312,6 +355,8 @@ pub(crate) struct SessionInfo {
     /// Bytes nobody looked at: no known filesystem describes them, and there
     /// was no deep scan.
     pub(crate) unsearched: u64,
+    /// Bytes that could not be read during the scan.
+    pub(crate) unreadable: u64,
 }
 
 #[derive(Debug, Serialize)]

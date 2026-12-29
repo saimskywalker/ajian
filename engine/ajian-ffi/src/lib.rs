@@ -8,13 +8,15 @@
 //!
 //! A source is a disk image file, or on macOS a drive, read directly after
 //! the system's administrator prompt (see `authopen.rs`). The open drive is
-//! kept for the session that scanned it.
+//! kept for the session that scanned it, until the app releases it.
 //!
 //! A scan, a restore or an erase runs on a thread of its own. The request that starts
 //! it returns a job number; the app asks for the job's state with a poll
 //! request and closes the job when it is over. Found items are written to an
 //! `ajian-session` file in batches while the scan runs, so the app can page
 //! through them before the scan ends.
+
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects))]
 
 mod abi;
 #[cfg(unix)]
@@ -26,6 +28,7 @@ mod jobs;
 #[cfg(target_os = "macos")]
 mod media;
 mod query;
+mod ranges;
 mod restore;
 mod scan;
 mod wire;
@@ -37,11 +40,12 @@ use ajian_carve::ExtentReader;
 use ajian_io::{ImageFile, ReadAt};
 use ajian_model::Kind;
 use ajian_session::{Filter, ItemId, KINDS, Session, Sort};
+use device::Expected;
 use scan::DeviceScan;
 use serde::Serialize;
 
 pub use abi::{ajian_call, ajian_free, ajian_preview};
-use wire::{PreviewRequest, Request};
+use wire::{DriveKind, PreviewRequest, Request};
 
 /// The result of a request: the answer, or a message for the log.
 pub(crate) type Result<T> = std::result::Result<T, String>;
@@ -59,6 +63,13 @@ pub(crate) const UNSEARCHED_STAGE: &str = "unsearched";
 
 /// The checkpoint that holds how many bytes the deep scan dealt with.
 pub(crate) const DEEP_STAGE: &str = "deep";
+
+/// The checkpoint that holds how many bytes could not be read, when there
+/// are any.
+pub(crate) const UNREADABLE_STAGE: &str = "unreadable";
+
+/// The checkpoint that holds which kind of drive was scanned.
+pub(crate) const DRIVE_KIND_STAGE: &str = "drive_kind";
 
 /// How many rows are read from the session at a time when a request has to
 /// look at every item.
@@ -121,6 +132,8 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             device,
             name,
             size,
+            registry_id,
+            kind,
             session,
             deep,
             kinds,
@@ -130,7 +143,11 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             let scan = DeviceScan {
                 device,
                 name,
-                size,
+                expected: Expected {
+                    size,
+                    id: registry_id,
+                },
+                kind,
                 session,
                 direct,
             };
@@ -151,12 +168,16 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             jobs::scan(job)?.stop();
             json(())
         }
+        Request::ScanCancel { job } => {
+            jobs::scan(job)?.cancel();
+            json(())
+        }
         Request::SessionInfo { session } => json(session_info(&session)?),
-        Request::DeviceStatus { session } => json(wire::DeviceStatus {
-            open: device::is_open(&session),
+        Request::DeviceStatus { sessions } => json(wire::DeviceStatus {
+            open: device::are_open(&sessions),
         }),
         Request::DeviceClose { session } => {
-            device::close(&session);
+            device::release(&session);
             json(())
         }
         Request::Page {
@@ -288,7 +309,14 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
     let totals = session.totals().map_err(text)?;
     let device = device::node_of(&source.identifier).map(str::to_owned);
     Ok(wire::SessionInfo {
-        device_open: device.is_some() && device::is_open(path),
+        device_open: match device {
+            Some(_) => device::is_open(path),
+            None => Some(false),
+        },
+        drive_kind: session
+            .checkpoint_of(DRIVE_KIND_STAGE)
+            .map_err(text)?
+            .and_then(DriveKind::from_number),
         device,
         name: source.name,
         size: source.size,
@@ -303,6 +331,10 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
         deep: session.checkpoint_of(DEEP_STAGE).map_err(text)?.is_some(),
         unsearched: session
             .checkpoint_of(UNSEARCHED_STAGE)
+            .map_err(text)?
+            .unwrap_or(0),
+        unreadable: session
+            .checkpoint_of(UNREADABLE_STAGE)
             .map_err(text)?
             .unwrap_or(0),
     })
@@ -381,7 +413,7 @@ fn preview_bytes(request: &PreviewRequest) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let source = device::source_of(&request.session, &session, request.image.as_deref())?;
-    let reader = ExtentReader::new(source.as_ref(), &item.extents, item.size);
+    let reader = ExtentReader::new(source.reader.as_ref(), &item.extents, item.size);
     // The size is at most the cap, so this allocation is bounded.
     let mut bytes = vec![0u8; len];
     reader.read_exact_at(0, &mut bytes).map_err(text)?;

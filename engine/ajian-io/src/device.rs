@@ -43,7 +43,14 @@ impl ReadAt for DeviceFile {
                 break;
             };
             match positioned_read(&self.file, pos, rest) {
-                Ok(0) => break,
+                // The drive said it was larger: this is a failure and not
+                // the end, or the rest would look like empty space.
+                Ok(0) => {
+                    return Err(Error::Read {
+                        offset: pos,
+                        source: io::Error::from(io::ErrorKind::UnexpectedEof),
+                    });
+                }
                 Ok(n) => done = done.saturating_add(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(source) => {
@@ -384,6 +391,22 @@ mod tests {
                 assert_eq!(buf[..n], data[offset as usize..end], "at {offset}");
             }
         }
+    }
+
+    #[test]
+    fn a_device_that_ends_before_its_size_is_a_read_error() {
+        let file = TempFile::new("early-end", &pattern(4096));
+        let device = DeviceFile::new(File::open(&file.0).unwrap(), 8192);
+        let mut buf = vec![0u8; 4096];
+        assert_eq!(device.read_at(0, &mut buf).unwrap(), 4096);
+        for offset in [4096, 2048, 8191] {
+            assert!(
+                matches!(device.read_at(offset, &mut buf), Err(Error::Read { source, .. })
+                    if source.kind() == io::ErrorKind::UnexpectedEof),
+                "at {offset}"
+            );
+        }
+        assert_eq!(device.read_at(8192, &mut buf).unwrap(), 0);
     }
 
     #[test]

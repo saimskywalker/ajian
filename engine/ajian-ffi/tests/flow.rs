@@ -785,6 +785,7 @@ fn scan_device(device: &Path, session: &Path, direct: bool) -> Value {
     let job = ok(json!({
         "method": "scan_device", "device": device, "name": "Kartu uji",
         "session": session, "direct": direct, "kinds": [],
+        "kind": "sd_card",
     }))["job"]
         .clone();
     let state = wait("scan_poll", &job, scan_over);
@@ -831,8 +832,10 @@ fn scans_previews_and_restores_a_drive_read_directly() {
     assert_eq!(info["size"], fixture.image.len());
     assert_eq!(info["device"], device.to_str().unwrap());
     assert_eq!(info["device_open"], true);
-    let status = ok(json!({"method": "device_status", "session": session}));
-    assert_eq!(status["open"], true);
+    assert_eq!(info["drive_kind"], "sd_card");
+    assert_eq!(info["unreadable"], 0);
+    let status = ok(json!({"method": "device_status", "sessions": [session]}));
+    assert_eq!(status["open"], json!([true]));
 
     // Previews and restores read the drive the session keeps open: no
     // image is named.
@@ -882,13 +885,13 @@ fn scans_previews_and_restores_a_drive_read_directly() {
         "image": device,
     });
     assert!(error(&request.to_string()).contains("not open"));
-    let status = ok(json!({"method": "device_status", "session": moved}));
-    assert_eq!(status["open"], false);
+    let status = ok(json!({"method": "device_status", "sessions": [moved]}));
+    assert_eq!(status["open"], json!([false]));
 
     // Once let go of, the drive is not read again for that session.
     ok(json!({"method": "device_close", "session": session}));
-    let status = ok(json!({"method": "device_status", "session": session}));
-    assert_eq!(status["open"], false);
+    let status = ok(json!({"method": "device_status", "sessions": [session]}));
+    assert_eq!(status["open"], json!([false]));
     let request = json!({"session": session, "id": shot, "max_bytes": 1 << 20});
     assert_eq!(ajian_ffi::preview(&request.to_string()), None);
 }
@@ -920,7 +923,7 @@ fn a_drive_that_does_not_open_ends_the_job_with_the_reason() {
     let empty = dir.path("empty");
     fs::write(&empty, b"").unwrap();
     let state = scan_device(&empty, &session, true);
-    assert!(state["error"].as_str().unwrap().contains("no data"));
+    assert_eq!(state["access"], "no_card", "{state}");
 
     // Another drive took the place of the one the user chose.
     let other = dir.path("other");
@@ -931,9 +934,21 @@ fn a_drive_that_does_not_open_ends_the_job_with_the_reason() {
     }))["job"]
         .clone();
     let state = wait("scan_poll", &job, scan_over);
-    assert_eq!(state["access"], "failed", "{state}");
-    assert!(state["error"].as_str().unwrap().contains("another drive"));
+    assert_eq!(state["access"], "replaced", "{state}");
     assert!(!session.exists());
+
+    // Of the right size, but not the one that was chosen.
+    #[cfg(unix)]
+    {
+        let job = ok(json!({
+            "method": "scan_device", "device": other, "name": "x", "size": 4096,
+            "registry_id": 1, "session": session, "direct": true,
+        }))["job"]
+            .clone();
+        let state = wait("scan_poll", &job, scan_over);
+        assert_eq!(state["access"], "replaced", "{state}");
+        assert!(!session.exists());
+    }
 
     // A session file is never overwritten.
     fs::write(&session, b"keep").unwrap();

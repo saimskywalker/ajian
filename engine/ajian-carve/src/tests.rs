@@ -608,7 +608,10 @@ fn files_known_from_the_filesystem_are_not_reported_again() {
 fn a_chunk_that_cannot_be_read_is_skipped() {
     let mut data = disk(4 * MIB);
     put(&mut data, 512, &pat_file(1000));
+    // In the piece with the bad area, and in the ones next to it.
     put(&mut data, MIB + 4096, &pat_file(1000));
+    put(&mut data, MIB + (64 << 10), &pat_file(700));
+    put(&mut data, 2 * MIB - 512, &blob_file(600));
     put(&mut data, 3 * MIB, &blob_file(600));
     let source = Failing {
         inner: MemSource::new(data),
@@ -620,9 +623,17 @@ fn a_chunk_that_cannot_be_read_is_skipped() {
         &source,
         &whole(4 * MIB),
     );
-    assert_eq!(places(&items), [(512, 1000), (3 * MIB as u64, 600)]);
+    assert_eq!(
+        places(&items),
+        [
+            (512, 1000),
+            (MIB as u64 + (64 << 10), 700),
+            (2 * MIB as u64 - 512, 600),
+            (3 * MIB as u64, 600)
+        ]
+    );
     assert_eq!(stats.read_errors, 1);
-    assert_eq!(stats.bytes_unreadable, MIB as u64);
+    assert_eq!(stats.bytes_unreadable, 64 << 10);
     assert_eq!(stats.bytes_scanned, 4 * MIB as u64);
 }
 

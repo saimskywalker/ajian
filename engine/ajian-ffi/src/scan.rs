@@ -1,6 +1,7 @@
 //! A scan on a thread of its own, writing what it finds to a session file.
 
 use std::cell::RefCell;
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,14 +11,18 @@ use std::time::{Duration, Instant};
 
 use ajian_core::{Flow, Progress, ScanOptions, Structure};
 use ajian_io::{ImageFile, ReadAt};
-use ajian_model::{FoundItem, Kind};
+use ajian_model::{FoundItem, Kind, State};
 use ajian_session::{Health, Session, SourceInfo};
 use serde::Serialize;
 
-use crate::device::{self, DISCONNECTED, Device, IDENTIFIER_PREFIX};
+use crate::device::{self, DISCONNECTED, Device, Expected, IDENTIFIER_PREFIX};
 use crate::jobs::{self, Job, lock};
-use crate::wire::KindCounts;
-use crate::{DEEP_STAGE, FINISHED_STAGE, Result, UNSEARCHED_STAGE, image_name, now, text};
+use crate::ranges::Ranges;
+use crate::wire::{DriveKind, KindCounts};
+use crate::{
+    DEEP_STAGE, DRIVE_KIND_STAGE, FINISHED_STAGE, Result, UNREADABLE_STAGE, UNSEARCHED_STAGE,
+    image_name, now, text,
+};
 
 /// Found items are stored this many at a time,
 const BATCH: usize = 256;
@@ -66,14 +71,15 @@ pub(crate) struct ScanState {
     /// Bytes nobody looked at: no known filesystem describes them, and there
     /// was no deep scan. Known at the end of the scan.
     unsearched: u64,
-    /// Bytes the deep scan could not read. Known at its end.
+    /// Bytes that were asked for and could not be read: of a drive at any
+    /// time, of an image by the deep scan and known at its end.
     unreadable: u64,
     /// Items stored in the session so far, per kind.
     found: KindCounts,
     error: Option<String>,
-    /// Why a drive could not be opened: `cancelled` (the prompt was
-    /// cancelled), `refused`, `timed_out` or `failed`. Nothing was read and
-    /// no session file was made.
+    /// Why a drive could not be opened: `cancelled` (the prompt or the whole
+    /// scan was cancelled), `refused`, `timed_out`, `replaced`, `no_card` or
+    /// `failed`. There is no session file.
     access: Option<&'static str>,
 }
 
@@ -95,6 +101,8 @@ impl From<String> for Failure {
 /// A scan that is running or has ended.
 pub(crate) struct ScanJob {
     stop: AtomicBool,
+    /// Set to stop as if the scan had never been started.
+    discard: AtomicBool,
     paused: AtomicBool,
     state: Mutex<ScanState>,
 }
@@ -103,6 +111,7 @@ impl ScanJob {
     fn new(stage: Stage, total: u64) -> Self {
         Self {
             stop: AtomicBool::new(false),
+            discard: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             state: Mutex::new(ScanState {
                 stage,
@@ -133,6 +142,13 @@ impl ScanJob {
     /// Tells the scan to end. What it found so far stays in the session.
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Tells the scan to end and leave nothing behind: no session file, and
+    /// a drive that is let go of.
+    pub(crate) fn cancel(&self) {
+        self.discard.store(true, Ordering::Relaxed);
+        self.stop();
     }
 
     fn stopping(&self) -> bool {
@@ -196,22 +212,22 @@ impl Writer<'_> {
         match self.session.add_items(&self.batch) {
             Ok(ids) => {
                 for (id, item) in ids.into_iter().zip(&self.batch) {
-                    let structure = ajian_core::structure(self.input.source.as_ref(), item);
+                    let health = health(self.job, self.input, item);
                     if self.input.gone() {
                         // The drive left, which says nothing about the file.
                         break;
                     }
-                    let health = match structure {
-                        Structure::Whole => Health::Intact,
-                        Structure::Cut => Health::Partial,
-                        Structure::Unknown => continue,
-                    };
-                    // A health that cannot be stored stays unknown.
-                    let _ = self.session.set_health(id, health);
+                    if let Some(health) = health {
+                        // A health that cannot be stored stays unknown.
+                        let _ = self.session.set_health(id, health);
+                    }
                 }
                 let mut state = lock(&self.job.state);
                 for item in &self.batch {
                     state.found.add(item.kind, 1);
+                }
+                if let Some(device) = &self.input.device {
+                    state.unreadable = device.unreadable();
                 }
             }
             Err(error) => {
@@ -222,6 +238,79 @@ impl Writer<'_> {
         }
         self.batch.clear();
     }
+}
+
+/// A source that remembers what was read from it.
+struct Traced<'a> {
+    inner: &'a dyn ReadAt,
+    seen: Mutex<Ranges>,
+}
+
+impl ReadAt for Traced<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        let n = self.inner.read_at(offset, buf)?;
+        let end = offset.saturating_add(u64::try_from(n).unwrap_or(0));
+        lock(&self.seen).add(offset, end);
+        Ok(n)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+/// How much is read at a time to see whether it can be.
+const PROBE: usize = 1 << 20;
+
+/// Judges `item` by its structure; `None` when that says nothing.
+///
+/// Following a structure skips most of a video: its media data has no
+/// structure. On a drive with bad sectors those bytes may be unreadable, so
+/// a file from a drive only counts as intact once all of it was read. That
+/// is done for deleted files. A file that is still there is left unjudged
+/// instead of reading all of the drive's used space.
+fn health(job: &ScanJob, input: &Input, item: &FoundItem) -> Option<Health> {
+    if input.device.is_none() {
+        return match ajian_core::structure(input.source.as_ref(), item) {
+            Structure::Whole => Some(Health::Intact),
+            Structure::Cut => Some(Health::Partial),
+            Structure::Unknown => None,
+        };
+    }
+    let source = Traced {
+        inner: input.source.as_ref(),
+        seen: Mutex::default(),
+    };
+    match ajian_core::structure(&source, item) {
+        Structure::Unknown => return None,
+        Structure::Cut => return Some(Health::Partial),
+        Structure::Whole => {}
+    }
+    let seen = source.seen.into_inner().unwrap_or_default();
+    let mut buffer = Vec::new();
+    let mut left = item.size;
+    for extent in &item.extents {
+        let len = extent.len.min(left);
+        left = left.saturating_sub(len);
+        for (mut at, end) in seen.missing(extent.offset, extent.offset.saturating_add(len)) {
+            if item.state != State::Deleted {
+                return None;
+            }
+            buffer.resize(PROBE, 0u8);
+            while at < end {
+                if !job.may_go_on() {
+                    return None;
+                }
+                let want = usize::try_from(end.saturating_sub(at)).map_or(PROBE, |n| n.min(PROBE));
+                let part = buffer.get_mut(..want)?;
+                if input.source.read_exact_at(at, part).is_err() {
+                    return Some(Health::Partial);
+                }
+                at = at.saturating_add(u64::try_from(want).ok()?);
+            }
+        }
+    }
+    Some(Health::Intact)
 }
 
 /// Starts scanning `image` into the new session file `session_path` and
@@ -239,7 +328,7 @@ pub(crate) fn start(image: &Path, session_path: &Path, deep: bool, kinds: &[Kind
     let total = source.size();
     let source: Arc<dyn ReadAt> = Arc::new(source);
     let job = Arc::new(ScanJob::new(Stage::Filesystem, total));
-    spawn(job, deep, kinds, move |_| {
+    spawn(job, session_path, deep, kinds, move |_| {
         let input = Input {
             source,
             device: None,
@@ -254,8 +343,10 @@ pub(crate) struct DeviceScan {
     pub(crate) device: PathBuf,
     /// The drive's name for people.
     pub(crate) name: String,
-    /// The size the user was shown, when the app knows it.
-    pub(crate) size: Option<u64>,
+    /// The drive the user was shown.
+    pub(crate) expected: Expected,
+    /// What to call it in the session's texts, when the app knows.
+    pub(crate) kind: Option<DriveKind>,
     pub(crate) session: PathBuf,
     /// Open the device as this user, without the prompt (tests).
     pub(crate) direct: bool,
@@ -274,7 +365,8 @@ pub(crate) fn start_device(scan: DeviceScan, deep: bool, kinds: &[Kind]) -> Resu
         return Err("a file already exists at the session path".to_owned());
     }
     let job = Arc::new(ScanJob::new(Stage::Permission, 0));
-    spawn(job, deep, kinds, open_device(scan))
+    let session = scan.session.clone();
+    spawn(job, &session, deep, kinds, open_device(scan))
 }
 
 /// Opens the drive of `scan` and makes its session file.
@@ -284,8 +376,10 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&ScanJob) -> Opened + Send + 'st
             message,
             access: Some(code),
         };
-        let opened = device::open(&scan.device, scan.size, scan.direct, &|| job.stopping())
-            .map_err(|error| not_read(error.message, error.code))?;
+        let opened = device::open(&scan.device, &scan.expected, scan.direct, &|| {
+            job.stopping()
+        })
+        .map_err(|error| not_read(error.message, error.code))?;
         if job.stopping() {
             return Err(not_read("the scan was cancelled".to_owned(), "cancelled"));
         }
@@ -298,10 +392,14 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&ScanJob) -> Opened + Send + 'st
             identifier: format!("{IDENTIFIER_PREFIX}{}", opened.path().display()),
             started: now(),
         };
-        let session = Session::create(&scan.session, &info)
+        let mut session = Session::create(&scan.session, &info)
             .map_err(|error| not_read(text(error), "failed"))?;
+        if let Some(kind) = scan.kind {
+            // Only its name depends on this.
+            let _ = session.checkpoint(DRIVE_KIND_STAGE, kind.number());
+        }
         let opened = Arc::new(opened);
-        device::keep(&scan.session, Arc::clone(&opened));
+        device::keep(&scan.session, &opened);
         {
             let mut state = lock(&job.state);
             state.stage = Stage::Filesystem;
@@ -331,16 +429,30 @@ impl Input {
 /// What a job opens before it scans: the source and the session file.
 type Opened = std::result::Result<(Input, Session), Failure>;
 
-/// Starts `job`, which calls `open` and scans what it gives, on a thread of
-/// its own. Returns its number.
+/// Removes the session file of a scan that was cancelled, and lets go of
+/// its drive.
+fn discard(session: &Path) {
+    device::forget(session);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = session.as_os_str().to_owned();
+        path.push(suffix);
+        // Most of them do not exist.
+        let _ = fs::remove_file(PathBuf::from(path));
+    }
+}
+
+/// Starts `job`, which calls `open` and scans what it gives into
+/// `session_path`, on a thread of its own. Returns its number.
 fn spawn(
     job: Arc<ScanJob>,
+    session_path: &Path,
     deep: bool,
     kinds: &[Kind],
     open: impl FnOnce(&ScanJob) -> Opened + Send + 'static,
 ) -> Result<u64> {
     let id = jobs::add(Job::Scan(Arc::clone(&job)));
     let kinds = kinds.to_vec();
+    let session_path = session_path.to_path_buf();
     let spawned = thread::Builder::new()
         .name("ajian-scan".to_owned())
         .spawn(move || {
@@ -349,6 +461,18 @@ fn spawn(
                 let (input, session) = open(&job)?;
                 run(&job, &input, session, deep, &kinds).map_err(Failure::from)
             }));
+            if job.discard.load(Ordering::Relaxed) {
+                // When the drive did not even open, no session was made and
+                // whatever is at its path is not ours.
+                if !matches!(&outcome, Ok(Err(failure)) if failure.access.is_some()) {
+                    discard(&session_path);
+                }
+                let failure = Failure {
+                    message: "the scan was cancelled".to_owned(),
+                    access: Some("cancelled"),
+                };
+                return job.finish(Status::Stopped, Some(failure));
+            }
             match outcome {
                 Ok(Ok(true)) => job.finish(Status::Finished, None),
                 Ok(Ok(false)) => job.finish(Status::Stopped, None),
@@ -364,6 +488,15 @@ fn spawn(
         return Err(text(error));
     }
     Ok(id)
+}
+
+/// Writes how much could not be read, if that is anything.
+fn note_unreadable(job: &ScanJob, session: &mut Session, unreadable: u64) {
+    lock(&job.state).unreadable = unreadable;
+    if unreadable > 0 {
+        // The app says it from the state as well.
+        let _ = session.checkpoint(UNREADABLE_STAGE, unreadable);
+    }
 }
 
 /// Runs the scan. Returns whether it ran to its end.
@@ -382,6 +515,9 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         {
             let mut state = lock(&job.state);
             state.stage = Stage::Deep;
+            if let Some(device) = &input.device {
+                state.unreadable = device.unreadable();
+            }
             state.scanned = progress.scanned;
             state.total = progress.total;
         }
@@ -413,15 +549,22 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
     if let Some(error) = writer.error {
         return Err(error);
     }
+    let mut session = writer.session;
+    if let Some(device) = &input.device {
+        // Kept however the scan ended.
+        note_unreadable(job, &mut session, device.unreadable());
+    }
     if input.gone() {
         // What was found so far is stored; the session is not finished.
         return Err(DISCONNECTED.to_owned());
     }
     let summary = outcome.map_err(text)?;
-    lock(&job.state).unreadable = summary.deep.map_or(0, |deep| deep.bytes_unreadable);
+    if input.device.is_none() {
+        let unreadable = summary.deep.map_or(0, |deep| deep.bytes_unreadable);
+        note_unreadable(job, &mut session, unreadable);
+    }
     lock(&job.state).unsearched = summary.unsearched;
     let finished = !job.stopping();
-    let mut session = writer.session;
     if deep {
         session.checkpoint(DEEP_STAGE, deep_scanned).map_err(text)?;
     }
@@ -438,8 +581,6 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
 
     fn wait(job: &ScanJob, until: impl Fn(&ScanState) -> bool) -> ScanState {
@@ -463,14 +604,15 @@ mod tests {
         let scan = DeviceScan {
             device: drive,
             name: "x".to_owned(),
-            size: None,
+            expected: Expected::default(),
+            kind: None,
             session: session.clone(),
             direct: true,
         };
         // Not `start_device`: the job has to be paused before it runs.
         let job = Arc::new(ScanJob::new(Stage::Permission, 0));
         job.set_paused(true);
-        spawn(Arc::clone(&job), true, &[], open_device(scan)).unwrap();
+        spawn(Arc::clone(&job), &session, true, &[], open_device(scan)).unwrap();
         wait(&job, |state| state.total != 0);
         (job, session)
     }
@@ -479,14 +621,14 @@ mod tests {
     fn a_drive_pulled_out_ends_the_scan_and_keeps_what_was_found() {
         let folder = std::env::temp_dir().join(format!("ajian-pulled-{}", std::process::id()));
         let (job, session) = paused(&folder);
-        device::of_session(&session).unwrap().pull_out();
+        device::pull_out(&session);
         job.set_paused(false);
         let state = wait(&job, |state| state.stage == Stage::Done);
         assert_eq!(state.status, Status::Failed);
         assert_eq!(state.error.as_deref(), Some(DISCONNECTED));
         // The drive had been opened, so there is a session to look at.
         assert_eq!(state.access, None);
-        assert!(!device::is_open(&session));
+        assert_eq!(device::is_open(&session), Some(false));
         let stored = Session::open(&session).unwrap();
         assert_eq!(stored.checkpoint_of(FINISHED_STAGE).unwrap(), None);
         drop(stored);
@@ -505,15 +647,121 @@ mod tests {
         let scan = DeviceScan {
             device: drive,
             name: "x".to_owned(),
-            size: None,
+            expected: Expected::default(),
+            kind: None,
             session: session.clone(),
             direct: true,
         };
-        spawn(Arc::clone(&job), true, &[], open_device(scan)).unwrap();
+        spawn(Arc::clone(&job), &session, true, &[], open_device(scan)).unwrap();
         let state = wait(&job, |state| state.stage == Stage::Done);
         assert_eq!(state.access, Some("cancelled"));
         assert!(!session.exists());
-        assert!(device::of_session(&session).is_none());
+        assert_eq!(device::is_open(&session), Some(false));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cancelled_scan_leaves_nothing_even_after_the_drive_opened() {
+        let folder = std::env::temp_dir().join(format!("ajian-cancel-{}", std::process::id()));
+        let (job, session) = paused(&folder);
+        assert!(session.exists());
+        job.cancel();
+        let state = wait(&job, |state| state.stage == Stage::Done);
+        assert_eq!(state.status, Status::Stopped);
+        assert_eq!(state.access, Some("cancelled"));
+        let left: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["drive"]);
+        assert_eq!(device::is_open(&session), Some(false));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(body.len() + 8)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The structure of a video is whole even when its pictures cannot be
+    /// read; then it must not be called intact.
+    #[test]
+    fn a_video_with_unreadable_media_is_not_intact() {
+        let folder = std::env::temp_dir().join(format!("ajian-video-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut video = boxed(b"ftyp", b"isom\0\0\0\0isom");
+        video.extend(boxed(b"moov", &boxed(b"mvhd", &[0; 100])));
+        video.extend(boxed(b"mdat", &vec![5; 3 << 20]));
+        let path = folder.join("drive");
+        fs::write(&path, &video).unwrap();
+        let size = video.len() as u64;
+        let open = || {
+            let device = device::open(&path, &Expected::default(), true, &|| false);
+            let device = Arc::new(device.ok().unwrap());
+            Input {
+                source: Arc::clone(&device) as Arc<dyn ReadAt>,
+                device: Some(device),
+            }
+        };
+        let item = |state| {
+            FoundItem::new(
+                size,
+                vec![ajian_model::Extent::new(0, size)],
+                ajian_model::Origin::Filesystem,
+                state,
+            )
+        };
+        let (deleted, existing) = (item(State::Deleted), item(State::Existing));
+        let job = ScanJob::new(Stage::Filesystem, 0);
+        assert_eq!(health(&job, &open(), &deleted), Some(Health::Intact));
+        // Nobody read all of it, so nothing is claimed.
+        assert_eq!(health(&job, &open(), &existing), None);
+
+        let input = open();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(2 << 20)
+            .unwrap();
+        let structure = ajian_core::structure(input.source.as_ref(), &deleted);
+        assert_eq!(structure, Structure::Whole);
+        assert_eq!(health(&job, &input, &deleted), Some(Health::Partial));
+        assert!(input.device.unwrap().unreadable() > 0);
+        // Told to stop, it does not go on reading.
+        fs::write(&path, &video).unwrap();
+        job.stop();
+        assert_eq!(health(&job, &open(), &deleted), None);
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_kept_with_the_session() {
+        let folder = std::env::temp_dir().join(format!("ajian-lost-{}", std::process::id()));
+        let (job, session) = paused(&folder);
+        // The file system pass is done: the scan waits before its first
+        // chunk of the deep scan.
+        wait(&job, |state| state.stage == Stage::Deep);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(folder.join("drive"))
+            .unwrap()
+            .set_len(6 << 20)
+            .unwrap();
+        job.set_paused(false);
+        let state = wait(&job, |state| state.stage == Stage::Done);
+        assert_eq!(state.status, Status::Finished);
+        assert_eq!(state.unreadable, 2 << 20);
+        let stored = Session::open(&session).unwrap();
+        let kept = stored.checkpoint_of(UNREADABLE_STAGE).unwrap();
+        assert_eq!(kept, Some(2 << 20));
+        drop(stored);
+        device::release(&session);
         let _ = fs::remove_dir_all(&folder);
     }
 }

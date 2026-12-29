@@ -224,6 +224,9 @@ pub(crate) struct Received {
     fds: Vec<OwnedFd>,
     /// The kernel had more ancillary data than there was room for.
     truncated: bool,
+    /// Why a descriptor could not be kept from the programs this process
+    /// starts. It is then not used.
+    unsafe_to_keep: Option<String>,
 }
 
 /// Reads the helper's two-byte answer and any descriptors sent with it,
@@ -298,6 +301,12 @@ fn receive_once(socket: &UnixStream, received: &mut Received) -> io::Result<usiz
 
     // Take every descriptor first, so that none leaks, whatever the bytes.
     take_descriptors(&message, &mut received.fds);
+    for fd in &received.fds {
+        // A child started by another thread must not inherit the drive.
+        if let Err(error) = close_on_exec(fd) {
+            received.unsafe_to_keep = Some(error.to_string());
+        }
+    }
     if message.msg_flags & libc::MSG_CTRUNC != 0 {
         received.truncated = true;
     }
@@ -354,10 +363,6 @@ fn take_descriptors(message: &libc::msghdr, out: &mut Vec<OwnedFd>) {
         // buffer `message` describes.
         header = unsafe { libc::CMSG_NXTHDR(message, header) };
     }
-    for fd in out.iter() {
-        // A child started by another thread must not inherit the drive.
-        let _ = close_on_exec(fd);
-    }
 }
 
 fn close_on_exec(fd: &OwnedFd) -> io::Result<()> {
@@ -392,7 +397,11 @@ pub(crate) fn interpret(received: Received, ended: &str) -> Result<File, OpenFai
         bytes,
         fds,
         truncated,
+        unsafe_to_keep,
     } = received;
+    if let Some(error) = unsafe_to_keep {
+        return Err(OpenFailure::Failed(error));
+    }
     let count = fds.len();
     // Every descriptor but the first is closed when the iterator is dropped.
     let mut fds = fds.into_iter();
