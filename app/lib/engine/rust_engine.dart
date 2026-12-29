@@ -126,6 +126,7 @@ class RustEngine implements Engine {
         );
         final started = _time(info['started']) ?? _clock();
         final finished = info['finished'] == true;
+        final unsearched = _int(info['unsearched']);
         _sessions[id] = _Session(
           id: id,
           path: file.path,
@@ -139,10 +140,12 @@ class RustEngine implements Engine {
             sessionId: id,
             stage: ScanStage.done,
             status: finished ? ScanStatus.finished : ScanStatus.stopped,
-            bytesDone: _int(info['size']),
+            bytesDone: _int(info['size']) - unsearched,
             bytesTotal: _int(info['size']),
             found: _kindCounts(info['found']),
             checked: 0,
+            deep: info['deep'] != false,
+            unsearched: unsearched,
           ),
         )..finishedAt = file.lastModifiedSync();
       } on Object catch (error) {
@@ -202,6 +205,7 @@ class RustEngine implements Engine {
         bytesTotal: source.sizeBytes,
         found: const {},
         checked: 0,
+        deep: request.deep,
       ),
     )..job = _int(answer['job']);
     _sessions[session.id] = session;
@@ -237,6 +241,7 @@ class RustEngine implements Engine {
     };
     final done = _int(state['scanned']);
     final total = _int(state['total']);
+    final unsearched = _int(state['unsearched']);
     if (stage == ScanStage.deep && session.deepSince == null) {
       session
         ..deepSince = _clock()
@@ -247,10 +252,14 @@ class RustEngine implements Engine {
       sessionId: session.id,
       stage: stage,
       status: status,
-      bytesDone: over && status == ScanStatus.finished ? total : done,
+      bytesDone: over && status == ScanStatus.finished
+          ? total - unsearched
+          : done,
       bytesTotal: total,
       found: _kindCounts(state['found']),
       checked: 0,
+      deep: session.progress.deep,
+      unsearched: unsearched,
       remaining: status == ScanStatus.running
           ? session.remaining(_clock(), done, total)
           : null,
@@ -279,6 +288,8 @@ class RustEngine implements Engine {
       bytesTotal: last.bytesTotal,
       found: last.found,
       checked: 0,
+      deep: last.deep,
+      unsearched: last.unsearched,
       error: error,
     );
     session.emit();

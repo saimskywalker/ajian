@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::jobs::{self, Job, lock};
 use crate::wire::KindCounts;
-use crate::{DEEP_STAGE, FINISHED_STAGE, Result, image_name, now, text};
+use crate::{DEEP_STAGE, FINISHED_STAGE, Result, UNSEARCHED_STAGE, image_name, now, text};
 
 /// Found items are stored this many at a time,
 const BATCH: usize = 256;
@@ -59,6 +59,9 @@ pub(crate) struct ScanState {
     scanned: u64,
     /// Bytes the current stage covers.
     total: u64,
+    /// Bytes nobody looked at: no known filesystem describes them, and there
+    /// was no deep scan. Known at the end of the scan.
+    unsearched: u64,
     /// Items stored in the session so far, per kind.
     found: KindCounts,
     error: Option<String>,
@@ -81,6 +84,7 @@ impl ScanJob {
                 status: Status::Running,
                 scanned: 0,
                 total,
+                unsearched: 0,
                 found: KindCounts::default(),
                 error: None,
             }),
@@ -272,11 +276,17 @@ fn run(
     if let Some(error) = writer.error {
         return Err(error);
     }
-    outcome.map_err(text)?;
+    let summary = outcome.map_err(text)?;
+    lock(&job.state).unsearched = summary.unsearched;
     let finished = !job.stopping();
     let mut session = writer.session;
     if deep {
         session.checkpoint(DEEP_STAGE, deep_scanned).map_err(text)?;
+    }
+    if summary.unsearched > 0 {
+        session
+            .checkpoint(UNSEARCHED_STAGE, summary.unsearched)
+            .map_err(text)?;
     }
     if finished {
         session.checkpoint(FINISHED_STAGE, 1).map_err(text)?;

@@ -121,6 +121,7 @@ class MockEngine implements Engine {
       source: source,
       all: all,
       startedAt: _clock(),
+      deep: request.deep,
       totalTicks: total,
       fsTicks: hasCarved ? math.max(1, total ~/ 6) : total - 3,
     );
@@ -619,6 +620,7 @@ class _Session {
     required this.all,
     required this.startedAt,
     required this.totalTicks,
+    this.deep = true,
     required this.fsTicks,
   }) : fsCount = all.where((m) => m.item.origin == Origin.filesystem).length;
 
@@ -628,6 +630,7 @@ class _Session {
   final List<MockItem> all;
   final DateTime startedAt;
   final int totalTicks;
+  final bool deep;
 
   /// The steps in which the filesystem pass finds its files.
   final int fsTicks;
@@ -693,6 +696,7 @@ class _Session {
       bytesTotal: source.sizeBytes,
       found: found,
       checked: checked,
+      deep: deep,
       remaining: status == ScanStatus.running
           ? tick * (totalTicks - tickNow)
           : null,

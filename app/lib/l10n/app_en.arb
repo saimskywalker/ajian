@@ -71,6 +71,8 @@
   "stageDeep": "Searching the whole disk for files",
   "stageHealth": "Checking that the files open",
   "stageDone": "Everything has been checked",
+  "stagePartlyDone": "Not everything was checked",
+  "scanUnsearched": "{size} was not searched, because Ajian could not read the file list there. Files may still be there. Open “{newScan}”, tick “{deepScan}”, then start the scan.",
   "scanBytes": "{done} of {total}",
   "scanRemaining": "about {time} left",
   "scanFound": "{count} files found",

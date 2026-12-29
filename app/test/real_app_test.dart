@@ -6,6 +6,7 @@ import 'package:ajian/engine/engine.dart';
 import 'package:ajian/features/home/copy_controller.dart';
 import 'package:ajian/features/results/results_controller.dart';
 import 'package:ajian/platform/drives.dart';
+import 'package:ajian/router.dart';
 import 'package:flutter/material.dart' hide Badge;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,6 +25,27 @@ ProviderContainer _container(WidgetTester tester) =>
 bool _enabled(WidgetTester tester, String label) => tester
     .widget<FilledButton>(find.widgetWithText(FilledButton, label))
     .enabled;
+
+/// Ends its scans with 16 GB that no known filesystem describes.
+class _PartlyReadEngine extends StandInEngine {
+  @override
+  Stream<ScanProgress> watchScan(String sessionId) => super
+      .watchScan(sessionId)
+      .map(
+        (last) => !last.isOver
+            ? last
+            : ScanProgress(
+                sessionId: last.sessionId,
+                stage: last.stage,
+                status: last.status,
+                bytesDone: last.bytesDone,
+                bytesTotal: last.bytesTotal,
+                found: last.found,
+                checked: last.checked,
+                unsearched: 16 * 1000 * 1000 * 1000,
+              ),
+      );
+}
 
 void main() {
   setUpAll(loadAppFonts);
@@ -130,6 +152,53 @@ void main() {
     await settle(tester);
     expect(find.text('Jeda'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a scan that left a part out does not say all was checked', (
+    tester,
+  ) async {
+    await pumpRealApp(
+      tester,
+      engine: _PartlyReadEngine(),
+      pickers: FakePickers(imageFile: '/x/kartu.img'),
+    );
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    expect(find.text('Pindai selesai'), findsOneWidget);
+    expect(find.text('Semua sudah dicek'), findsNothing);
+    expect(find.text('Belum semua dicek'), findsOneWidget);
+    const notice =
+        '16 GB belum ditelusuri karena daftar file di bagian itu tidak bisa '
+        'dibaca Ajian. Mungkin masih ada file di sana. Buka “Pindai baru”, '
+        'centang “Pindai menyeluruh”, lalu mulai pindai.';
+    expect(find.text(notice), findsOneWidget);
+
+    // The results say it as well, also when the session is opened later.
+    _container(tester).read(routerProvider).go(Routes.results);
+    await settle(tester);
+    expect(find.text(notice), findsOneWidget);
+  });
+
+  testWidgets('without the deep scan the end is only called finished', (
+    tester,
+  ) async {
+    await pumpRealApp(tester, pickers: FakePickers(imageFile: '/x/kartu.img'));
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Pindai menyeluruh'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    expect(find.text('Semua sudah dicek'), findsNothing);
+    expect(find.text('Pindai selesai'), findsNWidgets(2));
   });
 
   testWidgets('a file that is no disk image is refused with the reason', (

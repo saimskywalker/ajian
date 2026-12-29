@@ -77,6 +77,10 @@ pub struct VolumeInfo {
     /// The byte offset of the first cluster, which is what carving aligns
     /// its search to.
     pub data_offset: u64,
+    /// The bytes the clusters cover, from the first to the last. The volume
+    /// can be larger: what lies before and behind belongs to no file, and
+    /// may still hold data from before it was formatted.
+    pub clusters: Extent,
     /// The space the filesystem considers free, in ascending order. Deleted
     /// files live here.
     pub unallocated: Vec<Extent>,

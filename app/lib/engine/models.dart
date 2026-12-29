@@ -244,6 +244,8 @@ class ScanProgress {
     required this.bytesTotal,
     required this.found,
     required this.checked,
+    this.deep = true,
+    this.unsearched = 0,
     this.remaining,
     this.error,
   });
@@ -259,6 +261,14 @@ class ScanProgress {
 
   /// How many of them the health check has finished.
   final int checked;
+
+  /// Whether free space is searched as well. Without that a finished scan
+  /// has not looked everywhere.
+  final bool deep;
+
+  /// Bytes nobody looked at: Ajian knows no filesystem there, and there was
+  /// no deep scan. Files may be there that the results do not show.
+  final int unsearched;
 
   /// A guess at the time left. `null` when there is no basis for one.
   final Duration? remaining;

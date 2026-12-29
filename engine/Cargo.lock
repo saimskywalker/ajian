@@ -20,6 +20,7 @@ dependencies = [
  "ajian-fs",
  "ajian-io",
  "ajian-model",
+ "ajian-part",
  "ajian-rebuild",
 ]
 

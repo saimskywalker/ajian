@@ -117,6 +117,10 @@ pub(crate) fn scan(
         label,
         cluster_size: geometry.cluster_size,
         data_offset: geometry.heap_offset,
+        clusters: Extent::new(
+            geometry.heap_offset,
+            u64::from(geometry.cluster_count).saturating_mul(geometry.cluster_size),
+        ),
         unallocated,
     }))
 }

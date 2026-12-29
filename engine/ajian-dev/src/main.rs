@@ -97,12 +97,14 @@ fn found_in(image: &Path) -> Result<(ImageFile, Vec<FoundItem>), String> {
             deep.files_whole, deep.files_reassembled, deep.files_truncated, deep.read_errors
         );
     }
-    match &summary.volume {
-        Some(volume) => eprintln!(
-            "filesystem: {:?}, cluster {} bytes, label {:?}",
-            volume.kind, volume.cluster_size, volume.label
-        ),
-        None => eprintln!("filesystem: none recognised"),
+    if summary.volumes.is_empty() {
+        eprintln!("filesystem: none recognised");
+    }
+    for volume in &summary.volumes {
+        eprintln!(
+            "filesystem: {:?} at byte {}, cluster {} bytes, label {:?}",
+            volume.info.kind, volume.range.offset, volume.info.cluster_size, volume.info.label
+        );
     }
     Ok((source, items))
 }

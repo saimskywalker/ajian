@@ -10,6 +10,7 @@ import '../../util/format.dart';
 import '../../widgets/controls.dart';
 import '../results/item_thumb.dart';
 import '../shared/source_text.dart';
+import '../shared/unsearched_notice.dart';
 import 'session_controller.dart';
 
 /// Pindai: progress, what was found so far, and a way to the results
@@ -63,6 +64,10 @@ class ScanScreen extends ConsumerWidget {
             ),
           ),
         ],
+        if (progress.unsearched > 0) ...[
+          const SizedBox(height: 12),
+          UnsearchedNotice(bytes: progress.unsearched),
+        ],
         const SizedBox(height: 16),
         _Buttons(progress: progress),
         const SizedBox(height: 28),
@@ -98,6 +103,10 @@ class _ProgressCard extends StatelessWidget {
             ScanStage.filesystem => l.stageFilesystem,
             ScanStage.deep => l.stageDeep,
             ScanStage.healthCheck => l.stageHealth,
+            ScanStage.done when progress.status == ScanStatus.stopped =>
+              l.scanStoppedTitle,
+            ScanStage.done when progress.unsearched > 0 => l.stagePartlyDone,
+            ScanStage.done when !progress.deep => l.scanDoneTitle,
             ScanStage.done => l.stageDone,
           }, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
           const SizedBox(height: 12),

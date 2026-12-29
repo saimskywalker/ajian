@@ -57,6 +57,9 @@ pub enum PartitionKind {
     BasicData,
     /// An EFI system partition, which is FAT inside.
     EfiSystem,
+    /// Space a system keeps for itself, with no files in it: the Microsoft
+    /// reserved partition and the BIOS boot partition of GPT disks.
+    Reserved,
     /// Anything else.
     Unknown,
 }
@@ -75,8 +78,11 @@ pub struct Partition {
     pub name: Option<String>,
 }
 
-/// The sector size MBR addresses count in.
+/// The sector size MBR addresses count in, on nearly every disk.
 const SECTOR: u64 = 512;
+/// The one they count in on a disk that only has sectors of 4096 bytes. The
+/// table does not say so.
+const LARGE_SECTOR: u64 = 4096;
 /// The sector sizes tried for GPT, whose header does not say which it uses.
 const GPT_SECTOR_SIZES: [u64; 2] = [512, 4096];
 /// How many logical partitions are followed inside an extended one.
@@ -112,12 +118,34 @@ pub fn partitions(source: &dyn ReadAt) -> Result<Vec<Partition>> {
         return Ok(found);
     }
     match entries {
-        Some(entries) if has_own => Ok(mbr_partitions(source, &entries)),
+        Some(entries) if has_own => Ok(mbr_partitions(source, &entries, SECTOR)),
         _ if protective => Err(Error::Corrupt(
             "the GPT header and its backup are both unusable",
         )),
         _ => Ok(Vec::new()),
     }
+}
+
+/// The partitions of an MBR read as if its addresses count sectors of 4096
+/// bytes. Worth a try when nothing is found where [`partitions`] says.
+///
+/// Empty when there is no MBR of its own; a GPT is tried for both sector
+/// sizes already.
+pub fn mbr_with_large_sectors(source: &dyn ReadAt) -> Result<Vec<Partition>> {
+    let mut sector = [0u8; 512];
+    if source.size() < LARGE_SECTOR {
+        return Ok(Vec::new());
+    }
+    source.read_exact_at(0, &mut sector)?;
+    if is_boot_sector(&sector) {
+        return Ok(Vec::new());
+    }
+    Ok(match parse_mbr(&sector) {
+        Some(entries) if entries.iter().all(|entry| entry.kind != 0xEE) => {
+            mbr_partitions(source, &entries, LARGE_SECTOR)
+        }
+        _ => Vec::new(),
+    })
 }
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
@@ -144,11 +172,16 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
 /// Whether sector 0 is the boot sector of a FAT, exFAT or NTFS volume
 /// rather than a partition table.
 fn is_boot_sector(sector: &[u8; 512]) -> bool {
-    if sector[510] != 0x55 || sector[511] != 0xAA || !matches!(sector[0], 0xEB | 0xE9) {
+    if sector[510] != 0x55 || sector[511] != 0xAA {
         return false;
     }
+    // The name is enough: the scan of these two does not look at the jump
+    // either, which a damaged sector may have lost.
     if matches!(&sector[3..11], b"EXFAT   " | b"NTFS    ") {
         return true;
+    }
+    if !matches!(sector[0], 0xEB | 0xE9) {
+        return false;
     }
     // The fields every FAT boot sector has. Boot loaders that start with
     // the same jump leave them zero.
@@ -232,7 +265,13 @@ fn push(
     }
 }
 
-fn mbr_partitions(source: &dyn ReadAt, entries: &[MbrEntry; 4]) -> Vec<Partition> {
+/// The partitions of an MBR whose addresses count sectors of `sector_size`
+/// bytes.
+fn mbr_partitions(
+    source: &dyn ReadAt,
+    entries: &[MbrEntry; 4],
+    sector_size: u64,
+) -> Vec<Partition> {
     let size = source.size();
     let mut out = Vec::new();
     for entry in entries {
@@ -240,13 +279,13 @@ fn mbr_partitions(source: &dyn ReadAt, entries: &[MbrEntry; 4]) -> Vec<Partition
             continue;
         }
         if is_extended(entry.kind) {
-            logical_partitions(source, entry.start, &mut out);
+            logical_partitions(source, entry.start, sector_size, &mut out);
         } else {
             push(
                 &mut out,
                 size,
-                entry.start.checked_mul(SECTOR),
-                entry.sectors.checked_mul(SECTOR),
+                entry.start.checked_mul(sector_size),
+                entry.sectors.checked_mul(sector_size),
                 mbr_kind(entry.kind),
                 None,
             );
@@ -261,14 +300,19 @@ fn mbr_partitions(source: &dyn ReadAt, entries: &[MbrEntry; 4]) -> Vec<Partition
 /// Each link is a sector laid out like an MBR. Its first entry is a
 /// logical partition, counted from the link itself; its second points to
 /// the next link, counted from the start of the extended partition.
-fn logical_partitions(source: &dyn ReadAt, extended: u64, out: &mut Vec<Partition>) {
+fn logical_partitions(
+    source: &dyn ReadAt,
+    extended: u64,
+    sector_size: u64,
+    out: &mut Vec<Partition>,
+) {
     let size = source.size();
     let mut seen = HashSet::new();
     let mut link = extended;
     while seen.len() < MAX_LOGICAL && link != 0 && seen.insert(link) {
         let mut sector = [0u8; 512];
         let read = link
-            .checked_mul(SECTOR)
+            .checked_mul(sector_size)
             .is_some_and(|at| source.read_exact_at(at, &mut sector).is_ok());
         let Some([logical, next, ..]) = read.then(|| parse_mbr(&sector)).flatten() else {
             return;
@@ -278,8 +322,8 @@ fn logical_partitions(source: &dyn ReadAt, extended: u64, out: &mut Vec<Partitio
                 out,
                 size,
                 link.checked_add(logical.start)
-                    .and_then(|sector| sector.checked_mul(SECTOR)),
-                logical.sectors.checked_mul(SECTOR),
+                    .and_then(|sector| sector.checked_mul(sector_size)),
+                logical.sectors.checked_mul(sector_size),
                 mbr_kind(logical.kind),
                 None,
             );
@@ -436,9 +480,17 @@ fn gpt_kind(type_id: &[u8; 16]) -> PartitionKind {
         0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
         0x3B,
     ];
+    /// E3C9E316-0B5C-4DB8-817D-F92DF00215AE
+    const MICROSOFT_RESERVED: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
+        0xAE,
+    ];
+    /// 21686148-6449-6E6F-744E-656564454649
+    const BIOS_BOOT: [u8; 16] = *b"Hah!IdontNeedEFI";
     match *type_id {
         BASIC_DATA => PartitionKind::BasicData,
         EFI_SYSTEM => PartitionKind::EfiSystem,
+        MICROSOFT_RESERVED | BIOS_BOOT => PartitionKind::Reserved,
         _ => PartitionKind::Unknown,
     }
 }
