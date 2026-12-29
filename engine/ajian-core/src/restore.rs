@@ -97,6 +97,23 @@ impl Volume {
         &self.folder
     }
 
+    /// Whether what exists of `path` is on this volume. A link in it is not
+    /// followed: it does not belong into the folder of a restore.
+    fn leads_here(&self, path: &Path) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        for part in path.ancestors() {
+            match fs::symlink_metadata(part) {
+                Ok(there) => {
+                    return Ok(there.is_dir() && there.dev() == self.folder.metadata()?.dev());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the open `file` is on this volume.
     fn holds(&self, file: &File) -> std::io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
@@ -114,6 +131,11 @@ impl Volume {
     /// Never on this system.
     pub fn of(_folder: &Path) -> std::io::Result<Self> {
         Ok(Self {})
+    }
+
+    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
+    fn leads_here(&self, _path: &Path) -> std::io::Result<bool> {
+        Ok(true)
     }
 
     #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
@@ -145,7 +167,17 @@ pub fn restore_on(
         path: dest.to_path_buf(),
         error,
     };
+    let elsewhere = || Error::OtherVolume {
+        path: dest.to_path_buf(),
+    };
     if let Some(parent) = dest.parent() {
+        // Before anything is made there. The file is checked once more when
+        // it is open: only then can nothing change any more.
+        if let Some(volume) = volume
+            && !volume.leads_here(parent).map_err(write_error)?
+        {
+            return Err(elsewhere());
+        }
         fs::create_dir_all(parent).map_err(|error| Error::Write {
             path: parent.to_path_buf(),
             error,
@@ -158,9 +190,7 @@ pub fn restore_on(
         .map_err(write_error)?;
     let outcome = match volume.map_or(Ok(true), |volume| volume.holds(&file)) {
         Ok(true) => write_and_verify(source, item, dest, &mut file),
-        Ok(false) => Err(Error::OtherVolume {
-            path: dest.to_path_buf(),
-        }),
+        Ok(false) => Err(elsewhere()),
         Err(error) => Err(write_error(error)),
     };
     drop(file);

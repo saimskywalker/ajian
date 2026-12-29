@@ -58,11 +58,19 @@ fn a_file_on_another_volume_than_the_checked_one_is_not_written() {
     );
     #[cfg(unix)]
     {
-        let dest = dir.0.join("other.bin");
+        let dest = dir.0.join("new").join("other.bin");
         let other = Volume::of(std::path::Path::new("/dev")).unwrap();
         let error = restore_on(Some(&other), &source, &found, &dest).unwrap_err();
         assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
-        assert!(!dest.exists());
+        // Not even a folder is made there.
+        assert!(!dir.0.join("new").exists());
+        // Nor does a link lead out of the folder.
+        let out = TempDir::new("volume-out");
+        std::os::unix::fs::symlink(&out.0, dir.0.join("link")).unwrap();
+        let dest = dir.0.join("link").join("file.bin");
+        let error = restore_on(Some(&same), &source, &found, &dest).unwrap_err();
+        assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 0);
     }
 }
 
