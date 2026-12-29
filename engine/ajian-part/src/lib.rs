@@ -130,7 +130,9 @@ pub fn partitions(source: &dyn ReadAt) -> Result<Vec<Partition>> {
 /// bytes. Worth a try when nothing is found where [`partitions`] says.
 ///
 /// Empty when there is no MBR of its own; a GPT is tried for both sector
-/// sizes already.
+/// sizes already. Also empty when a partition would then end behind the
+/// source: the table counts in 512 bytes after all, and what lies at eight
+/// times the offset is at most the remains of an older volume.
 pub fn mbr_with_large_sectors(source: &dyn ReadAt) -> Result<Vec<Partition>> {
     let mut sector = [0u8; 512];
     if source.size() < LARGE_SECTOR {
@@ -140,8 +142,12 @@ pub fn mbr_with_large_sectors(source: &dyn ReadAt) -> Result<Vec<Partition>> {
     if is_boot_sector(&sector) {
         return Ok(Vec::new());
     }
+    let fits = |entry: &MbrEntry| {
+        let end = entry.start.saturating_add(entry.sectors);
+        entry.kind == 0 || end.saturating_mul(LARGE_SECTOR) <= source.size()
+    };
     Ok(match parse_mbr(&sector) {
-        Some(entries) if entries.iter().all(|entry| entry.kind != 0xEE) => {
+        Some(entries) if entries.iter().all(|e| e.kind != 0xEE && fits(e)) => {
             mbr_partitions(source, &entries, LARGE_SECTOR)
         }
         _ => Vec::new(),
