@@ -45,6 +45,12 @@ pub enum Error {
     /// The item points outside the source or covers fewer bytes than its
     /// size.
     BadExtents,
+    /// The file would be on another volume than the one that was checked:
+    /// the destination was replaced meanwhile.
+    OtherVolume {
+        /// The file that was not written.
+        path: PathBuf,
+    },
     /// The copy on the destination differs from the source.
     VerifyFailed {
         /// The file that differs.
@@ -60,6 +66,9 @@ impl fmt::Display for Error {
             Self::Carve(error) => write!(f, "{error}"),
             Self::Write { path, error } => write!(f, "cannot write {}: {error}", path.display()),
             Self::BadExtents => write!(f, "the file's location on the source is not valid"),
+            Self::OtherVolume { path } => {
+                write!(f, "{} is on another volume than before", path.display())
+            }
             Self::VerifyFailed { path } => {
                 write!(
                     f,
@@ -78,7 +87,7 @@ impl std::error::Error for Error {
             Self::Fs(error) => Some(error),
             Self::Carve(error) => Some(error),
             Self::Write { error, .. } => Some(error),
-            Self::BadExtents | Self::VerifyFailed { .. } => None,
+            Self::BadExtents | Self::OtherVolume { .. } | Self::VerifyFailed { .. } => None,
         }
     }
 }

@@ -66,6 +66,62 @@ fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
     Ok(())
 }
 
+/// A folder that is open, to make sure that files written below it later
+/// land on the same volume. A path can lead elsewhere by then: a drive was
+/// unplugged, or another one mounted in its place.
+///
+/// Only Unix gives volumes a number. Elsewhere nothing is compared; drives
+/// are not read directly there either.
+#[derive(Debug)]
+pub struct Volume {
+    /// Open, so that its volume stays and no other one gets its number.
+    #[cfg(unix)]
+    folder: File,
+}
+
+#[cfg(unix)]
+impl Volume {
+    /// The volume of `folder`, which exists.
+    ///
+    /// # Errors
+    ///
+    /// When the folder cannot be opened.
+    pub fn of(folder: &Path) -> std::io::Result<Self> {
+        let folder = File::open(folder)?;
+        Ok(Self { folder })
+    }
+
+    /// The open folder.
+    #[must_use]
+    pub fn folder(&self) -> &File {
+        &self.folder
+    }
+
+    /// Whether the open `file` is on this volume.
+    fn holds(&self, file: &File) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(file.metadata()?.dev() == self.folder.metadata()?.dev())
+    }
+}
+
+#[cfg(not(unix))]
+impl Volume {
+    /// The volume of `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Never on this system.
+    pub fn of(_folder: &Path) -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
+    fn holds(&self, _file: &File) -> std::io::Result<bool> {
+        Ok(true)
+    }
+}
+
 /// Writes `item` to the new file `dest`, then reads the file back and
 /// compares it with the source. Returns the number of bytes written.
 ///
@@ -73,6 +129,17 @@ fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
 /// are created. The file gets the item's modification time when it has one.
 /// When anything fails the incomplete file is removed.
 pub fn restore(source: &dyn ReadAt, item: &FoundItem, dest: &Path) -> Result<u64> {
+    restore_on(None, source, item, dest)
+}
+
+/// As [`restore`], but nothing is written to `dest` unless it turns out to
+/// be on `volume`: [`Error::OtherVolume`] says that it is not.
+pub fn restore_on(
+    volume: Option<&Volume>,
+    source: &dyn ReadAt,
+    item: &FoundItem,
+    dest: &Path,
+) -> Result<u64> {
     check_extents(source, item)?;
     let write_error = |error| Error::Write {
         path: dest.to_path_buf(),
@@ -89,7 +156,13 @@ pub fn restore(source: &dyn ReadAt, item: &FoundItem, dest: &Path) -> Result<u64
         .create_new(true)
         .open(dest)
         .map_err(write_error)?;
-    let outcome = write_and_verify(source, item, dest, &mut file);
+    let outcome = match volume.map_or(Ok(true), |volume| volume.holds(&file)) {
+        Ok(true) => write_and_verify(source, item, dest, &mut file),
+        Ok(false) => Err(Error::OtherVolume {
+            path: dest.to_path_buf(),
+        }),
+        Err(error) => Err(write_error(error)),
+    };
     drop(file);
     if outcome.is_err() {
         // Best effort: the error that matters is the one already in hand.

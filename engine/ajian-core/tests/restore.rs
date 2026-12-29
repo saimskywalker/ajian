@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use ajian_core::restore::{dest_holds_source, restore};
+use ajian_core::restore::{Volume, dest_holds_source, restore, restore_on};
 use ajian_core::{Error, Flow, ScanOptions, scan};
 use ajian_io::{MemSource, ReadAt};
 use ajian_model::{Extent, FoundItem, Origin, Provenance, Sourced, State};
@@ -41,6 +41,29 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn item(size: u64, extents: Vec<Extent>) -> FoundItem {
     FoundItem::new(size, extents, Origin::Filesystem, State::Deleted)
+}
+
+/// The destination's path leads to another volume than the one that was
+/// checked: here the one of the system's devices stands in for that.
+#[test]
+fn a_file_on_another_volume_than_the_checked_one_is_not_written() {
+    let dir = TempDir::new("volume");
+    let source = MemSource::new(pattern(4096));
+    let found = item(4096, vec![Extent::new(0, 4096)]);
+    let dest = dir.0.join("file.bin");
+    let same = Volume::of(&dir.0).unwrap();
+    assert_eq!(
+        restore_on(Some(&same), &source, &found, &dest).unwrap(),
+        4096
+    );
+    #[cfg(unix)]
+    {
+        let dest = dir.0.join("other.bin");
+        let other = Volume::of(std::path::Path::new("/dev")).unwrap();
+        let error = restore_on(Some(&other), &source, &found, &dest).unwrap_err();
+        assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
+        assert!(!dest.exists());
+    }
 }
 
 #[test]
