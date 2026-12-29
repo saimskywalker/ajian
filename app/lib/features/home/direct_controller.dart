@@ -30,6 +30,12 @@ enum DirectPhase {
   /// The card reader is empty.
   noCard,
 
+  /// An earlier prompt is still open.
+  stillAsking,
+
+  /// The folder of the results may be on the drive itself.
+  sessionPlace,
+
   /// The drive could not be opened.
   failed,
 }
@@ -152,6 +158,8 @@ class DirectScanController extends Notifier<DirectScan?> {
           AccessFailure.timedOut => DirectPhase.timedOut,
           AccessFailure.replaced => DirectPhase.replaced,
           AccessFailure.noCard => DirectPhase.noCard,
+          AccessFailure.stillAsking => DirectPhase.stillAsking,
+          AccessFailure.sessionPlace => DirectPhase.sessionPlace,
           AccessFailure.failed => DirectPhase.failed,
         });
         return false;
@@ -169,6 +177,12 @@ class DirectScanController extends Notifier<DirectScan?> {
       }
       return false;
     }
+  }
+
+  /// Takes the "no card" of the last try off the screen: the person asked
+  /// for a new list, which says what is there.
+  void forgetEmptyReader() {
+    if (state?.phase == DirectPhase.noCard) state = null;
   }
 
   /// The drive that [drive], whose last try ended as [before], is now. `null`
@@ -209,6 +223,8 @@ class DirectScanController extends Notifier<DirectScan?> {
         .where((other) => !known.contains(other.registryId) && same(other))
         .toList();
     if (moved.length == 1) return moved.single;
+    // The reader is still empty: the row goes on saying so.
+    if (here == null && before.phase == DirectPhase.noCard) return null;
     state = here == null
         ? null
         : DirectScan(drive: here, phase: DirectPhase.replaced);

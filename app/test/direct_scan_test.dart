@@ -200,6 +200,35 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
   });
 
+  testWidgets('on Windows the row says what to do in its window', (
+    tester,
+  ) async {
+    final engine = PromptEngine(access: AccessFailure.refused);
+    const card = ExternalDrive(
+      id: 'PhysicalDrive2',
+      node: r'\\.\PhysicalDrive2',
+      name: 'STORAGE DEVICE',
+      sizeBytes: 32 * 1000 * 1000 * 1000,
+      kind: DriveKind.sdCard,
+      registryId: 7,
+    );
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [card], prompt: AdminPrompt.windows),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    expect(find.text(_waiting), findsOneWidget);
+    expect(find.textContaining('Pilih “Ya” di jendela Windows'), findsOne);
+    expect(engine.drives.single.devicePath, r'\\.\PhysicalDrive2');
+    expect(engine.drives.single.registryId, 7);
+    engine.answer();
+    await settle(tester);
+    expect(find.textContaining('Windows tidak memberi izin'), findsOne);
+    expect(find.textContaining('macOS'), findsNothing);
+  });
+
   testWidgets('a cancelled prompt reads nothing and can be tried again', (
     tester,
   ) async {
@@ -264,6 +293,8 @@ void main() {
       ),
       (AccessFailure.replaced, 'Di tempat ini sekarang ada drive lain'),
       (AccessFailure.noCard, 'Tidak ada kartu di pembaca kartu'),
+      (AccessFailure.stillAsking, 'izin Windows yang tadi masih terbuka'),
+      (AccessFailure.sessionPlace, 'menyimpan hasil pindai di folder akun'),
     ]) {
       final engine = PromptEngine(access: access, reason: 'Resource busy');
       final drives = FakeDrives(drives: [fakeCard]);
@@ -280,7 +311,11 @@ void main() {
       expect(find.textContaining('Resource busy'), findsNothing);
       expect(_enabled(tester, 'Coba lagi'), isTrue);
       expect(_enabled(tester, _copy), isTrue);
-      expect(drives.listed > listed, access != AccessFailure.failed);
+      // Only these two say that the list on screen is out of date.
+      expect(
+        drives.listed > listed,
+        access == AccessFailure.replaced || access == AccessFailure.noCard,
+      );
     }
   });
 
@@ -359,6 +394,46 @@ void main() {
     await press('Coba lagi');
     expect(engine.drives, hasLength(last));
     expect(find.text('Coba lagi'), findsNothing);
+  });
+
+  testWidgets('an empty reader keeps its row until the list is asked for', (
+    tester,
+  ) async {
+    const reader = ExternalDrive(
+      id: 'PhysicalDrive2',
+      node: r'\\.\PhysicalDrive2',
+      name: 'STORAGE DEVICE',
+      sizeBytes: 32 * 1000 * 1000 * 1000,
+      kind: DriveKind.sdCard,
+      registryId: 7,
+    );
+    final engine = PromptEngine(access: AccessFailure.noCard);
+    final drives = FakeDrives(drives: [reader], prompt: AdminPrompt.windows);
+    await pumpRealApp(tester, engine: engine, drives: drives);
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    // Windows lists no reader without a card.
+    drives.drives = [];
+    engine.answer();
+    await settle(tester);
+    final noCard = find.textContaining('Tidak ada kartu di pembaca kartu');
+    expect(noCard, findsOneWidget);
+
+    // The window comes back to the front, and another try: still empty.
+    tester.binding
+      ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+      ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await settle(tester);
+    expect(noCard, findsOneWidget);
+    await tester.tap(find.text('Coba lagi'));
+    await settle(tester);
+    expect(noCard, findsOneWidget);
+    expect(engine.drives, hasLength(1));
+
+    await tester.tap(find.byIcon(Icons.refresh));
+    await settle(tester);
+    expect(noCard, findsNothing);
+    expect(find.textContaining('buka file image dari drive itu'), findsOne);
   });
 
   testWidgets('a late answer takes nothing off the screen', (tester) async {
@@ -505,7 +580,10 @@ void main() {
     );
     await tester.tap(find.text(_scan));
     await settle(tester, 8);
-    expect(find.textContaining('Drive tercabut'), findsOneWidget);
+    expect(
+      find.textContaining('Drive dicabut, kartunya diganti'),
+      findsOneWidget,
+    );
     expect(find.textContaining('tidak bisa dibaca'), findsOneWidget);
     expect(find.textContaining('bukan salinan file-nya'), findsOneWidget);
     // What was found stays within reach, and the notice with it.

@@ -56,6 +56,9 @@ pub(crate) enum Request {
         #[serde(default)]
         direct: bool,
     },
+    /// The external drives that are connected now (Windows). Asks the
+    /// drives nothing that needs administrator rights.
+    Drives,
     ScanPoll {
         job: u64,
     },
@@ -255,6 +258,25 @@ impl DriveKind {
             .into_iter()
             .find(|kind| kind.number() == number)
     }
+}
+
+/// An external drive that is connected now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Drive {
+    /// What a scan of it is asked with, such as `\\.\PhysicalDrive1`.
+    pub(crate) device: String,
+    /// The maker's name; empty when the drive has none.
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) kind: DriveKind,
+    /// `false` for a spinning disk, `None` when it does not say.
+    pub(crate) solid_state: Option<bool>,
+    /// The filesystem and the name of its first volume.
+    pub(crate) filesystem: Option<String>,
+    pub(crate) volume: Option<String>,
+    /// The letters and folders its volumes are reached by.
+    pub(crate) mounts: Vec<String>,
+    pub(crate) registry_id: u64,
 }
 
 /// A state as the app names it.

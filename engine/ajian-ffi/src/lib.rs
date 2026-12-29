@@ -6,9 +6,9 @@
 //! are. Everything else in this crate is safe Rust: [`call`] and [`preview`]
 //! do the work and are what the tests use.
 //!
-//! A source is a disk image file, or on macOS a drive, read directly after
-//! the system's administrator prompt (see `authopen.rs`). The open drive is
-//! kept for the session that scanned it, until the app releases it.
+//! A source is a disk image file, or on macOS and Windows a drive, read
+//! directly after the system's administrator prompt (see `authopen.rs` and
+//! `uac.rs`). The open drive is kept for the session that scanned it, until the app releases it.
 //!
 //! A scan, a restore, an erase or a repair runs on a thread of its own. The
 //! request that starts it returns a job number; the app asks for the job's state with a poll
@@ -33,6 +33,12 @@ mod repair;
 mod repair_wire;
 mod restore;
 mod scan;
+#[cfg(any(windows, test))]
+mod uac;
+#[cfg(any(windows, test))]
+mod watch;
+#[cfg(any(windows, test))]
+mod windisk;
 mod wire;
 
 use std::path::Path;
@@ -157,6 +163,7 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
                 job: scan::start_device(scan, deep, &kinds)?,
             })
         }
+        Request::Drives => json(device::list()?),
         Request::ScanPoll { job } => json(jobs::scan(job)?.snapshot()),
         Request::ScanPause { job } => {
             jobs::scan(job)?.set_paused(true);

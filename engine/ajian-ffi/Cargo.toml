@@ -12,6 +12,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ajian-broker = { path = "../ajian-broker" }
 ajian-carve = { path = "../ajian-carve" }
 ajian-core = { path = "../ajian-core" }
 ajian-erase = { path = "../ajian-erase" }
@@ -26,6 +27,23 @@ serde_json = "1"
 # `recvmsg` with `SCM_RIGHTS`, which the standard library does not offer.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Declarations only: listing the drives and volumes, and starting the broker
+# with the system's question.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # The workspace lints, except that `unsafe` is denied instead of forbidden:
 # the C boundary in `src/abi.rs` needs it and allows it for that module only.

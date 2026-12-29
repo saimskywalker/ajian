@@ -73,24 +73,50 @@ fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
 /// land on the same volume. A path can lead elsewhere by then: a drive was
 /// unplugged, or another one mounted in its place.
 ///
-/// Only Unix gives volumes a number. Elsewhere nothing is compared; drives
-/// are not read directly there either.
+/// Unix tells volumes apart by a number, Windows by a name.
 #[derive(Debug)]
 pub struct Volume {
     /// Open, so that its volume stays and no other one gets its number.
-    #[cfg(unix)]
     folder: File,
 }
 
+/// Opens a folder, to ask what it is on.
+fn open_folder(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// Without it Windows opens files only.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)
+}
+
+/// What the volume of an open file or folder is known by.
 #[cfg(unix)]
+fn volume_id(file: &File) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(file.metadata()?.dev())
+}
+
+#[cfg(windows)]
+fn volume_id(file: &File) -> std::io::Result<String> {
+    ajian_io::volume_of(file)
+}
+
 impl Volume {
     /// The volume of `folder`, which exists.
     ///
     /// # Errors
     ///
-    /// When the folder cannot be opened.
+    /// When the folder cannot be opened, or its volume is not known.
     pub fn of(folder: &Path) -> std::io::Result<Self> {
-        let folder = File::open(folder)?;
+        let folder = open_folder(folder)?;
+        volume_id(&folder)?;
         Ok(Self { folder })
     }
 
@@ -103,13 +129,17 @@ impl Volume {
     /// Whether what exists of `path` is on this volume. A link in it is not
     /// followed: it does not belong into the folder of a restore.
     fn leads_here(&self, path: &Path) -> std::io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-
         for part in path.ancestors() {
             match fs::symlink_metadata(part) {
+                #[cfg(unix)]
                 Ok(there) => {
-                    return Ok(there.is_dir() && there.dev() == self.folder.metadata()?.dev());
+                    use std::os::unix::fs::MetadataExt;
+
+                    return Ok(there.is_dir() && there.dev() == volume_id(&self.folder)?);
                 }
+                // A junction and a mounted volume are links too.
+                #[cfg(windows)]
+                Ok(there) => return Ok(there.is_dir() && self.holds(&open_folder(part)?)?),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -119,31 +149,7 @@ impl Volume {
 
     /// Whether the open `file` is on this volume.
     fn holds(&self, file: &File) -> std::io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-
-        Ok(file.metadata()?.dev() == self.folder.metadata()?.dev())
-    }
-}
-
-#[cfg(not(unix))]
-impl Volume {
-    /// The volume of `folder`.
-    ///
-    /// # Errors
-    ///
-    /// Never on this system.
-    pub fn of(_folder: &Path) -> std::io::Result<Self> {
-        Ok(Self {})
-    }
-
-    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
-    fn leads_here(&self, _path: &Path) -> std::io::Result<bool> {
-        Ok(true)
-    }
-
-    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
-    fn holds(&self, _file: &File) -> std::io::Result<bool> {
-        Ok(true)
+        Ok(volume_id(file)? == volume_id(&self.folder)?)
     }
 }
 

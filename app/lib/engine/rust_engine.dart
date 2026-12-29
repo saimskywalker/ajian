@@ -352,6 +352,8 @@ class RustEngine implements Engine {
       'timed_out' => AccessFailure.timedOut,
       'replaced' => AccessFailure.replaced,
       'no_card' => AccessFailure.noCard,
+      'asking' => AccessFailure.stillAsking,
+      'session_place' => AccessFailure.sessionPlace,
       'failed' => AccessFailure.failed,
       _ => null,
     };

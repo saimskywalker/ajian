@@ -128,9 +128,19 @@ class FakeDrives implements DriveService {
     this.supported = true,
     this.free,
     this.failure,
+    this.prompt = AdminPrompt.macos,
   });
 
   List<ExternalDrive> drives;
+
+  @override
+  final AdminPrompt prompt;
+
+  @override
+  bool get copies => prompt == AdminPrompt.macos;
+
+  @override
+  bool get trial => prompt == AdminPrompt.windows;
 
   @override
   final bool supported;

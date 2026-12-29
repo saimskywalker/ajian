@@ -2,7 +2,7 @@
 ///
 /// Screens and controllers use [Engine] and the classes in `models.dart`,
 /// nothing else. `MockEngine` implements it with made-up data, `RustEngine`
-/// with the real engine for disk image files and, on macOS, drives. The app
+/// with the real engine for disk image files and, on macOS and Windows, drives. The app
 /// uses the real one; the mock is for tests and the demo switch.
 library;
 

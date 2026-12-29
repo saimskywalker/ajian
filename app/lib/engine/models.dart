@@ -270,6 +270,14 @@ enum AccessFailure {
   /// The card reader is empty.
   noCard,
 
+  /// An earlier administrator prompt is still open (Windows). It cannot be
+  /// taken back, and no second one is shown.
+  stillAsking,
+
+  /// The results could not be kept safely: their folder is on the drive
+  /// itself, or nobody can say which drive it is on.
+  sessionPlace,
+
   /// The drive could not be opened; [ScanProgress.error] says why, for the
   /// log.
   failed,
