@@ -68,6 +68,11 @@ class ResultsHeader extends ConsumerWidget {
         else
           OutlinedButton(
             onPressed: () async {
+              // A drive is chosen again from the list: another one may be
+              // plugged in under the same name by now.
+              if (session.info.source.devicePath != null) {
+                return context.go(Routes.home);
+              }
               await ref.read(sessionProvider.notifier).rescan();
               if (context.mounted) context.go(Routes.scan);
             },

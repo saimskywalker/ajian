@@ -13,7 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support.dart';
 
-const _copy = 'Salin ke file image dulu';
+const _copy = 'Salin dulu ke file image';
 const _noDrives =
     'Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu '
     'tersimpan. Drive akan muncul di sini. Disk internal komputer ini belum '
@@ -106,7 +106,10 @@ void main() {
     await pumpRealApp(tester, drives: FakeDrives(supported: false));
 
     expect(find.text('Buka file image'), findsOneWidget);
-    expect(find.textContaining('belum bisa membaca drive'), findsOneWidget);
+    expect(
+      find.textContaining('belum bisa membaca drive secara langsung'),
+      findsOneWidget,
+    );
     expect(find.text(_noDrives), findsNothing);
     expect(find.byTooltip('Periksa lagi'), findsNothing);
   });

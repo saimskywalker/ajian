@@ -55,7 +55,9 @@ class ScanScreen extends ConsumerWidget {
           Semantics(
             liveRegion: true,
             child: Text(
-              l.scanFailed(error),
+              error == driveDisconnectedFailure
+                  ? l.scanDriveGone
+                  : l.scanFailed(error),
               style: const TextStyle(
                 fontSize: 14,
                 height: 1.45,
@@ -67,6 +69,13 @@ class ScanScreen extends ConsumerWidget {
         if (progress.unsearched > 0) ...[
           const SizedBox(height: 12),
           UnsearchedNotice(bytes: progress.unsearched),
+        ],
+        if (progress.unreadableBytes > 0) ...[
+          const SizedBox(height: 12),
+          Text(
+            l.scanUnreadable(context.fmt.bytes(progress.unreadableBytes)),
+            style: AjianText.muted.copyWith(height: 1.45),
+          ),
         ],
         const SizedBox(height: 16),
         _Buttons(progress: progress),
@@ -100,6 +109,7 @@ class _ProgressCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(switch (progress.stage) {
+            ScanStage.permission => l.stagePermission,
             ScanStage.filesystem => l.stageFilesystem,
             ScanStage.deep => l.stageDeep,
             ScanStage.healthCheck => l.stageHealth,

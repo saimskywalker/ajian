@@ -22,6 +22,9 @@ class EmptyEngine implements Engine {
   Future<Source> openImage(String path) => throw _why;
 
   @override
+  Future<Source> addDrive(Source drive) => throw _why;
+
+  @override
   Future<SessionInfo> startScan(ScanRequest request) => throw _why;
 
   @override

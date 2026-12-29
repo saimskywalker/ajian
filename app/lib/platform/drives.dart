@@ -47,16 +47,20 @@ class ExternalDrive {
   String get rawNode => '/dev/r$id';
 }
 
-/// The whole disks in the output of `diskutil list -plist external
-/// physical`, with their volumes.
+/// The external disks in the output of `diskutil list -plist physical`,
+/// with their volumes.
 ///
 /// [infoOf] gives the output of `diskutil info -plist <id>` for a disk or
 /// a volume, or `null` when it could not be had. A disk the system calls
 /// internal, virtual or a disk image is left out, whatever the list says.
+/// A card in the computer's own SD slot is called internal as well, but
+/// its bus gives it away. [external] names the disks the system lists as
+/// external; one it says nothing more about is only taken when it is there.
 List<ExternalDrive> parseExternalDrives(
   String listPlist,
-  String? Function(String id) infoOf,
-) {
+  String? Function(String id) infoOf, {
+  Set<String>? external,
+}) {
   Map<String, Object?> info(String id) {
     final text = infoOf(id);
     if (text == null) return const {};
@@ -84,8 +88,12 @@ List<ExternalDrive> parseExternalDrives(
     final id = disk['DeviceIdentifier'];
     if (id is! String || !RegExp(r'^disk\d+$').hasMatch(id)) continue;
     final whole = info(id);
-    if (whole['Internal'] == true ||
-        whole['OSInternalMedia'] == true ||
+    if (whole.isEmpty && external != null && !external.contains(id)) continue;
+    final card =
+        whole['BusProtocol'] == 'Secure Digital' &&
+        whole['RemovableMedia'] == true;
+    if ((!card &&
+            (whole['Internal'] == true || whole['OSInternalMedia'] == true)) ||
         whole['VirtualOrPhysical'] == 'Virtual' ||
         whole['BusProtocol'] == 'Disk Image') {
       continue;
@@ -266,19 +274,32 @@ class MacDriveService implements DriveService {
     }
   }
 
+  static Set<String> _diskNames(String list) =>
+      RegExp(r'<string>(disk\d+(?:s\d+)?)</string>')
+          .allMatches(list)
+          .map((m) => m[1]!)
+          .toSet();
+
   @override
   Future<List<ExternalDrive>> list() async {
-    final list = await _diskutil(['list', '-plist', 'external', 'physical']);
+    final list = await _diskutil(['list', '-plist', 'physical']);
     if (list == null) return const [];
+    final external = await _diskutil([
+      'list',
+      '-plist',
+      'external',
+      'physical',
+    ]);
     // Every disk and volume the list names, asked about once.
-    final ids = RegExp(r'<string>(disk\d+(?:s\d+)?)</string>')
-        .allMatches(list)
-        .map((m) => m[1]!)
-        .toSet();
+    final ids = _diskNames(list);
     final infos = <String, String?>{
       for (final id in ids) id: await _diskutil(['info', '-plist', id]),
     };
-    return parseExternalDrives(list, (id) => infos[id]);
+    return parseExternalDrives(
+      list,
+      (id) => infos[id],
+      external: _diskNames(external ?? ''),
+    );
   }
 
   @override

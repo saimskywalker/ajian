@@ -190,6 +190,7 @@ class Source {
     this.trim = false,
     this.mountPoints = const [],
     this.imagePath,
+    this.devicePath,
   });
 
   final String id;
@@ -213,6 +214,10 @@ class Source {
   /// For a disk image: the path of its file. A restore must never write
   /// into a folder that holds it.
   final String? imagePath;
+
+  /// For a drive read directly: its raw device node, such as `/dev/rdisk4`.
+  /// The scan asks for the system's administrator permission first.
+  final String? devicePath;
 }
 
 /// What to scan and what to look for.
@@ -230,7 +235,40 @@ class ScanRequest {
   final bool deep;
 }
 
-enum ScanStage { filesystem, deep, healthCheck, done }
+enum ScanStage {
+  /// Waiting for the system's administrator prompt before a drive is read.
+  permission,
+  filesystem,
+  deep,
+  healthCheck,
+  done,
+}
+
+/// Why a drive was not read.
+enum AccessFailure {
+  /// The administrator prompt was cancelled.
+  cancelled,
+
+  /// The system did not allow it: a wrong password, or no administrator.
+  refused,
+
+  /// The prompt was not answered in time.
+  timedOut,
+
+  /// The drive could not be opened; [ScanProgress.error] says why.
+  failed,
+}
+
+/// [RestoreSummary.failure] when the session's drive is not open any more.
+const driveNotOpenFailure = 'drive-not-open';
+
+/// [ScanProgress.error] and [RestoreSummary.failure] when the drive was
+/// unplugged meanwhile. What was found or saved until then stays.
+const driveDisconnectedFailure = 'drive-disconnected';
+
+/// [RestoreSummary.failure] when the destination is on the same physical
+/// drive as the source, whichever volume of it.
+const sameDriveFailure = 'same-drive';
 
 enum ScanStatus { running, paused, finished, stopped }
 
@@ -248,6 +286,8 @@ class ScanProgress {
     this.unsearched = 0,
     this.remaining,
     this.error,
+    this.access,
+    this.unreadableBytes = 0,
   });
 
   final String sessionId;
@@ -276,6 +316,14 @@ class ScanProgress {
   /// Why the scan ended early, when it failed; in the engine's words.
   final String? error;
 
+  /// Set when a drive was not read at all because it could not be opened.
+  /// Then there is no session to open.
+  final AccessFailure? access;
+
+  /// How much the deep scan had to skip because the source could not read
+  /// it. Known when the scan has ended.
+  final int unreadableBytes;
+
   int get foundTotal => found.values.fold(0, (a, b) => a + b);
   double get fraction =>
       bytesTotal == 0 ? 0 : (bytesDone / bytesTotal).clamp(0, 1).toDouble();
@@ -296,6 +344,7 @@ class SessionInfo {
     this.finishedAt,
     this.dominantKind,
     this.imageMissing = false,
+    this.driveMissing = false,
   });
 
   final String id;
@@ -315,6 +364,11 @@ class SessionInfo {
   /// The session came from an image file that is no longer where it was.
   /// Its list of files still opens; previews and restoring need the file.
   final bool imageMissing;
+
+  /// The session read a drive that is not open any more: the app was
+  /// restarted, or the card was pulled out. Its list of files still opens;
+  /// previews and restoring need the drive scanned again.
+  final bool driveMissing;
 
   /// FAT and exFAT do not record when a file was deleted.
   bool get recordsDeletionDate {
@@ -670,8 +724,8 @@ class RestoreSummary {
   final String folder;
   final Map<SkipReason, int> skipped;
 
-  /// Why nothing was written, when the engine refused the restore as a
-  /// whole; in the engine's words.
+  /// Why the restore as a whole was refused or ended early: one of the
+  /// failures named in this file, or the engine's words.
   final String? failure;
 }
 

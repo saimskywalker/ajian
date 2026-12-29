@@ -4,6 +4,10 @@
 //   AJIAN_FFI_LIB    the built library (engine/target/release/libajian_ffi.dylib)
 //   AJIAN_TEST_IMAGE a FAT image with deleted pictures on it
 //   AJIAN_TEST_FILES the folder with the files that were copied onto it
+//   AJIAN_TEST_DEVICE (for the drive test) the raw node of that image
+//                    attached without mounting, such as /dev/rdisk4 from
+//                    `hdiutil attach -nomount card.img`; it is opened as
+//                    this user, without the administrator prompt
 //
 // Everywhere else, CI included, the tests are skipped.
 import 'dart:io';
@@ -21,6 +25,10 @@ void main() {
   final skip = library == null || image == null || originals == null
       ? 'needs AJIAN_FFI_LIB, AJIAN_TEST_IMAGE and AJIAN_TEST_FILES'
       : null;
+  final device = Platform.environment['AJIAN_TEST_DEVICE'];
+  final deviceSkip = library == null || device == null || originals == null
+      ? 'needs AJIAN_FFI_LIB, AJIAN_TEST_DEVICE and AJIAN_TEST_FILES'
+      : null;
 
   late Directory work;
   late RustEngine engine;
@@ -29,16 +37,17 @@ void main() {
     bridge: NativeBridge.open(library!),
     sessionsFolder: () async => '${work.path}/sessions',
     pollEvery: const Duration(milliseconds: 20),
+    openDrivesDirectly: true,
   );
 
   setUp(() {
-    if (skip != null) return;
+    if (skip != null && deviceSkip != null) return;
     work = Directory.systemTemp.createTempSync('ajian-app-');
     engine = open();
   });
 
   tearDown(() async {
-    if (skip != null) return;
+    if (skip != null && deviceSkip != null) return;
     await engine.dispose();
     work.deleteSync(recursive: true);
   });
@@ -218,4 +227,88 @@ void main() {
     );
     expect(page.total, after.itemCount);
   }, skip: skip);
+
+  test(
+    'scans a drive directly, restores a file, and says when it is gone',
+    () async {
+      final source = await engine.addDrive(
+        Source(
+          id: 'drive:$device',
+          kind: SourceKind.sdCard,
+          medium: Medium.flash,
+          model: 'Kartu uji',
+          sizeBytes: 0,
+          chance: Chance.unknown,
+          devicePath: device,
+          mountPoints: const ['/Volumes/KARTU-UJI'],
+        ),
+      );
+      final info = await engine.startScan(
+        ScanRequest(sourceId: source.id, kinds: Kind.values.toSet()),
+      );
+      final stages = <ScanStage>[];
+      final last = await engine.watchScan(info.id).firstWhere((p) {
+        stages.add(p.stage);
+        return p.isOver;
+      });
+      // The scan starts by waiting for the drive to open.
+      expect(stages.first, ScanStage.permission);
+      expect(last.status, ScanStatus.finished);
+      expect(last.access, isNull);
+      final session = await engine.session(info.id);
+      expect(session.driveMissing, isFalse);
+      expect(session.imageMissing, isFalse);
+      expect(session.itemCount, greaterThan(0));
+      expect(session.source.devicePath, device);
+      // A restore onto the card itself is refused on screen.
+      expect(isOnSource('/Volumes/KARTU-UJI/Pulih', session.source), isTrue);
+
+      final original = File('$originals/foto1.jpg').readAsBytesSync();
+      final page = await engine.items(
+        info.id,
+        const ItemQuery(kinds: {Kind.photo}),
+        offset: 0,
+        limit: 100,
+      );
+      final jpeg = page.items.firstWhere((i) => i.size == original.length);
+      expect(await engine.thumbnail(info.id, jpeg.id), isNotNull);
+      final chosen = RestoreRequest(
+        sessionId: info.id,
+        query: const ItemQuery(),
+        selection: Selection(intactByDefault: false, added: {jpeg.id}),
+      );
+      final destination = Directory('${work.path}/out')..createSync();
+      final summary = (await engine.restore(chosen, destination.path).toList())
+          .last
+          .summary!;
+      expect(summary.saved, 1);
+      final written = Directory(summary.folder)
+          .listSync(recursive: true)
+          .whereType<File>()
+          .single;
+      expect(written.readAsBytesSync(), original);
+
+      // After a restart the drive is not open: the session says so, and
+      // previews and restores do not read anything.
+      await engine.dispose();
+      engine = open();
+      final again = (await engine.sessions()).firstWhere(
+        (s) => s.id == info.id,
+      );
+      expect(again.driveMissing, isTrue);
+      expect(again.source.devicePath, device);
+      expect(await engine.thumbnail(info.id, jpeg.id), isNull);
+      final refused = (await engine.restore(chosen, destination.path).toList())
+          .last
+          .summary!;
+      expect(refused.saved, 0);
+      expect(refused.failure, driveNotOpenFailure);
+      // Nor is the old node scanned again without the drive being chosen.
+      expect(
+        () => engine.startScan(ScanRequest(sourceId: again.source.id)),
+        throwsA(isA<EngineFailure>()),
+      );
+    },
+    skip: deviceSkip,
+  );
 }

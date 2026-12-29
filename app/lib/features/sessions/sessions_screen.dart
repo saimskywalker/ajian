@@ -87,12 +87,14 @@ class _SessionRow extends ConsumerWidget {
                         '${sourceModel(l, fmt, session.source)} · $status',
                         style: AjianText.small.copyWith(fontSize: 13),
                       ),
-                      if (session.imageMissing) ...[
+                      if (session.imageMissing || session.driveMissing) ...[
                         const SizedBox(height: 4),
                         Text(
-                          l.sessionImageMissing(
-                            session.source.imagePath ?? session.name,
-                          ),
+                          session.driveMissing
+                              ? l.sessionDriveMissing
+                              : l.sessionImageMissing(
+                                  session.source.imagePath ?? session.name,
+                                ),
                           style: AjianText.small.copyWith(
                             fontSize: 13,
                             color: AjianColors.warning,

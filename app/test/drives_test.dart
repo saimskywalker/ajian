@@ -53,6 +53,34 @@ void main() {
       expect(card.mountPoints, ['/Volumes/KARTU']);
     });
 
+    test("a card in the computer's own slot is listed, its disk is not", () {
+      final internal = fixture('diskutil_info_disk4.plist').replaceFirst(
+        RegExp(r'<key>Internal</key>\s*<false/>'),
+        '<key>Internal</key><true/>',
+      );
+      List<ExternalDrive> drives(String info) => parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => id == 'disk4' ? info : fixture('diskutil_info_$id.plist'),
+      );
+      expect(drives(internal), isEmpty);
+      final card = drives(
+        internal.replaceFirst(
+          RegExp(r'<key>BusProtocol</key>\s*<string>USB</string>'),
+          '<key>BusProtocol</key><string>Secure Digital</string>',
+        ),
+      ).single;
+      expect(card.kind, DriveKind.sdCard);
+    });
+
+    test('a disk that may be internal is left out', () {
+      final drives = parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => null,
+        external: const {'disk5'},
+      );
+      expect(drives, isEmpty);
+    });
+
     test('a disk image is never listed as a drive', () {
       final drives = parseExternalDrives(
         fixture('diskutil_list_image.plist'),

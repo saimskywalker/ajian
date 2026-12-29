@@ -46,6 +46,11 @@ class SessionController extends Notifier<ActiveSession?> {
     await _attach(info, ScanRequest(sourceId: info.source.id));
   }
 
+  /// Makes a scan that already runs the session on screen. A drive's scan
+  /// is started elsewhere and shown only once the system gave permission.
+  Future<void> follow(SessionInfo info, ScanRequest request) =>
+      _attach(info, request);
+
   Future<void> _attach(SessionInfo info, ScanRequest request) async {
     await _watch?.cancel();
     final first = Completer<void>();

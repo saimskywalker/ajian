@@ -2,8 +2,8 @@
 ///
 /// Screens and controllers use [Engine] and the classes in `models.dart`,
 /// nothing else. `MockEngine` implements it with made-up data, `RustEngine`
-/// with the real engine for disk image files. The app uses the real one;
-/// the mock is for tests and the demo switch.
+/// with the real engine for disk image files and, on macOS, drives. The app
+/// uses the real one; the mock is for tests and the demo switch.
 library;
 
 import 'models.dart';
@@ -25,6 +25,12 @@ abstract interface class Engine {
 
   /// Adds a disk image file (`.img`, `.dd`, `.iso`) as a source.
   Future<Source> openImage(String path);
+
+  /// Adds a drive to be read directly; [drive] names its device node in
+  /// [Source.devicePath]. A scan of it starts in [ScanStage.permission]
+  /// while the system asks for an administrator's permission, and ends
+  /// with [ScanProgress.access] set when that was not given.
+  Future<Source> addDrive(Source drive);
 
   /// Starts a scan and returns its session. The first results can be
   /// queried as soon as [watchScan] reports any.

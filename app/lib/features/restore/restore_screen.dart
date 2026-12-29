@@ -165,7 +165,12 @@ class _Finished extends ConsumerWidget {
               if (summary.failure case final failure?) ...[
                 const SizedBox(height: 12),
                 Text(
-                  l.restoreRefused(failure),
+                  switch (failure) {
+                    driveNotOpenFailure => l.sessionDriveMissing,
+                    driveDisconnectedFailure => l.restoreDriveGone,
+                    sameDriveFailure => l.restoreSameDrive,
+                    _ => l.restoreRefused(failure),
+                  },
                   style: const TextStyle(
                     fontSize: 14,
                     height: 1.45,

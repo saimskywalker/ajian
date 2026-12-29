@@ -1106,9 +1106,9 @@
   "drivesTitle": "Kartu dan drive eksternal",
   "drivesRefresh": "Periksa lagi",
   "drivesEmpty": "Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu tersimpan. Drive akan muncul di sini.",
-  "drivesLater": "Ajian belum bisa membaca drive secara langsung di sistem operasi ini. Untuk sekarang, buka file image dari drive itu.",
-  "drivesWhyCopy": "Ajian hanya membaca: drive disalin dulu ke file image, lalu salinan itu yang dipindai, supaya kartu yang mulai rusak tidak dibebani lebih lama.",
-  "driveCopy": "Salin ke file image dulu",
+  "drivesLater": "Ajian belum bisa membaca drive secara langsung di sistem ini, baru di macOS. Untuk sekarang, buka file image dari drive itu.",
+  "drivesWhyCopy": "Ajian hanya membaca kartu dan tidak pernah menulis ke sana. macOS meminta kata sandi administrator sekali, lalu pemindaian langsung berjalan. Kartu yang mulai rusak (sering terputus atau sangat lambat) lebih aman disalin dulu ke file image, lalu salinan itu yang dipindai, supaya kartu tidak dibebani lebih lama.",
+  "driveCopy": "Salin dulu ke file image",
   "driveKindSd": "Kartu SD",
   "driveKindUsb": "Flashdisk",
   "driveKindExternal": "Drive eksternal",
@@ -1206,5 +1206,30 @@
   "sessionImageMissingShort": "File image tidak ditemukan",
   "sessionsEmpty": "Belum ada sesi tersimpan. Sesi muncul di sini setelah pindai pertama.",
   "imageChoiceLead": "Sudah punya salinan kartu atau drive?",
-  "drivesInternalLater": "Disk internal komputer ini belum didukung."
+  "drivesInternalLater": "Disk internal komputer ini belum didukung.",
+  "driveScanCard": "Pindai kartu ini",
+  "driveScanDrive": "Pindai drive ini",
+  "driveWaiting": "Menunggu izin…",
+  "driveWaitingHint": "Ketik kata sandi administrator di jendela macOS. Ajian hanya membaca, tidak menulis apa pun ke sana.",
+  "driveCancelled": "Izin dibatalkan, jadi tidak ada yang dibaca.",
+  "driveRefused": "macOS tidak memberi izin membaca drive ini. Perlu kata sandi akun administrator.",
+  "driveFailed": "Drive ini tidak bisa dibuka.",
+  "driveRetry": "Coba lagi",
+  "driveScanning": "Sedang dipindai",
+  "driveShowScan": "Lihat pemindaian",
+  "stagePermission": "Menunggu izin administrator macOS",
+  "sessionDriveMissing": "Drive ini tidak sedang terbaca. Daftar file tetap bisa dibuka; untuk pratinjau dan memulihkan, colokkan lagi kartu ini dan pindai ulang.",
+  "sessionDriveMissingShort": "Colokkan lagi kartu ini dan pindai ulang",
+  "driveTimedOut": "Jendela macOS tidak dijawab sampai batas waktunya, jadi tidak ada yang dibaca.",
+  "scanDriveGone": "Drive tercabut, jadi pemindaian berhenti. Yang sudah ditemukan tetap tersimpan. Colokkan lagi lalu pindai dari awal.",
+  "scanUnreadable": "{size} tidak bisa dibaca, jadi file di sana bisa hilang atau rusak. Drive ini mungkin mulai rusak: salin dulu ke file image, lalu pindai salinannya.",
+  "restoreDriveGone": "Drive tercabut sebelum pemulihan selesai. File yang sudah tersimpan aman; untuk sisanya, colokkan lagi drive itu dan pindai ulang.",
+  "restoreSameDrive": "Folder itu ada di drive yang sama dengan file yang dipulihkan, jadi tidak ada yang ditulis. Pilih folder di drive lain, bukan partisi lain dari drive ini.",
+  "@scanUnreadable": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  }
 }

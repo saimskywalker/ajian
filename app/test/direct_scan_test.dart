@@ -1,0 +1,350 @@
+// Scanning a drive directly from its row on Beranda: the system's
+// administrator prompt, then the scan. The engine is a stand-in that plays
+// the prompt; nothing reads a disk.
+import 'dart:async';
+
+import 'package:ajian/app.dart';
+import 'package:ajian/engine/engine.dart';
+import 'package:ajian/features/home/direct_controller.dart';
+import 'package:ajian/features/scan/session_controller.dart';
+import 'package:ajian/platform/drives.dart';
+import 'package:flutter/material.dart' hide Badge;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support.dart';
+
+const _scan = 'Pindai kartu ini';
+const _copy = 'Salin dulu ke file image';
+const _waiting = 'Menunggu izin…';
+
+/// A stand-in engine whose drive scans wait for a prompt that the test
+/// answers with [answer].
+class PromptEngine extends StandInEngine {
+  PromptEngine({this.access, this.reason});
+
+  /// How the prompt ends; `null` when permission is given.
+  AccessFailure? access;
+  final String? reason;
+  final List<Source> drives = [];
+  final Set<String> _held = {};
+  var _answer = Completer<void>();
+
+  /// Answers the prompt that is up.
+  void answer() => _answer.complete();
+
+  @override
+  Future<Source> addDrive(Source drive) {
+    drives.add(drive);
+    return super.addDrive(drive);
+  }
+
+  @override
+  Future<SessionInfo> startScan(ScanRequest request) async {
+    final info = await super.startScan(request);
+    if (request.sourceId.startsWith('drive:')) {
+      // The scan does not run while the prompt is up.
+      await pauseScan(info.id);
+      _held.add(info.id);
+      if (_answer.isCompleted) _answer = Completer<void>();
+    }
+    return info;
+  }
+
+  /// Giving up closes the prompt, as the real engine does.
+  @override
+  Future<void> stopScan(String sessionId) async {
+    if (_held.contains(sessionId) && !_answer.isCompleted) {
+      access = AccessFailure.cancelled;
+      answer();
+      return;
+    }
+    await super.stopScan(sessionId);
+  }
+
+  @override
+  Stream<ScanProgress> watchScan(String sessionId) {
+    if (!_held.contains(sessionId)) return super.watchScan(sessionId);
+    late StreamController<ScanProgress> out;
+    StreamSubscription<ScanProgress>? inner;
+    out = StreamController<ScanProgress>(
+      onListen: () async {
+        final info = await session(sessionId);
+        ScanProgress step(ScanStage stage, ScanStatus status) => ScanProgress(
+          sessionId: sessionId,
+          stage: stage,
+          status: status,
+          bytesDone: 0,
+          bytesTotal: info.source.sizeBytes,
+          found: const {},
+          checked: 0,
+          access: stage == ScanStage.done ? access : null,
+          error: stage == ScanStage.done ? reason : null,
+        );
+        out.add(step(ScanStage.permission, ScanStatus.running));
+        await _answer.future;
+        if (out.isClosed) return;
+        _held.remove(sessionId);
+        if (access != null) {
+          await stopScan(sessionId);
+          out.add(step(ScanStage.done, ScanStatus.stopped));
+          await out.close();
+          return;
+        }
+        await resumeScan(sessionId);
+        inner = super.watchScan(sessionId).listen(out.add);
+      },
+      onCancel: () => inner?.cancel(),
+    );
+    return out.stream;
+  }
+}
+
+/// A drive that was pulled out while it was scanned.
+class UnpluggedEngine extends StandInEngine {
+  @override
+  Future<SessionInfo> startScan(ScanRequest request) async {
+    final info = await super.startScan(request);
+    await stopScan(info.id);
+    return info;
+  }
+
+  @override
+  Stream<ScanProgress> watchScan(String sessionId) => Stream.value(
+    ScanProgress(
+      sessionId: sessionId,
+      stage: ScanStage.done,
+      status: ScanStatus.stopped,
+      bytesDone: 10,
+      bytesTotal: 100,
+      found: const {},
+      checked: 0,
+      error: driveDisconnectedFailure,
+      unreadableBytes: 2 * 1000 * 1000,
+    ),
+  );
+}
+
+bool _enabled(WidgetTester tester, String label) {
+  final button = find.ancestor(
+    of: find.text(label),
+    matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+  );
+  return tester.widget<ButtonStyleButton>(button.first).enabled;
+}
+
+void main() {
+  setUpAll(loadAppFonts);
+
+  testWidgets('a card is scanned directly once the system allows it', (
+    tester,
+  ) async {
+    final engine = PromptEngine();
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    expect(find.text(_scan), findsOneWidget);
+    expect(find.text(_copy), findsOneWidget);
+    expect(find.textContaining('meminta kata sandi administrator'), findsOne);
+
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    // The system's prompt is up: the row says so and offers nothing else.
+    expect(find.text(_waiting), findsOneWidget);
+    expect(
+      find.textContaining('kata sandi administrator di jendela'),
+      findsOne,
+    );
+    expect(find.text(_scan), findsNothing);
+    expect(find.text(_copy), findsNothing);
+    expect(find.text('Jeda'), findsNothing);
+    final drive = engine.drives.single;
+    expect(drive.devicePath, '/dev/rdisk4');
+    expect(drive.kind, SourceKind.sdCard);
+    expect(drive.mountPoints, ['/Volumes/KARTU']);
+
+    engine.answer();
+    await settle(tester);
+    // Permission given: the scan screen takes over.
+    expect(find.text(_waiting), findsNothing);
+    expect(find.text('Jeda'), findsOneWidget);
+
+    // Back on Beranda, the row shows the scan that runs.
+    await tester.tap(find.text('Pindai baru').first);
+    await settle(tester);
+    expect(find.text('Sedang dipindai'), findsOneWidget);
+    expect(find.text('Lihat pemindaian'), findsOneWidget);
+    await tester.tap(find.text('Lihat pemindaian'));
+    await settle(tester);
+    expect(find.text('Jeda'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a cancelled prompt reads nothing and can be tried again', (
+    tester,
+  ) async {
+    final engine = PromptEngine(access: AccessFailure.cancelled);
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    engine.answer();
+    await settle(tester);
+
+    expect(
+      find.text('Izin dibatalkan, jadi tidak ada yang dibaca.'),
+      findsOneWidget,
+    );
+    expect(find.text('Jeda'), findsNothing);
+    expect(find.text(_copy), findsOneWidget);
+    // No scan became the session on screen.
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(AjianApp)),
+    );
+    expect(container.read(sessionProvider), isNull);
+
+    await tester.tap(find.text('Coba lagi'));
+    await settle(tester);
+    expect(find.text(_waiting), findsOneWidget);
+    expect(engine.drives, hasLength(2));
+    engine.answer();
+    await settle(tester);
+  });
+
+  testWidgets('a refused prompt says an administrator is needed', (
+    tester,
+  ) async {
+    final engine = PromptEngine(access: AccessFailure.refused);
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    engine.answer();
+    await settle(tester);
+
+    expect(find.textContaining('macOS tidak memberi izin'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(find.text('Jeda'), findsNothing);
+  });
+
+  testWidgets('a drive that does not open says what the system said', (
+    tester,
+  ) async {
+    final engine = PromptEngine(
+      access: AccessFailure.failed,
+      reason: 'Resource busy',
+    );
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    engine.answer();
+    await settle(tester);
+
+    expect(
+      find.text('Drive ini tidak bisa dibuka. Kata sistem: Resource busy'),
+      findsOneWidget,
+    );
+    // The copy stays as the way for a failing card.
+    expect(_enabled(tester, _copy), isTrue);
+  });
+
+  testWidgets('waiting for the prompt can be given up', (tester) async {
+    final engine = PromptEngine();
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    expect(find.text(_waiting), findsOneWidget);
+    await tester.tap(find.text('Batal'));
+    await settle(tester);
+    expect(find.text(_waiting), findsNothing);
+    expect(find.textContaining('Izin dibatalkan'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+    expect(find.text('Jeda'), findsNothing);
+  });
+
+  testWidgets('a prompt nobody answered says so', (tester) async {
+    final engine = PromptEngine(access: AccessFailure.timedOut);
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    engine.answer();
+    await settle(tester);
+    expect(find.textContaining('tidak dijawab'), findsOneWidget);
+    expect(find.text('Coba lagi'), findsOneWidget);
+  });
+
+  testWidgets('an unplugged drive and unreadable areas are explained', (
+    tester,
+  ) async {
+    await pumpRealApp(
+      tester,
+      engine: UnpluggedEngine(),
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester, 8);
+    expect(find.textContaining('Drive tercabut'), findsOneWidget);
+    expect(find.textContaining('tidak bisa dibaca'), findsOneWidget);
+    // What was found stays within reach.
+    expect(_enabled(tester, 'Lihat hasil'), isTrue);
+  });
+
+  testWidgets('one prompt at a time', (tester) async {
+    final engine = PromptEngine();
+    const stick = ExternalDrive(
+      id: 'disk5',
+      name: 'USB DISK',
+      sizeBytes: 16 * 1000 * 1000 * 1000,
+      kind: DriveKind.usbStick,
+    );
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard, stick]),
+    );
+    expect(find.text('Pindai drive ini'), findsOneWidget);
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    expect(_enabled(tester, 'Pindai drive ini'), isFalse);
+    engine.answer();
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  test('a drive becomes a source read by its raw node', () {
+    final source = driveSource(fakeCard);
+    expect(source.devicePath, '/dev/rdisk4');
+    expect(source.model, 'STORAGE DEVICE');
+    expect(source.medium, Medium.flash);
+    expect(source.filesystem, 'ExFAT');
+    const disk = ExternalDrive(
+      id: 'disk6',
+      name: 'Disk',
+      sizeBytes: 1,
+      kind: DriveKind.external,
+      solidState: false,
+    );
+    expect(driveSource(disk).medium, Medium.hdd);
+    expect(driveSource(disk).kind, SourceKind.externalDrive);
+  });
+}
