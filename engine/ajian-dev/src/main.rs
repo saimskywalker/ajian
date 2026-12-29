@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 use ajian_core::restore::{dest_holds_source, restore};
 use ajian_core::{Flow, Namer, Progress, ScanOptions};
-use ajian_erase::Outcome;
+use ajian_erase::{Outcome, shown};
 use ajian_io::ImageFile;
 use ajian_model::{FoundItem, State};
 
@@ -220,20 +220,4 @@ fn erase(paths: &[OsString], phrase: Option<&str>) -> Result<(), String> {
         return Err(format!("{left} items are left alone"));
     }
     Ok(())
-}
-
-/// A path for the terminal. A file name can hold control characters, which
-/// could move the cursor, or turn the direction of the text, to show
-/// something else.
-fn shown(path: &Path) -> String {
-    let mut text = String::new();
-    for c in path.to_string_lossy().chars() {
-        let turns = matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-        if c.is_control() || turns {
-            text.extend(c.escape_unicode());
-        } else {
-            text.push(c);
-        }
-    }
-    text
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ajian_erase::{
-    Erased, Item, ItemKind, Obstacle, Outcome, Plan, PlanError, Remains, Report, Skipped,
+    Erased, Item, ItemKind, Obstacle, Outcome, Plan, PlanError, Remains, Report, Skipped, shown,
 };
 use serde::{Deserialize, Serialize};
 
@@ -152,14 +152,27 @@ pub(crate) struct ResultSummary {
     contents_lost: u64,
     /// Whether anything is still there because the erase was stopped.
     stopped: bool,
+    /// Whether every item is as it was: nothing erased, damaged or renamed.
+    untouched: bool,
     doubts: Vec<Doubt>,
 }
 
 impl ResultSummary {
     pub(crate) fn of(report: &Report) -> Self {
-        let mut sum = Self::default();
+        let mut sum = Self {
+            untouched: true,
+            ..Self::default()
+        };
         let mut doubts: BTreeMap<Remains, u64> = BTreeMap::new();
         for item in &report.items {
+            sum.untouched &= matches!(
+                item.outcome,
+                Outcome::Kept {
+                    contents_lost: false,
+                    left_as: None,
+                    ..
+                }
+            );
             let (slot, remains) = match &item.outcome {
                 Outcome::Overwritten => (&mut sum.overwritten, None),
                 Outcome::MayRemain(remains) => (&mut sum.may_remain, Some(remains)),
@@ -350,22 +363,4 @@ const fn remains_name(remains: Remains) -> &'static str {
         Remains::NotFlushed => "not_flushed",
         _ => "other",
     }
-}
-
-/// A path for people. A file name can hold control characters or turn the
-/// direction of the text, to look like another file.
-fn shown(path: &Path) -> String {
-    let mut text = String::new();
-    for c in path.to_string_lossy().chars() {
-        let turns = matches!(
-            c,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        );
-        if c.is_control() || turns {
-            text.extend(c.escape_unicode());
-        } else {
-            text.push(c);
-        }
-    }
-    text
 }

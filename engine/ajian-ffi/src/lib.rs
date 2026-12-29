@@ -189,6 +189,12 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
         Request::ErasePlan { paths, app_data } => json(wire::Started {
             job: erase::plan(paths, app_data)?,
         }),
+        Request::ErasePaths { paths } => json(
+            paths
+                .iter()
+                .map(|path| ajian_erase::shown(path))
+                .collect::<Vec<_>>(),
+        ),
         Request::ErasePoll { job } => json(jobs::erase(job)?.snapshot()),
         Request::ErasePage {
             job,

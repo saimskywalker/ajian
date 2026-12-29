@@ -48,11 +48,12 @@ impl EraseJob {
         state
     }
 
-    /// Tells a running erase to stop. What is erased stays erased.
+    /// Tells the erase to stop. What is erased stays erased. A stop that
+    /// comes before the request to start counts too: that erase then ends
+    /// before the first item.
     pub(crate) fn stop(&self) {
-        if lock(&self.state).phase == Phase::Erasing {
-            self.stop.store(true, Ordering::Relaxed);
-        }
+        let _state = lock(&self.state);
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     /// Stops a running erase, and makes sure that none can start any more.
@@ -70,7 +71,6 @@ impl EraseJob {
         if state.phase != Phase::Planned || self.closed.load(Ordering::Relaxed) {
             return Err("there is no plan waiting to be confirmed".to_owned());
         }
-        self.stop.store(false, Ordering::Relaxed);
         state.phase = Phase::Erasing;
         state.refused = false;
         Ok(())
@@ -79,6 +79,8 @@ impl EraseJob {
     /// Back to the plan: nothing was touched.
     fn back_to_plan(&self, refused: bool) {
         let mut state = lock(&self.state);
+        self.stop
+            .store(self.closed.load(Ordering::Relaxed), Ordering::Relaxed);
         state.phase = Phase::Planned;
         state.refused = refused;
     }
@@ -144,9 +146,14 @@ fn spawn(
 
 /// Starts listing what erasing `paths` would do and returns the job's number.
 /// `app_data` are the app's own folders, which are never erased; a request
-/// that names none is refused, because they could not be protected.
+/// that names none, or something that is no folder, is refused, because they
+/// could not be protected.
 pub(crate) fn plan(paths: Vec<PathBuf>, app_data: Vec<PathBuf>) -> Result<u64> {
-    if app_data.is_empty() || app_data.iter().any(|path| !path.is_absolute()) {
+    if app_data.is_empty()
+        || app_data
+            .iter()
+            .any(|path| !(path.is_absolute() && path.is_dir()))
+    {
         return Err("the app's own folders are not named".to_owned());
     }
     // Relative to what, nobody can say.
@@ -186,10 +193,6 @@ pub(crate) fn start(job: &Arc<EraseJob>, confirmation: String) -> Result<()> {
         let Some(plan) = get(&job.plan) else {
             return job.fail(Failure::planning());
         };
-        // The engine asks for the first time after the first change.
-        if job.stop.load(Ordering::Relaxed) {
-            return job.back_to_plan(false);
-        }
         let mut progress = |progress: Progress| {
             let mut state = lock(&job.state);
             state.items_done = progress.items_done;

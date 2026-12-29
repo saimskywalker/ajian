@@ -55,7 +55,9 @@ pub(crate) fn erase(id: u64) -> Result<Arc<EraseJob>> {
 
 /// Forgets a job and tells it to stop, in case it still runs.
 pub(crate) fn close(id: u64) {
-    match lock(&JOBS).remove(&id) {
+    // A large job takes a while to drop, and nobody should wait for that.
+    let job = lock(&JOBS).remove(&id);
+    match job {
         Some(Job::Scan(job)) => job.stop(),
         Some(Job::Restore(job)) => job.cancel(),
         Some(Job::Erase(job)) => job.close(),

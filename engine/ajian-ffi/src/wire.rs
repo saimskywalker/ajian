@@ -97,6 +97,10 @@ pub(crate) enum Request {
         /// The app's own folders, which are never erased.
         app_data: Vec<PathBuf>,
     },
+    /// How paths are written for people to read.
+    ErasePaths {
+        paths: Vec<PathBuf>,
+    },
     ErasePoll {
         job: u64,
     },

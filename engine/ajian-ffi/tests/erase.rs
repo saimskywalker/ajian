@@ -100,7 +100,7 @@ fn page(job: &Value, part: &str) -> Vec<Value> {
 }
 
 fn path_of(path: &Path) -> Value {
-    json!(path.to_string_lossy())
+    json!(ajian_erase::shown(path))
 }
 
 #[test]
@@ -244,6 +244,7 @@ fn a_stop_leaves_the_rest_and_says_what_was_damaged() {
     let state = wait(&job, "erasing");
     assert_eq!(state["phase"], "done", "{state}");
     assert_eq!(state["result"]["stopped"], true, "{state}");
+    assert_eq!(state["result"]["untouched"], false, "{state}");
     let last = page(&job, "kept").pop().unwrap();
     assert_eq!(last["why"]["code"], "stopped");
     assert_eq!(last["contents_lost"], false);
@@ -256,14 +257,35 @@ fn a_stop_leaves_the_rest_and_says_what_was_damaged() {
 }
 
 #[test]
+fn a_stop_before_the_start_erases_nothing() {
+    let dir = TempDir::new("early");
+    fs::write(dir.at("a.txt"), b"mine").unwrap();
+    fs::write(dir.at("b.txt"), b"mine too").unwrap();
+    let job = dir.plan(&[dir.at("a.txt"), dir.at("b.txt")]);
+    ok(&json!({"method": "erase_stop", "job": job}));
+    start(&job, &poll(&job)["plan"]["phrase"]);
+    let state = wait(&job, "erasing");
+    assert_eq!(state["phase"], "done", "{state}");
+    assert_eq!(state["result"]["stopped"], true);
+    assert_eq!(state["result"]["untouched"], true);
+    assert_eq!(state["result"]["kept"], 2);
+    assert_eq!(state["bytes_done"], 0);
+    assert_eq!(fs::read(dir.at("a.txt")).unwrap(), b"mine");
+    assert_eq!(fs::read(dir.at("b.txt")).unwrap(), b"mine too");
+}
+
+#[test]
 fn requests_that_could_not_be_safe_are_refused() {
     let dir = TempDir::new("bad");
     let paths = [dir.at("app")];
+    fs::write(dir.at("file"), b"x").unwrap();
     for request in [
         json!({"method": "erase_plan", "paths": paths}),
         json!({"method": "erase_plan", "paths": paths, "app_data": []}),
         json!({"method": "erase_plan", "paths": paths, "app_data": ["app"]}),
         json!({"method": "erase_plan", "paths": ["app"], "app_data": paths}),
+        json!({"method": "erase_plan", "paths": paths, "app_data": [dir.at("not there")]}),
+        json!({"method": "erase_plan", "paths": paths, "app_data": [dir.at("file")]}),
         json!({"method": "erase_start", "job": 987_654_321, "confirmation": ""}),
         json!({"method": "erase_stop", "job": 987_654_321}),
     ] {
@@ -282,4 +304,10 @@ fn a_name_cannot_pass_for_another() {
         path.as_str().unwrap().ends_with(r"a\u{202e}gpj.exe\u{a}"),
         "{path}"
     );
+}
+
+#[test]
+fn a_chosen_path_is_written_like_a_planned_one() {
+    let request = json!({"method": "erase_paths", "paths": ["/a/b", "/a\u{200B}b"]});
+    assert_eq!(ok(&request), json!(["/a/b", r"/a\u{200b}b"]));
 }

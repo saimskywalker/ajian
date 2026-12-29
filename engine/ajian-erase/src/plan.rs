@@ -219,11 +219,13 @@ pub(crate) fn plan_with<P: AsRef<Path>>(paths: &[P], guard: Guard, mut room: Roo
     chosen.sort_by_cached_key(|(parent, name)| (parent.components().count(), parent.join(name)));
     chosen.dedup();
     let mut planned = HashSet::new();
+    let mut tops = HashSet::new();
     for (parent, name) in chosen {
         let path = parent.join(&name);
-        match plan.look_through(&planned, room, parent, &name) {
+        match plan.look_through(&tops, &planned, room, parent, &name) {
             Ok(None) => {}
             Ok(Some(found)) => {
+                tops.extend(found.target.items.first().map(|top| Arc::clone(&top.path)));
                 planned.extend(found.target.items.iter().filter_map(number));
                 room = found.room;
                 plan.targets.push(found.target);
@@ -274,21 +276,19 @@ struct Found {
 }
 
 impl Plan {
-    /// Looks through one chosen item. `None` when an item chosen before
+    /// Looks through one chosen item. `tops` are the items chosen before that
+    /// are planned, `planned` everything in them. `None` when an item chosen before
     /// covers it, by the same or, except on Windows, another spelling.
     fn look_through(
         &self,
+        tops: &HashSet<Arc<Path>>,
         planned: &HashSet<Id>,
         room: Room,
         parent: PathBuf,
         name: &OsStr,
     ) -> Result<Option<Found>, Obstacle> {
         let path = parent.join(name);
-        let covered = |target: &Target| {
-            let top = target.items.first();
-            top.is_some_and(|top| path.starts_with(&top.path))
-        };
-        if self.targets.iter().any(covered) {
+        if path.ancestors().any(|above| tops.contains(above)) {
             return Ok(None);
         }
         let (dir, above) = Dir::open(&parent)?;

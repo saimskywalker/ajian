@@ -65,7 +65,8 @@ impl std::error::Error for WrongPhrase {}
 /// file itself; one that is not exactly what the plan saw is left alone. A
 /// failure is reported for its item and the rest goes on.
 ///
-/// `progress` is called after every chunk and every item. Returning
+/// `progress` is called before the first item, and after every chunk and every
+/// item. Returning
 /// [`ControlFlow::Break`] stops the erase; a file that is being overwritten
 /// at that moment stays, with its contents partly gone.
 pub fn erase(
@@ -85,6 +86,7 @@ pub fn erase(
         stopped: false,
         progress,
     };
+    run.tick();
     for target in &plan.targets {
         match open_parent(plan, target) {
             Ok(dir) => {
