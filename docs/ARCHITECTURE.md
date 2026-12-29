@@ -288,8 +288,10 @@ For an MP4 or MOV without a usable index:
   too, and sound that runs ahead of the picture or behind it is reported.
 - A recording that still has its index (cut-off download, `mdat` size never
   written) needs no reference: the index is cut to the media that is there.
-  Every video frame, and every AAC frame of a kind that can be followed, is
-  checked first. An index that does not fit is not used.
+  H.264, H.265 and AAC frames are checked first. Other video is only looked at
+  for space that was never written, and other sound not at all; the report
+  says so. An index that does not fit is not used. One that fits only the
+  start gives way to a reference, or the part behind counts as damage.
 - The new file has a name that ends in `.part` until it has passed its check.
 - Nothing is decoded, so damage inside a frame that leaves its form intact is
   not seen (step 4).

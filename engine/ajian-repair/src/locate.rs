@@ -105,8 +105,16 @@ pub(crate) fn locate(
         }
         pos = end;
     }
-    if parts.movie.is_none() {
-        parts.movie = search(reader, max_index, max_samples)?;
+    if parts.movie.is_none()
+        && let Some((movie, from, to)) = search(reader, max_index, max_samples)?
+    {
+        parts.movie = Some(movie);
+        // Media of unknown size seems to go on over the index.
+        let media = std::mem::take(&mut parts.media).into_iter();
+        parts.media = media
+            .flat_map(|(start, end)| [(start, end.min(from)), (start.max(to), end)])
+            .filter(|(start, end)| start < end)
+            .collect();
     }
     Ok(parts)
 }
@@ -156,12 +164,13 @@ pub(crate) fn read(reader: &mut Reader<'_>, pos: u64, len: u64) -> Vec<u8> {
 }
 
 /// Looks for an index near the end of the file that no box leads to,
-/// because the size of `mdat` was never filled in.
+/// because the size of `mdat` was never filled in. Also returns where it
+/// starts and ends.
 fn search(
     reader: &mut Reader<'_>,
     max_index: u64,
     max_samples: u64,
-) -> Result<Option<Movie>, Error> {
+) -> Result<Option<(Movie, u64, u64)>, Error> {
     let size = reader.size();
     let mut pos = size.saturating_sub(TAIL);
     let mut tries = 0u32;
@@ -201,8 +210,8 @@ fn search(
                 max_index,
                 max_samples,
             )?;
-            if movie.is_some() {
-                return Ok(movie);
+            if let Some(movie) = movie {
+                return Ok(Some((movie, start, end)));
             }
             tries = tries.saturating_add(1);
             if tries >= MAX_TRIES {

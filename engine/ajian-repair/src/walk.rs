@@ -4,7 +4,7 @@
 use std::ops::ControlFlow;
 
 use crate::aac::Aac;
-use crate::layout::{Fit, Piece};
+use crate::layout::{Fit, Piece, totals};
 use crate::nal::{Found, Order, Sample, Video};
 use crate::reader::{Reader, to_u64};
 use crate::reference::{Audio, Reference, Sound};
@@ -99,6 +99,11 @@ struct Walker<'r, 's, 'd, 'p> {
     /// Samples of sound since the last video frame, and in all.
     sound: u64,
     all_sound: u64,
+    max_samples: usize,
+    /// Stretches of sound, and those with a number of samples that the
+    /// reference does not have.
+    stretches: u64,
+    odd: u64,
 }
 
 /// Follows the media in `ranges`. With `record`, the place of every sample
@@ -133,12 +138,28 @@ pub(crate) fn walk(
         skipped: false,
         sound: 0,
         all_sound: 0,
+        max_samples,
+        stretches: 0,
+        odd: 0,
     };
     for &(start, end) in ranges {
-        walker.range(start, end, max_samples)?;
+        walker.range(start, end)?;
     }
     // The last stretch of sound or video may have no counterpart yet.
     walker.compare_clocks(1_000_000);
+    if walker.odd
+        > walker
+            .stretches
+            .checked_div(64)
+            .unwrap_or(0)
+            .saturating_add(1)
+    {
+        // One is the chance of a short reference; more are a sign that sound
+        // is lost everywhere.
+        walker.out.unsure = walker.out.unsure.saturating_add(walker.odd);
+    }
+    // Without a steady clock, data of other tracks may hide lost sound.
+    walker.out.drifts |= reference.others && !reference.steady && walker.all_sound > 0;
     Ok((walker.out, walker.video))
 }
 
@@ -215,12 +236,12 @@ impl<'r> Walker<'r, '_, '_, '_> {
         Ok(())
     }
 
-    fn range(&mut self, start: u64, end: u64, max_samples: usize) -> Result<(), Error> {
+    fn range(&mut self, start: u64, end: u64) -> Result<(), Error> {
         let mut pos = start;
         while pos < end {
             self.tell(pos, end)?;
             let samples = self.out.video_sizes.len().max(self.out.audio_sizes.len());
-            if samples >= max_samples || self.reader.spent() {
+            if samples >= self.max_samples || self.reader.spent() {
                 self.out.limited = true;
                 break;
             }
@@ -234,7 +255,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 Found::Cut => cut = true,
                 Found::Nothing => {}
             }
-            let known = self.known_gap(pos, end).or_else(|| self.aac_run(pos, end));
+            let mut known = self.known_gap(pos, end);
+            if known.is_none() {
+                known = self.aac_run(pos, end)?;
+            }
             if let Some(next) = known {
                 pos = next;
                 continue;
@@ -246,19 +270,58 @@ impl<'r> Walker<'r, '_, '_, '_> {
             }
             self.out.limited |= self.reader.spent();
             self.out.cut = cut;
-            if !cut {
-                self.pcm_tail(pos, end);
-            }
-            if !cut
-                && !self.out.runs.is_empty()
-                && let Some(start) = self.aac_before(pos, end)
-            {
-                let skipped = start.saturating_sub(pos);
-                self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
+            if !cut && !self.out.runs.is_empty() {
+                self.tail(pos, end);
             }
             break;
         }
         Ok(())
+    }
+
+    /// Accounts for `pos..end`, after which nothing follows.
+    fn tail(&mut self, pos: u64, end: u64) {
+        let taken = self.pcm_tail(pos, end);
+        if let Some(start) = self.aac_before(pos, end) {
+            let skipped = start.saturating_sub(pos);
+            self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
+            let fit = self.reference.layout.fit_any(skipped);
+            self.account(fit, skipped);
+            return;
+        }
+        // The last piece of sound or of another track may be cut off, and
+        // space that was reserved may be empty. Anything longer is damage.
+        let cut = match self.aac() {
+            Some(aac) if !self.others => to_u64(aac.max_len()).min(
+                self.audio
+                    .map_or(0, |audio| u64::from(audio.largest).saturating_mul(2)),
+            ),
+            // The last stretch of uncompressed sound is often longer.
+            _ => self
+                .reference
+                .layout
+                .longest
+                .max(self.reference.layout.longest_sound.saturating_mul(2)),
+        };
+        let left = end.saturating_sub(pos).saturating_sub(taken);
+        if left > cut.saturating_add(HEADER) && !self.empty(pos.saturating_add(taken), end, cut) {
+            self.account(Fit::Unknown, 0);
+        }
+    }
+
+    /// Whether `pos..end` is a piece of at most `cut` bytes and then zeros.
+    fn empty(&mut self, pos: u64, end: u64, cut: u64) -> bool {
+        let mut at = pos.saturating_add(cut).saturating_add(HEADER);
+        while at < end {
+            let window = self.reader.window(at);
+            let len = to_u64(window.len()).min(end.saturating_sub(at));
+            let zeros = to_u64(window.iter().take_while(|&&byte| byte == 0).count());
+            self.reader.spend(zeros.max(1));
+            if len == 0 || zeros < len {
+                return false;
+            }
+            at = at.saturating_add(len);
+        }
+        true
     }
 
     /// Notes when the sound found so far is ahead of the video, or behind
@@ -280,9 +343,18 @@ impl<'r> Walker<'r, '_, '_, '_> {
     fn push_video(&mut self, offset: u64, sample: &Sample) {
         if self.sound > 0 {
             self.compare_clocks(0);
-            if self.aac().is_some() && !self.reference.layout.usual_sound(self.sound) {
+            if self.aac().is_some() {
                 // Damage can make frames of sound run together.
-                self.out.unsure = self.out.unsure.saturating_add(1);
+                self.stretches = self.stretches.saturating_add(1);
+                let layout = &self.reference.layout;
+                let near = [self.sound.saturating_add(1), self.sound.saturating_sub(1)];
+                if !layout.usual_sound(self.sound) {
+                    if near.into_iter().any(|near| layout.usual_sound(near)) {
+                        self.odd = self.odd.saturating_add(1);
+                    } else {
+                        self.out.unsure = self.out.unsure.saturating_add(1);
+                    }
+                }
             }
         }
         self.sound = 0;
@@ -413,6 +485,15 @@ impl<'r> Walker<'r, '_, '_, '_> {
                     Found::Nothing => cut && next == end,
                 };
                 if fits {
+                    let silent = totals(gap).0 == 0;
+                    let sound_like = silent
+                        && self.aac().is_some()
+                        && self.reference.layout.like_sound(next.saturating_sub(pos));
+                    if sound_like || (self.pcm() && self.reference.layout.ambiguous(gap)) {
+                        self.out.unsure = self.out.unsure.saturating_add(1);
+                    }
+                    // No frame follows that confirms where the sound ends.
+                    self.out.last_sound |= self.pcm() && !silent && next == end;
                     self.take(gap, pos, &frames);
                     return Some(next);
                 }
@@ -440,7 +521,15 @@ impl<'r> Walker<'r, '_, '_, '_> {
                         at = at.checked_add(u64::from(size))?;
                     }
                 }
-                Piece::Sound { bytes, .. } | Piece::Other(bytes) => at = at.checked_add(bytes)?,
+                Piece::Other(bytes) => {
+                    let next = at.checked_add(bytes)?;
+                    // Sound that is as long as data of another track.
+                    if compressed && next <= end && self.aac_chain(at, next).is_some() {
+                        return None;
+                    }
+                    at = next;
+                }
+                Piece::Sound { bytes, .. } => at = at.checked_add(bytes)?,
             }
             if at > end {
                 return None;
@@ -482,12 +571,16 @@ impl<'r> Walker<'r, '_, '_, '_> {
 
     /// Takes the AAC frames from `pos` on, up to the next video frame, and
     /// returns where they end.
-    fn aac_run(&mut self, start: u64, end: u64) -> Option<u64> {
-        let max = to_u64(self.aac()?.max_len());
+    fn aac_run(&mut self, start: u64, end: u64) -> Result<Option<u64>, Error> {
+        let Some(max) = self.aac().map(|aac| to_u64(aac.max_len())) else {
+            return Ok(None);
+        };
+        let room = self.max_samples.saturating_sub(self.out.audio_sizes.len());
         let mut pos = start;
         let mut sizes = Vec::new();
         let ended = loop {
-            if pos >= end {
+            self.tell(pos, end)?;
+            if pos >= end || sizes.len() >= room {
                 break true;
             }
             if pos > start
@@ -507,10 +600,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
             pos = pos.saturating_add(u64::from(size));
         };
         if sizes.is_empty() || !(ended || sizes.len() >= 3 || self.usual(sizes.len())) {
-            return None;
+            return Ok(None);
         }
         self.push_aac(start, &sizes);
-        Some(pos)
+        Ok(Some(pos))
     }
 
     fn push_aac(&mut self, offset: u64, sizes: &[u32]) {
@@ -535,9 +628,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
 
     /// Takes uncompressed sound at the very end, where no video follows:
     /// only right after video, and only when nothing else could be there.
-    fn pcm_tail(&mut self, pos: u64, end: u64) {
+    /// Returns how many bytes it took.
+    fn pcm_tail(&mut self, pos: u64, end: u64) -> u64 {
         let Some(Sound::Pcm { frame }) = self.audio.map(|audio| &audio.sound) else {
-            return;
+            return 0;
         };
         let longest = self.reference.layout.longest_sound;
         let mut left = end.saturating_sub(pos);
@@ -548,13 +642,22 @@ impl<'r> Walker<'r, '_, '_, '_> {
         let frame = u64::from(*frame);
         let samples = left.checked_div(frame).unwrap_or(0);
         let after_video = self.out.runs.last().is_some_and(|run| !run.audio);
-        if self.others || left > longest || self.sound > 0 || !after_video || samples == 0 {
-            return;
+        // The last stretch is often longer than any between frames.
+        if self.others
+            || left > longest.saturating_mul(2)
+            || self.sound > 0
+            || !after_video
+            || samples == 0
+        {
+            return 0;
         }
-        if let Ok(count) = u32::try_from(samples) {
-            self.push_run(true, pos, count, samples.saturating_mul(frame));
-            self.out.last_sound = true;
-        }
+        let Ok(count) = u32::try_from(samples) else {
+            return 0;
+        };
+        let bytes = samples.saturating_mul(frame);
+        self.push_run(true, pos, count, bytes);
+        self.out.last_sound = true;
+        bytes
     }
 
     /// The next video frame after `pos`.
@@ -612,9 +715,19 @@ impl<'r> Walker<'r, '_, '_, '_> {
         let start = self.aac_before(from, to).unwrap_or(to);
         let skipped = start.saturating_sub(from);
         self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
-        // Only what the reference also has between its frames is no damage.
-        match self.reference.layout.fit(self.sound, skipped) {
-            Fit::Known => {}
+        let fit = self.reference.layout.fit(self.sound, skipped);
+        self.account(fit, skipped);
+    }
+
+    /// Only what the reference also has between its frames is no damage.
+    fn account(&mut self, fit: Fit, skipped: u64) {
+        match fit {
+            Fit::Known => {
+                let sound_like = self.sound == 0
+                    && self.aac().is_some()
+                    && self.reference.layout.like_sound(skipped);
+                self.out.unsure = self.out.unsure.saturating_add(u64::from(sound_like));
+            }
             Fit::Possible => self.out.unsure = self.out.unsure.saturating_add(1),
             Fit::Unknown => {
                 self.out.skips = self.out.skips.saturating_add(1);

@@ -42,6 +42,8 @@ pub(crate) struct Layout {
     pub(crate) longest: u64,
     /// The most sound bytes in a row, the end of the file included.
     pub(crate) longest_sound: u64,
+    /// The fewest and the most bytes of sound in a gap that has any.
+    sound_bytes: (u64, u64),
     /// How far sound is ahead of the video where a stretch of video starts:
     /// the least and the most, in microseconds.
     pub(crate) lead: (i64, i64),
@@ -113,14 +115,7 @@ impl Layout {
         let single = sizes.chunk_by(|a, b| a == b).filter(|same| same.len() == 1);
         layout.varied = single.count().saturating_mul(8) > sizes.len();
         layout.totals.dedup();
-        let sizes = gaps.iter().map(|gap| {
-            gap.iter().fold(0u64, |sum, piece| {
-                sum.saturating_add(match piece {
-                    Piece::Sound { bytes, .. } | Piece::Other(bytes) => *bytes,
-                })
-            })
-        });
-        layout.longest = sizes.max().unwrap_or(0);
+        layout.longest = gaps.iter().map(|gap| length(gap)).max().unwrap_or(0);
         layout.longest_sound = gaps
             .iter()
             .flatten()
@@ -131,6 +126,8 @@ impl Layout {
             .chain(last_sound(movie, video, sound))
             .max()
             .unwrap_or(0);
+        let sound = gaps.iter().map(|gap| sound_bytes(gap)).filter(|&n| n > 0);
+        layout.sound_bytes = (sound.clone().min().unwrap_or(1), sound.max().unwrap_or(0));
         gaps.sort_unstable();
         let mut common: Vec<(usize, &Vec<Piece>)> = gaps
             .chunk_by(|a, b| a == b)
@@ -148,28 +145,67 @@ impl Layout {
             return Fit::Known;
         }
         let others = || self.totals.iter().map(|total| total.1).filter(|&n| n > 0);
-        // A short reference has not seen the longest yet.
+        // A short reference has not seen the shortest and longest yet.
+        let least = others().min().unwrap_or(0) >> 1;
         let most = others().max().unwrap_or(0).saturating_mul(2);
         let sound = samples == 0 || self.usual_sound(samples);
-        if self.varied && sound && others().min() <= Some(other) && other <= most {
+        if self.varied && sound && least <= other && other <= most {
             Fit::Possible
         } else {
             Fit::Unknown
         }
     }
 
-    /// Whether gaps of the reference have about as many samples of sound as
-    /// this one. A short reference may not have every number.
+    /// Whether the reference has gaps with this many samples of sound, or
+    /// with fewer and with more.
     pub(crate) fn usual_sound(&self, samples: u64) -> bool {
         let counts = || self.totals.iter().map(|total| total.0).filter(|&n| n > 0);
-        counts().min() <= Some(samples.saturating_add(1))
-            && Some(samples) <= counts().max().map(|most| most.saturating_add(1))
+        counts().min() <= Some(samples) && Some(samples) <= counts().max()
+    }
+
+    /// Whether data without sound of this length could as well be a stretch
+    /// of sound that is damaged.
+    pub(crate) fn like_sound(&self, bytes: u64) -> bool {
+        (self.sound_bytes.0..=self.sound_bytes.1).contains(&bytes)
+    }
+
+    /// Whether another common gap is as long as `gap`, so that the length
+    /// does not tell which of them it is.
+    pub(crate) fn ambiguous(&self, gap: &[Piece]) -> bool {
+        let same = |other: &&Vec<Piece>| other.as_slice() != gap && length(other) == length(gap);
+        self.gaps.iter().any(|other| same(&other))
+    }
+
+    /// How `other` unexplained bytes fit in a gap with any amount of sound.
+    pub(crate) fn fit_any(&self, other: u64) -> Fit {
+        if self.totals.iter().any(|total| total.1 == other) {
+            Fit::Known
+        } else {
+            self.fit(0, other)
+        }
     }
 
     /// How common a gap with this much sound is: 0 for the most common.
     pub(crate) fn rank(&self, samples: u64) -> Option<usize> {
         self.gaps.iter().position(|gap| totals(gap).0 == samples)
     }
+}
+
+/// How many bytes a gap has.
+fn length(gap: &[Piece]) -> u64 {
+    gap.iter().fold(0, |sum, piece| {
+        sum.saturating_add(match piece {
+            Piece::Sound { bytes, .. } | Piece::Other(bytes) => *bytes,
+        })
+    })
+}
+
+/// How many of them are sound.
+fn sound_bytes(gap: &[Piece]) -> u64 {
+    gap.iter().fold(0, |sum, piece| match piece {
+        Piece::Sound { bytes, .. } => sum.saturating_add(*bytes),
+        Piece::Other(_) => sum,
+    })
 }
 
 /// How many bytes of sound follow the last video.

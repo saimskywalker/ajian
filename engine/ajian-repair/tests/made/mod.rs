@@ -116,6 +116,8 @@ pub struct Spec {
     /// Only every so many chunks of video have one.
     pub other_every: usize,
     pub other_place: Place,
+    /// Every third gap has only the unknown track, all others only sound.
+    pub other_alone: bool,
     /// Frames last 1000 or 1300 ticks in turn.
     pub uneven: bool,
     pub seed: u64,
@@ -146,6 +148,7 @@ pub const SPEC: Spec = Spec {
     other_varies: 0,
     other_every: 1,
     other_place: Place::BeforeSound,
+    other_alone: false,
     uneven: false,
     seed: 1,
 };
@@ -519,7 +522,12 @@ pub fn make(spec: &Spec) -> Made {
         if (number + 1) % PER_CHUNK == 0 || number + 1 == spec.frames {
             let chunk = number / PER_CHUNK;
             let mut unknown = |media: &mut Vec<u8>, salt: u64| {
-                if spec.other == 0 || !chunk.is_multiple_of(spec.other_every) {
+                let here = if spec.other_alone {
+                    chunk % 3 == 1
+                } else {
+                    chunk.is_multiple_of(spec.other_every)
+                };
+                if spec.other == 0 || !here {
                     return;
                 }
                 let more = (chunk * 7919 + salt as usize * 101) % (spec.other_varies + 1);
@@ -532,6 +540,7 @@ pub fn make(spec: &Spec) -> Made {
             }
             match spec.audio {
                 Audio::None => {}
+                _ if spec.other_alone && chunk % 3 == 1 => {}
                 Audio::Aac => {
                     for i in 0..AAC_PER_CHUNK {
                         let seed = (number * 8 + i) as u64;

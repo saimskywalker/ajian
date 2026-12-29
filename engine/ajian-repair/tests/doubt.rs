@@ -10,7 +10,8 @@
     clippy::cast_possible_truncation
 )]
 
-use ajian_repair::{Error, Guess, Method, Report, SoundReport};
+use ajian_io::MemSource;
+use ajian_repair::{Error, Guess, Limits, Method, Plan, Report, SoundReport};
 
 mod made;
 use made::{Audio, Codec, Made, Place, SPEC, Spec, bx, make, noise, words};
@@ -261,9 +262,10 @@ fn random_damage_is_never_passed_over_in_silence() {
                 for seed in 0..12u64 {
                     let picks = noise(16, seed + 40);
                     let mut data = whole.clone();
-                    let room = made.media.1 - made.media.0 - 70_000;
+                    let room = made.media.1 - made.media.0;
                     let at = made.media.0 + be32(&picks, 0) % (1 << 24) % room;
                     let len = 1 + (be32(&picks, 4) % (1 << 24) % 30_000) / (1 << (seed % 8));
+                    let len = len.min(made.media.1 - at);
                     // Overwritten, never written, or missing.
                     match seed % 3 {
                         0 => overwrite(&mut data, at, len, seed),
@@ -453,4 +455,147 @@ fn frames_keep_their_display_order_beside_damaged_sound() {
             assert_eq!(tools::delays(&file), made.delays, "{codec:?} {chunk}");
         }
     }
+}
+
+#[test]
+fn sound_as_long_as_a_chunk_of_another_track_is_not_dropped_in_silence() {
+    for uneven in [false, true] {
+        let spec = Spec {
+            other: 700,
+            other_alone: true,
+            uneven,
+            ..SPEC
+        };
+        // Every chunk of sound in turn is as long as the other track's.
+        let sizes: Vec<usize> = make(&spec)
+            .sound
+            .chunks(3)
+            .map(|chunk| chunk.iter().map(|sample| sample.1).sum())
+            .collect();
+        for &other in &sizes {
+            let (made, good) = pair(&Spec {
+                other,
+                ..spec.clone()
+            });
+            let (file, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+            assert!(right(&file, &made, true), "{other}: {report:?}");
+            assert_eq!(samples(&file, 1).len(), made.sound.len(), "{other}");
+            // With an uneven frame rate nothing says whether sound is lost.
+            if uneven {
+                assert!(report.guesses.contains(&Guess::SoundMayDrift));
+            }
+        }
+    }
+}
+
+/// The recording with its video said to be of a type that is not understood.
+fn unknown_video(made: &Made) -> Vec<u8> {
+    let mut data = made.data.clone();
+    let at = data.windows(4).rposition(|w| w == b"avc1").unwrap();
+    data[at..at + 4].copy_from_slice(b"apcn");
+    data
+}
+
+#[test]
+fn video_that_cannot_be_checked_is_reported() {
+    let made = make(&SPEC);
+    let data = unknown_video(&made);
+    assert!(matches!(repair(&data, None), Err(Error::Unsupported(_))));
+    // Reserved, but written only in part.
+    let mut empty = data.clone();
+    empty[made.video[40].0..made.media.1].fill(0);
+    let (file, report) = repair(&empty, None).unwrap();
+    assert_eq!(samples(&file, 0).len(), 40);
+    assert!(report.guesses.contains(&Guess::VideoNotChecked));
+    let mut open = data;
+    open[made.media.0 - 8..made.media.0 - 4].fill(0);
+    let (_, report) = repair(&open, None).unwrap();
+    assert!(report.guesses.contains(&Guess::VideoNotChecked));
+}
+
+#[test]
+fn damage_before_the_last_sound_is_counted() {
+    let (made, good) = pair(&SPEC);
+    let mut data = made.headless();
+    overwrite(&mut data, made.video[58].0, 60, 4);
+    overwrite(&mut data, made.video[59].0, 60, 5);
+    let (file, report) = repair(&data, Some(&good.data)).unwrap();
+    assert_eq!(samples(&file, 0).len(), 58);
+    assert_eq!(samples(&file, 1).len(), 90);
+    assert_eq!(report.damaged_places, 1);
+}
+
+#[test]
+fn an_index_that_fits_only_the_start_gives_way_to_a_reference() {
+    let (made, good) = pair(&SPEC);
+    let mut data = made.data.clone();
+    data[made.media.0 - 8..made.media.0 - 4].fill(0);
+    data.drain(made.video[20].0 + 50..made.video[21].0 + 90);
+    let (_, report) = repair(&data, None).unwrap();
+    assert_eq!(report.method, Method::KeptIndex);
+    // The header of the next frame is still there.
+    assert_eq!(report.video.unwrap().frames, 21);
+    assert!(report.damaged_places > 0);
+    let (_, report) = repair(&data, Some(&good.data)).unwrap();
+    assert_eq!(report.method, Method::Rebuilt, "{report:?}");
+    // One frame has the start of the first and the end of the second.
+    assert_eq!(report.video.unwrap().frames, 59);
+    assert_eq!((report.damaged_places, report.tail_bytes), (1, 0));
+    // A reference that does not match does not take the start away.
+    let other = make(&Spec {
+        codec: Codec::Hevc,
+        ..SPEC
+    });
+    let (_, report) = repair(&data, Some(&other.data)).unwrap();
+    assert_eq!(report.method, Method::KeptIndex);
+}
+
+#[test]
+fn starts_that_differ_in_the_reference_are_reported() {
+    let (made, good) = pair(&Spec {
+        b_frames: true,
+        ..SPEC
+    });
+    let has = |reference: &[u8]| {
+        let (_, report) = repair(&made.headless(), Some(reference)).unwrap();
+        report.guesses.contains(&Guess::SoundStart)
+    };
+    assert!(!has(&good.data));
+    // The video starts two frames after the first one that could be shown.
+    let elst = good.data.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+    let mut data = good.data.clone();
+    data[elst + 12..elst + 16].copy_from_slice(&3000u32.to_be_bytes());
+    assert!(has(&data));
+    // The video starts with nothing at all.
+    data[elst + 12..elst + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(has(&data));
+}
+
+#[test]
+fn a_long_stretch_of_sound_keeps_to_the_limits() {
+    let (made, _) = pair(&SPEC);
+    let good = make(&Spec { frames: 10, ..SPEC });
+    let mut data = made.data[..made.video[2].0].to_vec();
+    data[made.media.0 - 8..made.media.0 - 4].fill(0);
+    for _ in 0..5 {
+        for &(at, len) in &made.sound {
+            data.extend(&made.data[at..at + len]);
+        }
+    }
+    let limits = Limits {
+        max_samples: 40,
+        ..Limits::default()
+    };
+    let (broken, good) = (MemSource::new(data), MemSource::new(good.data));
+    let mut totals = Vec::new();
+    let plan = Plan::new(&broken, Some(&good), &limits, &mut |progress| {
+        totals.push(progress.total);
+        tools::go(progress)
+    });
+    let report = plan.unwrap().report().clone();
+    assert!(report.stopped_early);
+    assert_eq!(tools::sound_samples(&report), 40);
+    // The reference has progress of its own.
+    totals.dedup();
+    assert_eq!(totals.len(), 2);
 }

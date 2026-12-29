@@ -4,7 +4,6 @@ use std::ops::ControlFlow;
 
 use ajian_io::ReadAt;
 
-use crate::Error;
 use crate::aac::Aac;
 use crate::boxes::{Bx, be16, be32, find, leading};
 use crate::index::{Movie, Track, common_time, pcm_frame};
@@ -12,6 +11,7 @@ use crate::layout::{Clock, Layout};
 use crate::nal::{Sample, Video};
 use crate::reader::Reader;
 use crate::walk::{Walked, even_step, walk};
+use crate::{Error, Progress};
 
 /// How many samples of each track are studied.
 const STUDY: usize = 1000;
@@ -80,6 +80,7 @@ impl Reference {
         movie: Movie,
         source: &dyn ReadAt,
         reader: &mut Reader<'_>,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Self, Error> {
         let mut videos = Vec::new();
         let mut sounds = Vec::new();
@@ -164,7 +165,7 @@ impl Reference {
             numbered: jumps(&samples).saturating_mul(20) <= samples.len(),
             movie,
         };
-        reference.prove(source)?;
+        reference.prove(source, progress)?;
         Ok(reference)
     }
 
@@ -183,9 +184,13 @@ impl Reference {
     /// Searches the first part of the reference as if it had no index, and
     /// compares what is found with what the index says. What does not work
     /// here is not used, and what works only nearly is remembered as a doubt.
-    fn prove(&mut self, source: &dyn ReadAt) -> Result<(), Error> {
+    fn prove(
+        &mut self,
+        source: &dyn ReadAt,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<(), Error> {
         self.study();
-        let mut walked = self.trial(source)?;
+        let mut walked = self.trial(source, progress)?;
         if let Some(Ok(audio)) = &self.audio {
             let part = |track: usize| self.truth(track);
             let truth = part(audio.track);
@@ -198,7 +203,7 @@ impl Reference {
                         "in the reference itself it cannot be told from other data",
                     ));
                     self.study();
-                    walked = self.trial(source)?;
+                    walked = self.trial(source, progress)?;
                 }
             }
         }
@@ -216,15 +221,20 @@ impl Reference {
         Ok(())
     }
 
-    fn trial(&self, source: &dyn ReadAt) -> Result<Walked, Error> {
-        let mut reader = Reader::bounded(source);
+    fn trial(
+        &self,
+        source: &dyn ReadAt,
+        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<Walked, Error> {
+        let (start, end) = self.layout.studied;
+        let mut reader = Reader::for_bytes(source, end.saturating_sub(start));
         let walked = walk(
             self,
             &mut reader,
             &[self.layout.studied],
             TRIAL_SAMPLES,
             true,
-            &mut |_| ControlFlow::Continue(()),
+            progress,
         );
         match reader.error.take() {
             Some(error) => Err(Error::Read(error)),

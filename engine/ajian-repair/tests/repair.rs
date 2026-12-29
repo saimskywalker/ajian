@@ -468,6 +468,30 @@ fn stopping_leaves_no_file_behind() {
     }
 }
 
+#[test]
+fn a_recording_that_changes_meanwhile_is_not_passed_as_repaired() {
+    let folder = Folder::new("changes");
+    let (made, good) = pair(&SPEC);
+    let broken = folder.file("broken.mp4", &made.headless());
+    let reference = folder.file("good.mp4", &good.data);
+    let output = folder.0.join("fixed.mp4");
+    let outcome = repair_file(
+        &broken,
+        Some(&reference),
+        &output,
+        &Limits::default(),
+        &mut |p| {
+            if p.stage == Stage::Checking {
+                let more = [made.headless(), vec![1]].concat();
+                std::fs::write(&broken, more).unwrap();
+            }
+            go(p)
+        },
+    );
+    assert!(matches!(outcome, Err(Error::CheckFailed(_))));
+    assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 2);
+}
+
 // ---- Hostile input ---------------------------------------------------------
 
 #[test]

@@ -87,8 +87,8 @@ pub enum Guess {
     /// Searching the reference itself does not find exactly what its index
     /// says, so a few samples may be missing or wrong here too.
     ReferenceUneven,
-    /// In the reference the sound starts later than the picture. Here both
-    /// start together, because the recording does not say when.
+    /// In the reference sound and picture do not start together. Here they
+    /// do, because the recording does not say when.
     SoundStart,
     /// The recording's own index held details about its samples, such as
     /// which ones others depend on, that are not in the repaired file.
@@ -99,6 +99,12 @@ pub enum Guess {
     /// The sound is where the recording's own index says, but its form does
     /// not allow a check, so parts may be missing or noise.
     SoundNotChecked,
+    /// Most of the sound does not have the form its description promises. It
+    /// is damaged, or of a kind that is not understood.
+    SoundUnlikeAac,
+    /// The video is where the recording's own index says, but it is of a kind
+    /// that cannot be checked, so parts may be missing or noise.
+    VideoNotChecked,
 }
 
 impl fmt::Display for Guess {
@@ -124,10 +130,12 @@ impl fmt::Display for Guess {
                 "the reference itself is not found again exactly, \
                  so a few samples may be missing or wrong"
             }
-            Self::SoundStart => "sound starts with the picture; in the reference it starts later",
+            Self::SoundStart => "sound and picture start together; in the reference they do not",
             Self::DetailsLeftOut => "some details about the samples are left out of the index",
             Self::LastSound => "the last moment of sound is known only by its place",
             Self::SoundNotChecked => "the sound could not be checked for damage",
+            Self::SoundUnlikeAac => "most of the sound does not have the expected form",
+            Self::VideoNotChecked => "the video could not be checked for damage",
         })
     }
 }

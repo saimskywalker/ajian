@@ -39,6 +39,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ajian_io::{ImageFile, ReadAt};
 
@@ -106,7 +107,7 @@ pub struct Progress {
 pub enum Error {
     /// The recording is whole. If it does not play, the cause is elsewhere.
     NothingToRepair,
-    /// The recording has no index, so a healthy recording from the same
+    /// The recording has no index, or one that does not fit it, so a healthy recording from the same
     /// camera is needed.
     ReferenceNeeded,
     /// The reference cannot be used. The text says why.
@@ -135,8 +136,8 @@ impl fmt::Display for Error {
         match self {
             Self::NothingToRepair => f.write_str("the recording is whole; nothing to repair"),
             Self::ReferenceNeeded => f.write_str(
-                "the recording has no index; a healthy recording from the same camera \
-                 and settings is needed as a reference",
+                "the recording has no index that fits it; a healthy recording from the \
+                 same camera and settings is needed as a reference",
             ),
             Self::UnusableReference(why) => write!(f, "the reference cannot be used: {why}"),
             Self::ReferenceMismatch(why) => write!(f, "the reference does not match: {why}"),
@@ -183,6 +184,8 @@ pub fn repair_file(
     limits: &Limits,
     progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Report, Error> {
+    let paths = [Some(broken), reference];
+    let before = paths.map(state);
     let source = ImageFile::open(broken)?;
     let reference = reference.map(ImageFile::open).transpose()?;
     if output.symlink_metadata().is_ok() {
@@ -197,10 +200,39 @@ pub fn repair_file(
         .and_then(|()| file.sync_all().map_err(Error::Write))
         .and_then(|()| plan.check(&source, &ImageFile::open(&partial)?, progress));
     drop(file);
-    let outcome = outcome.and_then(|()| publish(&partial, output));
-    // Best effort: the outcome that matters is already in hand.
-    let _ = fs::remove_file(&partial);
-    outcome.map(|()| plan.report().clone())
+    let outcome = outcome.and_then(|()| {
+        if paths.map(state) == before {
+            Ok(())
+        } else {
+            let why = "the recording or the reference changed in the meantime";
+            Err(Error::CheckFailed(why.to_owned()))
+        }
+    });
+    match outcome.and_then(|()| publish(&partial, output)) {
+        // After a rename the name may already belong to another repair.
+        Ok(Published::Renamed) => {}
+        // Best effort: the outcome that matters is already in hand.
+        Ok(Published::Linked) => drop(fs::remove_file(&partial)),
+        Err(error) => {
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
+    }
+    Ok(plan.report().clone())
+}
+
+/// The size and time of last change of the file at `path`.
+fn state(path: Option<&Path>) -> Option<(u64, Option<SystemTime>)> {
+    let data = fs::metadata(path?).ok()?;
+    Some((data.len(), data.modified().ok()))
+}
+
+/// What happened to the name of the unfinished file.
+enum Published {
+    /// It is still there, beside the final one.
+    Linked,
+    /// It is gone.
+    Renamed,
 }
 
 /// Creates a new file next to `output`, so that a repair that is killed
@@ -221,13 +253,13 @@ fn create_partial(output: &Path) -> Result<(fs::File, PathBuf), Error> {
 }
 
 /// Gives the finished file its final name, unless something has it already.
-fn publish(partial: &Path, output: &Path) -> Result<(), Error> {
+fn publish(partial: &Path, output: &Path) -> Result<Published, Error> {
     let failed = |error: io::Error| match error.kind() {
         io::ErrorKind::AlreadyExists => Error::OutputExists(output.to_path_buf()),
         _ => Error::Write(error),
     };
     match fs::hard_link(partial, output) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(Published::Linked),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(failed(error)),
         Err(_) => {}
     }
@@ -242,5 +274,6 @@ fn publish(partial: &Path, output: &Path) -> Result<(), Error> {
     fs::rename(partial, output).map_err(|error| {
         let _ = fs::remove_file(output);
         Error::Write(error)
-    })
+    })?;
+    Ok(Published::Renamed)
 }

@@ -169,6 +169,12 @@ impl Table {
 
     /// The place and size of the first `max` samples.
     pub(crate) fn samples(&self, max: usize) -> Vec<(u64, u64)> {
+        let placed = self.placed(max).into_iter();
+        placed.map(|(offset, size, _)| (offset, size)).collect()
+    }
+
+    /// The same, and which sample description each has, counted from 1.
+    pub(crate) fn placed(&self, max: usize) -> Vec<(u64, u64, u32)> {
         let mut out = Vec::new();
         let mut sample = 0u64;
         for chunk in &self.chunks {
@@ -179,7 +185,7 @@ impl Table {
                 }
                 let next = sample.saturating_add(1);
                 let size = self.sizes.bytes(sample, next).unwrap_or(0);
-                out.push((pos, size));
+                out.push((pos, size, chunk.entry));
                 pos = pos.saturating_add(size);
                 sample = next;
             }
