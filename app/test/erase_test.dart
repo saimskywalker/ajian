@@ -59,7 +59,40 @@ class _BrokenPicker extends FakeErasePicker {
 EraseStep _step(WidgetTester tester) =>
     containerOf(tester).read(eraseProvider).step;
 
+/// Closing gives the warning. The person waits.
+Future<void> _expectWarning(WidgetTester tester, AppLocalizations l) async {
+  expect(await tester.binding.handleRequestAppExit(), AppExitResponse.cancel);
+  await tester.pumpAndSettle();
+  expect(find.text(l.lsLeaveBody), findsOneWidget);
+  await tester.tap(find.text(l.lsLeaveWait));
+  await tester.pumpAndSettle();
+}
+
+/// Asks the app before an exit, as the systems do, and then does not end it.
+class _ExitBinding extends AutomatedTestWidgetsFlutterBinding {
+  final List<AppExitResponse> answers = [];
+  AppExitResponse Function(AppExitResponse answer)? after;
+
+  @override
+  Future<AppExitResponse> exitApplication(
+    AppExitType exitType, [
+    int exitCode = 0,
+  ]) async {
+    final answer = await handleRequestAppExit();
+    answers.add(answer);
+    return after?.call(answer) ?? answer;
+  }
+}
+
+final _exit = _ExitBinding();
+
 void main() {
+  // Before anything else sets up another one.
+  _exit;
+  setUp(() {
+    _exit.answers.clear();
+    _exit.after = null;
+  });
   setUpAll(loadAppFonts);
   final id = lookupAppLocalizations(const Locale('id'));
 
@@ -319,8 +352,105 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text(id.lsLeaveAnyway));
     await tester.pumpAndSettle();
-    expect(await close(), AppExitResponse.exit);
+    expect(_exit.answers, [AppExitResponse.exit]);
   });
+
+  testWidgets('the warning stays after a lost erase', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.pollError = StateError('gone');
+    await tester.pump(const Duration(seconds: 2));
+    await settle(tester);
+    eraser.pollError = null;
+    await press(tester, id.lsChangeChoice);
+    await _expectWarning(tester, id);
+    await press(tester, id.lsClear);
+    expect(find.text(id.lsNothingChosen), findsOneWidget);
+    await _expectWarning(tester, id);
+  });
+
+  testWidgets('an erase that does not stop can be left', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    // Without a stop, time alone changes nothing.
+    await tester.pump(const Duration(seconds: 20));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsCloseStop));
+    // A stop that has just been asked for may still come.
+    await tester.pump(const Duration(seconds: 1));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsNothing);
+    await tester.tap(find.text(id.lsCloseKeep));
+    await tester.pumpAndSettle();
+
+    await tester.pump(const Duration(seconds: 6));
+    await _expectWarning(tester, id);
+    expect(_exit.answers, isEmpty);
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsLeaveAnyway));
+    await tester.pumpAndSettle();
+    expect(_exit.answers, [AppExitResponse.exit]);
+    expect(_step(tester), EraseStep.erasing);
+  });
+
+  testWidgets('the warning goes when the erase stops after all', (
+    tester,
+  ) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    await press(tester, id.stop);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    eraser.finish();
+    await nextPoll(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsNothing);
+    expect(_step(tester), EraseStep.result);
+    expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+  });
+
+  for (final (how, after) in [
+    ('fails', (AppExitResponse _) => throw StateError('no exit')),
+    ('is refused', (AppExitResponse _) => AppExitResponse.cancel),
+    ('does not end the app', (AppExitResponse answer) => answer),
+  ]) {
+    testWidgets('leave for one erase is no leave for the next: exit $how', (
+      tester,
+    ) async {
+      final eraser = FakeEraser();
+      await pumpErase(tester, eraser);
+      await _start(tester, eraser, id);
+      eraser.pollError = StateError('gone');
+      await tester.pump(const Duration(seconds: 2));
+      await settle(tester);
+      _exit.after = after;
+      await tester.binding.handleRequestAppExit();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(id.lsLeaveAnyway));
+      await tester.pumpAndSettle();
+      expect(_exit.answers, [AppExitResponse.exit]);
+
+      eraser.pollError = null;
+      await press(tester, id.lsChangeChoice);
+      await press(tester, id.lsClear);
+      await _start(tester, eraser, id);
+      expect(_step(tester), EraseStep.erasing);
+      expect(
+        await tester.binding.handleRequestAppExit(),
+        AppExitResponse.cancel,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(id.lsCloseBody), findsOneWidget);
+    });
+  }
 
   testWidgets('a check that does not start says so and can be repeated', (
     tester,
