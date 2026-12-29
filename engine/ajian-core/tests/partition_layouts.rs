@@ -282,6 +282,23 @@ const LINUX: [u8; 16] = [
 ];
 
 #[test]
+fn the_remains_at_eight_times_the_offset_are_no_volume() {
+    // A partition with an unknown filesystem fills the disk. An old volume
+    // still lies where the table would lead if it counted in 4096 bytes.
+    let (start, stale) = (256, 256 * 8);
+    let sectors = stale + VOLUME_SECTORS;
+    let mut disk = vec![0u8; sectors * SECTOR];
+    put_table(&mut disk, 0, &[(0x83, start, sectors - start)]);
+    put(&mut disk, stale, &fat16(&files(1)));
+    let source = Sparse::whole(disk);
+
+    let (items, summary) = run(&source, true);
+    assert!(summary.volumes.is_empty());
+    assert!(items.iter().all(|item| item.origin == Origin::Carved));
+    assert_eq!(summary.deep.unwrap().bytes_scanned, source.size);
+}
+
+#[test]
 fn only_partitions_that_may_hold_files_are_mentioned() {
     let start = 40_000;
     let mut disk = vec![0u8; (start + VOLUME_SECTORS + 64) * SECTOR];
