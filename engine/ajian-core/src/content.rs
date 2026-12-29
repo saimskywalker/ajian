@@ -32,14 +32,16 @@ pub(crate) fn describe(source: &dyn ReadAt, item: &mut FoundItem) {
         item.name = derived_name(item, &meta).map(|n| Sourced::new(n, Provenance::Derived));
     }
     let from_content = |stamp: Stamp| Sourced::new(stamp.seconds, Provenance::Content);
+    // A day without a time would show as midnight, which nobody recorded.
+    let whole = |stamp: &Stamp| !stamp.day_only;
     if item.modified.is_none()
-        && let Some(stamp) = meta.taken.or(meta.modified)
+        && let Some(stamp) = meta.taken.or(meta.modified).filter(whole)
     {
         item.modified = Some(from_content(stamp));
         item.modified_offset = stamp.offset;
     }
     if item.created.is_none()
-        && let Some(stamp) = meta.created
+        && let Some(stamp) = meta.created.filter(whole)
     {
         item.created = Some(from_content(stamp));
         item.created_offset = stamp.offset;
@@ -81,10 +83,15 @@ fn derived_name(item: &FoundItem, meta: &Metadata) -> Option<String> {
     safe_part(&format!("{stem}.{extension}"))
 }
 
-/// `2024-08-17 14.03.22`. Windows allows no colons in names.
+/// `2024-08-17 14.03.22`, or `2024-08-17` when only the day is known. Windows
+/// allows no colons in names.
 fn clock(stamp: Stamp) -> String {
     let [year, month, day, hour, minute, second] = stamp.civil();
-    format!("{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}.{second:02}")
+    let day = format!("{year:04}-{month:02}-{day:02}");
+    if stamp.day_only {
+        return day;
+    }
+    format!("{day} {hour:02}.{minute:02}.{second:02}")
 }
 
 /// `text` as one line that reads as what it is, at most `max` characters
@@ -92,11 +99,21 @@ fn clock(stamp: Stamp) -> String {
 /// nobody can see, and without dots in front, which would hide the file.
 /// `None` when no letter or digit is left.
 fn plain(text: &str, max: usize) -> Option<String> {
-    let visible: String = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| !c.is_control() && !misleads(*c))
-        .collect();
+    let mut visible = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = if c.is_whitespace() { ' ' } else { c };
+        let shown = if matches!(c, '\u{FE0E}' | '\u{FE0F}') {
+            let sign = visible.chars().next_back().is_some_and(takes_style);
+            // U+20E3 makes a keycap of the digit before the selector.
+            sign || chars.peek() == Some(&'\u{20E3}')
+        } else {
+            !c.is_control() && !misleads(c)
+        };
+        if shown {
+            visible.push(c);
+        }
+    }
     let line = visible.split(' ').filter(|word| !word.is_empty());
     let line = line.collect::<Vec<_>>().join(" ");
     let line: String = line
@@ -114,10 +131,18 @@ fn plain(text: &str, max: usize) -> Option<String> {
 /// The two joiners (U+200C and U+200D) stay: Persian and emoji need them.
 const fn misleads(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{200B}'
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'
         | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-        | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFF}'
-        | '\u{E0000}'..='\u{E0FFF}')
+        | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0D}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFF}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Whether U+FE0E or U+FE0F after `c` picks between its text and its emoji
+/// form. After anything else they are only invisible.
+fn takes_style(c: char) -> bool {
+    matches!(c, '\u{A9}' | '\u{AE}' | '\u{203C}'..='\u{3299}' | '\u{1F000}'..='\u{1FAFF}')
+        && !c.is_alphabetic()
 }
 
 #[cfg(test)]
@@ -137,6 +162,7 @@ mod tests {
             seconds,
             millis: Some(450),
             offset: Some(420),
+            day_only: false,
         })
     }
 
@@ -184,6 +210,12 @@ mod tests {
         assert_eq!(document(&meta).as_deref(), Some("Laporan akhir 2024.pdf"));
         meta.title = Some("...".to_owned());
         assert_eq!(document(&meta).as_deref(), Some("2024-08-17 14.03.22.pdf"));
+        // A day without a time does not claim to be midnight.
+        meta.created = meta.created.map(|stamp| Stamp {
+            day_only: true,
+            ..stamp
+        });
+        assert_eq!(document(&meta).as_deref(), Some("2024-08-17.pdf"));
         meta.created = None;
         assert_eq!(document(&meta), None);
     }
@@ -203,6 +235,24 @@ mod tests {
             ("a\u{2028}b\u{0}c\u{200B}d", "a bcd.pdf"),
         ] {
             assert_eq!(titled(title).as_deref(), Some(expected), "{title:?}");
+        }
+        for hidden in [
+            "\u{2800}",
+            "\u{034F}",
+            "\u{180B}",
+            "\u{180D}",
+            "\u{1D173}",
+            "\u{1D17A}",
+            "\u{FE00}",
+            "\u{FE0F}",
+        ] {
+            let name = titled(&format!("a{hidden}b"));
+            assert_eq!(name.as_deref(), Some("ab.pdf"), "{hidden:?}");
+        }
+        // Emoji keep what gives them their form.
+        for emoji in ["\u{2764}\u{FE0F}", "1\u{FE0F}\u{20E3}", "\u{A9}\u{FE0E}"] {
+            let title = format!("x {emoji}");
+            assert_eq!(titled(&title), Some(format!("{title}.pdf")));
         }
         for nothing in ["", ".pdf", " . ", "\u{202E}\u{200B}", "???", "\u{3164}"] {
             assert_eq!(titled(nothing), None, "{nothing:?}");

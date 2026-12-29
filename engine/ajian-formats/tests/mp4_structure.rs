@@ -682,6 +682,7 @@ fn metadata_from_the_movie_and_track_headers() {
             seconds: TAKEN,
             millis: None,
             offset: None,
+            day_only: false,
         }),
         duration_ms: Some(2500),
         width: Some(1920),

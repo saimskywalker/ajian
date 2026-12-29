@@ -167,6 +167,13 @@ fn lost_files_are_named_from_what_they_record() {
 }
 
 #[test]
+fn a_day_without_a_time_names_a_file_and_claims_no_time() {
+    let found = scanned(&raw(&[pdf("/CreationDate (D:20240817)")]));
+    assert_eq!(name(&found[0]), Some("2024-08-17.pdf"));
+    assert_eq!((&found[0].created, &found[0].modified), (&None, &None));
+}
+
+#[test]
 fn the_name_the_filesystem_knows_wins() {
     let mut files = files(1);
     files.gone = jpeg(b"2024:08:17 14:03:22", b"+07:00");

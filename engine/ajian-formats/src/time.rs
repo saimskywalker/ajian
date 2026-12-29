@@ -17,6 +17,9 @@ pub struct Stamp {
     pub millis: Option<u16>,
     /// How many minutes the clock was ahead of UTC, when recorded.
     pub offset: Option<i16>,
+    /// Only the day is recorded. `seconds` is its start, which stands for no
+    /// time of day.
+    pub day_only: bool,
 }
 
 impl Stamp {
@@ -27,6 +30,7 @@ impl Stamp {
             seconds,
             millis: None,
             offset: None,
+            day_only: false,
         })
     }
 
@@ -51,6 +55,27 @@ impl Stamp {
         }
         stamp.offset = offset(rest);
         Some(stamp)
+    }
+
+    /// Reads a date that stops before the seconds, as PDF allows:
+    /// `20240817`, or with an hour, or with an hour and a minute. Only the
+    /// day is kept, because the rest is no whole time.
+    pub(crate) fn parse_day(text: &[u8]) -> Option<Self> {
+        let count = text.iter().take_while(|b| b.is_ascii_digit()).count();
+        if !matches!(count, 8 | 10 | 12) {
+            return None;
+        }
+        let mut whole = [b'0'; 14];
+        for (slot, digit) in whole.iter_mut().zip(text.iter().take(count)) {
+            *slot = *digit;
+        }
+        let seconds = Self::parse(&whole)?.seconds;
+        Some(Self {
+            seconds: seconds.div_euclid(DAY).checked_mul(DAY)?,
+            millis: None,
+            offset: None,
+            day_only: true,
+        })
     }
 
     /// The clock's year, month, day, hour, minute and second.
@@ -173,7 +198,39 @@ mod tests {
             seconds,
             millis,
             offset,
+            day_only: false,
         })
+    }
+
+    #[test]
+    fn a_date_that_stops_early_is_a_day() {
+        let day = Some(Stamp {
+            seconds: 1_723_852_800,
+            millis: None,
+            offset: None,
+            day_only: true,
+        });
+        for text in [
+            &b"20240817"[..],
+            b"2024081714",
+            b"202408171403",
+            b"20240817+07'00'",
+        ] {
+            assert_eq!(Stamp::parse_day(text), day, "{text:?}");
+        }
+        for text in [
+            &b""[..],
+            b"2024",
+            b"202408",
+            b"20240230",
+            b"2024081725",
+            b"202408171460",
+            b"2024081714032",
+            b"20240817140322",
+            b"19700101",
+        ] {
+            assert_eq!(Stamp::parse_day(text), None, "{text:?}");
+        }
     }
 
     #[test]

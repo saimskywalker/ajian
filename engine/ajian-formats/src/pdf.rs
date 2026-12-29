@@ -339,10 +339,12 @@ fn indirect_reference(bytes: &[u8]) -> Option<(u64, u64)> {
         .then_some((object, generation))
 }
 
-/// A date such as `D:20240817140322+07'00'`.
+/// A date such as `D:20240817140322+07'00'`, or the day alone when the time
+/// is not complete.
 fn date_value(dict: &[u8], key: &[u8]) -> Option<Stamp> {
     let text = text_value(dict, key)?;
-    Stamp::parse(text.strip_prefix("D:").unwrap_or(&text).as_bytes())
+    let text = text.strip_prefix("D:").unwrap_or(&text).as_bytes();
+    Stamp::parse(text).or_else(|| Stamp::parse_day(text))
 }
 
 /// The value of `key` in a dictionary when it is a string: literal (`(...)`)
@@ -434,19 +436,40 @@ fn hexadecimal(body: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// What PDFDocEncoding has at 0x80 to 0xA0, where it differs from Latin-1.
+const DOC_ENCODING: [char; 33] = [
+    '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{0192}', '\u{2044}',
+    '\u{2039}', '\u{203A}', '\u{2212}', '\u{2030}', '\u{201E}', '\u{201C}', '\u{201D}', '\u{2018}',
+    '\u{2019}', '\u{201A}', '\u{2122}', '\u{FB01}', '\u{FB02}', '\u{0141}', '\u{0152}', '\u{0160}',
+    '\u{0178}', '\u{017D}', '\u{0131}', '\u{0142}', '\u{0153}', '\u{0161}', '\u{017E}', '\u{FFFD}',
+    '\u{20AC}',
+];
+
 /// Text strings are UTF-16 with a byte order mark, UTF-8 with one, or
-/// PDFDocEncoding, which is read as Latin-1 here.
+/// PDFDocEncoding. The standard has only big-endian UTF-16, but some programs
+/// write the other order.
 fn decode(bytes: &[u8]) -> Option<String> {
-    let text = if let Some(utf16) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = utf16
-            .chunks_exact(2)
-            .filter_map(|pair| pair.try_into().ok().map(u16::from_be_bytes))
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let pairs = bytes.chunks_exact(2);
+        let units: Vec<u16> = pairs
+            .filter_map(|pair| pair.try_into().ok().map(unit))
             .collect();
         String::from_utf16_lossy(&units)
+    };
+    let text = if let Some(big) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(big, u16::from_be_bytes)
+    } else if let Some(little) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(little, u16::from_le_bytes)
     } else if let Some(utf8) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(utf8).into_owned()
     } else {
-        bytes.iter().map(|b| char::from(*b)).collect()
+        let char_of = |byte: &u8| {
+            let special = byte.checked_sub(0x80);
+            special
+                .and_then(|at| DOC_ENCODING.get(usize::from(at)).copied())
+                .unwrap_or(char::from(*byte))
+        };
+        bytes.iter().map(char_of).collect()
     };
     clean(&text)
 }
@@ -492,6 +515,11 @@ mod tests {
     fn text_encodings() {
         assert_eq!(decode(b"Caf\xE9").as_deref(), Some("Caf\u{e9}"));
         assert_eq!(decode(b"\xFE\xFF\0H\0i").as_deref(), Some("Hi"));
+        assert_eq!(decode(b"\xFF\xFEH\0i\0").as_deref(), Some("Hi"));
+        assert_eq!(
+            decode(b"\x8DA\x8E \x84 \x80\x9E \x9F\xA05").as_deref(),
+            Some("\u{201C}A\u{201D} \u{2014} \u{2022}\u{17E} \u{20AC}5")
+        );
         assert_eq!(decode(b"\xEF\xBB\xBFok").as_deref(), Some("ok"));
         assert_eq!(decode(b"  \n "), None);
     }

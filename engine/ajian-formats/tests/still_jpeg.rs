@@ -421,6 +421,14 @@ fn bad_frame_headers_are_refused() {
 }
 
 #[test]
+fn an_offset_inside_the_exif_date_is_kept() {
+    let mut picture = Picture::new(640, 480);
+    picture.exif = Some(tiff(true, "A", "B", "2024:02:29 12:34:56.25+07:00"));
+    let taken = metadata("jpg", &picture.build()).taken.unwrap();
+    assert_eq!((taken.millis, taken.offset), (Some(250), Some(420)));
+}
+
+#[test]
 fn exif_gives_device_and_time_in_both_byte_orders() {
     for little in [true, false] {
         let mut picture = Picture::new(4032, 3024);

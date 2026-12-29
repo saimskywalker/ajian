@@ -345,6 +345,9 @@ fn dates_come_with_the_offset_they_record() {
         read(b"<< /CreationDate (D:19040101000000Z) >>").created,
         None
     );
+    let day = read(b"<< /CreationDate (D:20240817) >>").created.unwrap();
+    assert!(day.day_only);
+    assert_eq!(day.civil(), [2024, 8, 17, 0, 0, 0]);
     assert_eq!(read(b"<< /CreationDate (yesterday) >>").created, None);
 }
 

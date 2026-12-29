@@ -184,8 +184,13 @@ pub(crate) fn parse(data: &[u8]) -> Exif {
         exif.taken = text(TAG_DATE_TIME_ORIGINAL)
             .and_then(Stamp::parse)
             .map(|taken| Stamp {
-                millis: text(TAG_SUB_SEC_TIME_ORIGINAL).and_then(millis),
-                offset: text(TAG_OFFSET_TIME_ORIGINAL).and_then(offset),
+                // Some programs put both into the date itself.
+                millis: text(TAG_SUB_SEC_TIME_ORIGINAL)
+                    .and_then(millis)
+                    .or(taken.millis),
+                offset: text(TAG_OFFSET_TIME_ORIGINAL)
+                    .and_then(offset)
+                    .or(taken.offset),
                 ..taken
             });
     }
