@@ -62,8 +62,8 @@ The broker does as little as possible, so that it is easy to audit:
   TRIM support, sanitize capabilities).
 
 It accepts requests only from the Ajian app: on Unix it checks the peer's
-credentials on the socket, on macOS and Windows also the code signature of
-the calling binary.
+credentials on the socket. On macOS and Windows it will also check the code
+signature of the calling binary; that is planned and not there yet.
 
 How the broker gets its rights, per platform:
 

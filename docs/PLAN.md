@@ -102,11 +102,15 @@ before building the app. It is the product.
       SD card from an unprivileged Flutter app. If a platform cannot hand
       over a handle, it uses broker-served reads.
 - [ ] Reading a drive directly on Windows: written, but switched off
-      (`windowsDrivesOn`), and never run on a real PC. Before it is turned on:
+      (`windowsDrivesOn`). CI runs its tests on Windows; nobody has tried it
+      on a real PC with a card yet. Before it is turned on:
   - It is only offered from a signed install in a folder that only
     administrators can write to. The broker checks that it lies there and that
     the app is signed; a copy of the signed broker next to another `ajian.exe`
     is not served.
+  - The `ajian-broker.exe` that is shipped has been looked at: the flag that
+    loads libraries from the system folder only, the manifest, the C runtime
+    built in, and nothing imported but system libraries.
   - A person has tried it on a real PC with a real card: scan, preview,
     restore, answering "No", swapping the card, pulling the reader out.
   - A failing stick is read to the end, and a scan goes on after the computer
