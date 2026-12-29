@@ -188,7 +188,7 @@ void main() {
     final refused = await engine.restore(chosen, holder).toList();
     expect(refused.last.summary!.saved, 0);
     expect(refused.last.summary!.skipped, {SkipReason.writeFailed: 1});
-    expect(refused.last.summary!.failure, contains('holds the image'));
+    expect(refused.last.summary!.failure, holdsImageFailure);
     expect(Directory(holder).listSync().length, before);
 
     // The session is still there for the next run of the app.
@@ -288,6 +288,16 @@ void main() {
           .single;
       expect(written.readAsBytesSync(), original);
 
+      // Released, it is not read any more; scanned again, it is.
+      await engine.releaseDrive(info.id);
+      expect((await engine.session(info.id)).driveMissing, isTrue);
+      expect(await engine.thumbnail(info.id, jpeg.id), isNull);
+      final second = await engine.startScan(
+        ScanRequest(sourceId: source.id, kinds: Kind.values.toSet()),
+      );
+      await engine.watchScan(second.id).firstWhere((p) => p.isOver);
+      expect((await engine.session(second.id)).driveMissing, isFalse);
+
       // After a restart the drive is not open: the session says so, and
       // previews and restores do not read anything.
       await engine.dispose();
@@ -303,6 +313,9 @@ void main() {
           .summary!;
       expect(refused.saved, 0);
       expect(refused.failure, driveNotOpenFailure);
+      expect(refused.skipped, {SkipReason.unreadable: 1});
+      // A card is still called a card.
+      expect(again.source.kind, SourceKind.sdCard);
       // Nor is the old node scanned again without the drive being chosen.
       expect(
         () => engine.startScan(ScanRequest(sourceId: again.source.id)),

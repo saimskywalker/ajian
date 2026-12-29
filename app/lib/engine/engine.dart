@@ -46,6 +46,13 @@ abstract interface class Engine {
   /// Ends the scan. What was found so far stays in the session.
   Future<void> stopScan(String sessionId);
 
+  /// Ends the scan as if it had never been started: nothing it found stays.
+  Future<void> cancelScan(String sessionId);
+
+  /// Lets go of the drive the session keeps open, so that it is read no
+  /// more. Other sessions of the same drive lose it as well.
+  Future<void> releaseDrive(String sessionId);
+
   /// Saved sessions, newest first.
   Future<List<SessionInfo>> sessions();
   Future<SessionInfo> session(String sessionId);

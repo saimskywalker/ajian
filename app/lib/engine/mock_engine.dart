@@ -216,6 +216,16 @@ class MockEngine implements Engine {
   }
 
   @override
+  Future<void> cancelScan(String sessionId) async {
+    await stopScan(sessionId);
+    _sessions.remove(sessionId);
+  }
+
+  @override
+  Future<void> releaseDrive(String sessionId) async =>
+      _of(sessionId).driveReleased = true;
+
+  @override
   Future<List<SessionInfo>> sessions() async {
     final list = _sessions.values.map((s) => s.info).toList()
       ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
@@ -714,6 +724,8 @@ class _Session {
     );
   }
 
+  bool driveReleased = false;
+
   SessionInfo get info {
     final shown = revealed;
     final limit = checked;
@@ -738,6 +750,7 @@ class _Session {
       intactCount: intact,
       status: status,
       dominantKind: dominant,
+      driveMissing: driveReleased,
     );
   }
 

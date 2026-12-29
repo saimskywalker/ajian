@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/engine.dart';
@@ -7,6 +8,7 @@ import '../../engine/native_bridge.dart';
 import '../../platform/drives.dart';
 import '../../state/providers.dart';
 import '../scan/session_controller.dart';
+import 'copy_controller.dart';
 
 /// Where a direct scan of a drive is, before its scan screen takes over.
 enum DirectPhase {
@@ -22,19 +24,22 @@ enum DirectPhase {
   /// The prompt was not answered in time.
   timedOut,
 
+  /// Another drive is in its place.
+  replaced,
+
+  /// The card reader is empty.
+  noCard,
+
   /// The drive could not be opened.
   failed,
 }
 
 /// A drive being opened for a scan, or why it was not.
 class DirectScan {
-  const DirectScan({required this.drive, required this.phase, this.detail});
+  const DirectScan({required this.drive, required this.phase});
 
   final ExternalDrive drive;
   final DirectPhase phase;
-
-  /// What the engine or the system said, for [DirectPhase.failed].
-  final String? detail;
 }
 
 /// [drive] as a source the engine reads directly, by its raw device node.
@@ -58,14 +63,20 @@ Source driveSource(ExternalDrive drive) => Source(
   filesystem: drive.filesystem,
   mountPoints: drive.mountPoints,
   devicePath: drive.rawNode,
+  registryId: drive.registryId,
 );
+
+/// One press of the button, from the prompt to its answer.
+class _Attempt {
+  /// The session whose prompt is up, once the engine has named it.
+  String? sessionId;
+  bool givenUp = false;
+}
 
 /// Scans a drive directly: the system asks for permission once, and the
 /// scan screen shows the scan as soon as it was given.
 class DirectScanController extends Notifier<DirectScan?> {
-  /// The session whose prompt is up, once the engine has named it.
-  String? _asking;
-  bool _givenUp = false;
+  _Attempt? _attempt;
 
   @override
   DirectScan? build() => null;
@@ -73,15 +84,28 @@ class DirectScanController extends Notifier<DirectScan?> {
   /// Starts a scan of [drive] and waits until the system's prompt is
   /// answered. Returns `true` when the scan runs and is the session on
   /// screen; otherwise the state says why not.
+  ///
+  /// The user may do something else while the prompt is up. When [stillHere]
+  /// says they left, or they have asked for another session, the scan runs
+  /// among the saved sessions and takes nothing off the screen.
   Future<bool> scan(
     ExternalDrive drive, {
     required Set<Kind> kinds,
     required bool deep,
+    required bool Function() stillHere,
   }) async {
     if (state?.phase == DirectPhase.waiting) return false;
-    state = DirectScan(drive: drive, phase: DirectPhase.waiting);
-    _asking = null;
-    _givenUp = false;
+    final attempt = _attempt = _Attempt();
+    final sessions = ref.read(sessionProvider.notifier);
+    final turn = sessions.turn;
+    void end(DirectPhase phase) {
+      state = DirectScan(drive: drive, phase: phase);
+      if (phase == DirectPhase.replaced || phase == DirectPhase.noCard) {
+        ref.invalidate(drivesProvider);
+      }
+    }
+
+    end(DirectPhase.waiting);
     try {
       final engine = ref.read(engineProvider);
       final source = await engine.addDrive(driveSource(drive));
@@ -91,38 +115,40 @@ class DirectScanController extends Notifier<DirectScan?> {
         deep: deep,
       );
       final info = await engine.startScan(request);
-      _asking = info.id;
-      if (_givenUp) await engine.stopScan(info.id);
+      attempt.sessionId = info.id;
+      if (attempt.givenUp) await engine.cancelScan(info.id);
       final answered = await _answer(engine.watchScan(info.id));
       if (!ref.mounted) return false;
-      final access = answered.access;
-      if (access != null) {
-        state = DirectScan(
-          drive: drive,
-          phase: switch (access) {
-            AccessFailure.cancelled => DirectPhase.cancelled,
-            AccessFailure.refused => DirectPhase.refused,
-            AccessFailure.timedOut => DirectPhase.timedOut,
-            AccessFailure.failed => DirectPhase.failed,
-          },
-          detail: answered.error,
-        );
+      if (attempt.givenUp) {
+        // Permission may have been given at the same moment; giving up wins,
+        // and `cancelScan` leaves nothing of the scan.
+        end(DirectPhase.cancelled);
         return false;
       }
-      await ref.read(sessionProvider.notifier).follow(info, request);
-      if (!ref.mounted) return false;
+      final access = answered.access;
+      if (access != null) {
+        debugPrint('Ajian: ${drive.id} was not opened: ${answered.error}');
+        end(switch (access) {
+          AccessFailure.cancelled => DirectPhase.cancelled,
+          AccessFailure.refused => DirectPhase.refused,
+          AccessFailure.timedOut => DirectPhase.timedOut,
+          AccessFailure.replaced => DirectPhase.replaced,
+          AccessFailure.noCard => DirectPhase.noCard,
+          AccessFailure.failed => DirectPhase.failed,
+        });
+        return false;
+      }
       state = null;
-      return true;
+      final shown =
+          (stillHere() || ref.read(sessionProvider) == null) &&
+          await sessions.follow(info, request, since: turn);
+      if (ref.mounted && !shown) ref.invalidate(sessionsProvider);
+      return shown;
     } on Object catch (error) {
-      if (!ref.mounted) return false;
-      state = DirectScan(
-        drive: drive,
-        phase: DirectPhase.failed,
-        detail: switch (error) {
-          EngineFailure(:final message) => message,
-          _ => '$error',
-        },
-      );
+      debugPrint('Ajian: ${drive.id} was not scanned: $error');
+      if (ref.mounted) {
+        end(attempt.givenUp ? DirectPhase.cancelled : DirectPhase.failed);
+      }
       return false;
     }
   }
@@ -152,12 +178,13 @@ class DirectScanController extends Notifier<DirectScan?> {
   }
 
   /// Gives up waiting for the prompt. The engine ends the scan without
-  /// reading anything, and [scan] then says that it was cancelled.
+  /// leaving anything, and [scan] then says that it was cancelled.
   Future<void> cancel() async {
-    if (state?.phase != DirectPhase.waiting) return;
-    _givenUp = true;
-    final id = _asking;
-    if (id != null) await ref.read(engineProvider).stopScan(id);
+    final attempt = _attempt;
+    if (attempt == null || state?.phase != DirectPhase.waiting) return;
+    attempt.givenUp = true;
+    final id = attempt.sessionId;
+    if (id != null) await ref.read(engineProvider).cancelScan(id);
   }
 
   /// Puts a failure message away.

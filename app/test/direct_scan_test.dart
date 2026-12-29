@@ -51,15 +51,18 @@ class PromptEngine extends StandInEngine {
     return info;
   }
 
+  final List<String> cancelled = [];
+
   /// Giving up closes the prompt, as the real engine does.
   @override
-  Future<void> stopScan(String sessionId) async {
+  Future<void> cancelScan(String sessionId) async {
+    cancelled.add(sessionId);
     if (_held.contains(sessionId) && !_answer.isCompleted) {
       access = AccessFailure.cancelled;
       answer();
       return;
     }
-    await super.stopScan(sessionId);
+    await super.cancelScan(sessionId);
   }
 
   @override
@@ -85,6 +88,11 @@ class PromptEngine extends StandInEngine {
         await _answer.future;
         if (out.isClosed) return;
         _held.remove(sessionId);
+        if (cancelled.contains(sessionId)) {
+          // Permission was given, and the scan ran for a moment.
+          out.add(step(ScanStage.filesystem, ScanStatus.running));
+          return;
+        }
         if (access != null) {
           await stopScan(sessionId);
           out.add(step(ScanStage.done, ScanStatus.stopped));
@@ -235,13 +243,106 @@ void main() {
     expect(find.text('Jeda'), findsNothing);
   });
 
-  testWidgets('a drive that does not open says what the system said', (
+  testWidgets('each reason a drive does not open has its own words', (
     tester,
   ) async {
-    final engine = PromptEngine(
-      access: AccessFailure.failed,
-      reason: 'Resource busy',
+    for (final (access, text) in [
+      (
+        AccessFailure.failed,
+        'Drive ini tidak bisa dibuka. Cabut, colokkan lagi, lalu tekan '
+            'Coba lagi.',
+      ),
+      (AccessFailure.replaced, 'Di tempat ini sekarang ada drive lain'),
+      (AccessFailure.noCard, 'Tidak ada kartu di pembaca kartu'),
+    ]) {
+      final engine = PromptEngine(access: access, reason: 'Resource busy');
+      final drives = FakeDrives(drives: [fakeCard]);
+      await tester.pumpWidget(const SizedBox());
+      await pumpRealApp(tester, engine: engine, drives: drives);
+      final listed = drives.listed;
+      await tester.tap(find.text(_scan));
+      await settle(tester);
+      engine.answer();
+      await settle(tester);
+
+      expect(find.textContaining(text), findsOneWidget);
+      // The system's own words are for the log.
+      expect(find.textContaining('Resource busy'), findsNothing);
+      expect(_enabled(tester, 'Coba lagi'), isTrue);
+      expect(_enabled(tester, _copy), isTrue);
+      expect(drives.listed > listed, access != AccessFailure.failed);
+    }
+  });
+
+  testWidgets('a late answer takes nothing off the screen', (tester) async {
+    final engine = PromptEngine();
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
     );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(AjianApp)),
+    );
+    // A session of an image, looked at while the prompt is up.
+    final image = await engine.openImage('/x/lama.img');
+    final old = await engine.startScan(ScanRequest(sourceId: image.id));
+    await engine.stopScan(old.id);
+    final sessions = container.read(sessionProvider.notifier);
+
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    unawaited(sessions.open(old.id));
+    await settle(tester);
+    expect(container.read(sessionProvider)?.id, old.id);
+    engine.answer();
+    await settle(tester);
+    expect(container.read(sessionProvider)?.id, old.id);
+    expect(find.text('Jeda'), findsNothing);
+
+    // The same session was open before, and the user went back to it.
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    await tester.tap(find.text('Sesi tersimpan'));
+    await settle(tester);
+    engine.answer();
+    await settle(tester);
+    expect(container.read(sessionProvider)?.id, old.id);
+    expect(container.read(directProvider), isNull);
+    // The scan runs, and is found among the sessions.
+    expect(await container.read(sessionsProvider.future), hasLength(3));
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('cancelling wins over a permission given at that moment', (
+    tester,
+  ) async {
+    final engine = PromptEngine();
+    await pumpRealApp(
+      tester,
+      engine: engine,
+      drives: FakeDrives(drives: [fakeCard]),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(AjianApp)),
+    );
+    await tester.tap(find.text(_scan));
+    await settle(tester);
+    engine.answer();
+    final cancelled = container.read(directProvider.notifier).cancel();
+    await settle(tester);
+    await cancelled;
+
+    expect(find.textContaining('Izin dibatalkan'), findsOneWidget);
+    expect(find.text('Jeda'), findsNothing);
+    expect(container.read(sessionProvider), isNull);
+    expect(engine.cancelled, hasLength(1));
+    expect(await engine.sessions(), isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a drive can be released from its results', (tester) async {
+    final engine = PromptEngine();
     await pumpRealApp(
       tester,
       engine: engine,
@@ -251,13 +352,17 @@ void main() {
     await settle(tester);
     engine.answer();
     await settle(tester);
-
-    expect(
-      find.text('Drive ini tidak bisa dibuka. Kata sistem: Resource busy'),
-      findsOneWidget,
-    );
-    // The copy stays as the way for a failing card.
-    expect(_enabled(tester, _copy), isTrue);
+    // Not while it is being read.
+    expect(find.text('Lepaskan drive'), findsNothing);
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.tap(find.text('Lihat hasil'));
+    await settle(tester);
+    await tester.tap(find.text('Lepaskan drive'));
+    await settle(tester);
+    expect(find.text('Lepaskan drive'), findsNothing);
+    expect(find.textContaining('colokkan lagi drive ini'), findsOneWidget);
   });
 
   testWidgets('waiting for the prompt can be given up', (tester) async {
@@ -305,8 +410,12 @@ void main() {
     await settle(tester, 8);
     expect(find.textContaining('Drive tercabut'), findsOneWidget);
     expect(find.textContaining('tidak bisa dibaca'), findsOneWidget);
-    // What was found stays within reach.
+    expect(find.textContaining('bukan salinan file-nya'), findsOneWidget);
+    // What was found stays within reach, and the notice with it.
     expect(_enabled(tester, 'Lihat hasil'), isTrue);
+    await tester.tap(find.text('Lihat hasil'));
+    await settle(tester);
+    expect(find.textContaining('2 MB tidak bisa dibaca'), findsOneWidget);
   });
 
   testWidgets('one prompt at a time', (tester) async {

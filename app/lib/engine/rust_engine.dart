@@ -15,7 +15,7 @@ import 'native_bridge.dart';
 /// paged out of that file by the engine and are never held here. A drive is
 /// read directly: the engine asks for the system's administrator
 /// permission when its scan starts and keeps the drive open for the
-/// session's previews and restores while the app runs.
+/// session's previews and restores until it is released or the app ends.
 ///
 /// What the engine cannot say yet is reported as unknown, never guessed.
 /// Health comes from following each file's structure, without decoding it:
@@ -108,17 +108,34 @@ class RustEngine implements Engine {
     imagePath: path,
   );
 
-  /// A drive known only from a session of it: what kind it was is not
-  /// kept, so it is an external drive.
-  static Source _driveSource(String device, String name, int size) => Source(
+  /// A drive known only from a session of it, with the [kind] that was kept
+  /// there.
+  static Source _driveSource(
+    String device,
+    String name,
+    int size,
+    Object? kind,
+  ) => Source(
     id: '$drivePrefix$device',
-    kind: SourceKind.externalDrive,
+    kind:
+        _driveKinds.entries
+            .where((entry) => entry.value == kind)
+            .firstOrNull
+            ?.key ??
+        SourceKind.externalDrive,
     medium: Medium.flash,
     model: name,
     sizeBytes: size,
     chance: Chance.unknown,
     devicePath: device,
   );
+
+  /// The kinds of drives as the engine names them.
+  static const _driveKinds = {
+    SourceKind.sdCard: 'sd_card',
+    SourceKind.flashDrive: 'usb_stick',
+    SourceKind.externalDrive: 'external',
+  };
 
   @override
   Future<Source> addDrive(Source drive) async {
@@ -171,6 +188,7 @@ class RustEngine implements Engine {
                         device,
                         info['name'] as String,
                         _int(info['size']),
+                        info['drive_kind'],
                       )
                     : _imageSource(
                         info['image'] as String,
@@ -188,10 +206,12 @@ class RustEngine implements Engine {
                   checked: 0,
                   deep: info['deep'] != false,
                   unsearched: unsearched,
+                  unreadableBytes: _int(info['unreadable']),
                 ),
               )
               ..finishedAt = file.lastModifiedSync()
-              ..driveOpen = info['device_open'] == true;
+              // Unknown (`null`) is asked again when it matters.
+              ..driveOpen = device is String && info['device_open'] != false;
       } on Object catch (error) {
         // A damaged or foreign file is not a session to show.
         debugPrint('Ajian: skipped session file ${file.path}: $error');
@@ -242,6 +262,8 @@ class RustEngine implements Engine {
                 'device': device,
                 'name': source.model,
                 if (source.sizeBytes > 0) 'size': source.sizeBytes,
+                'registry_id': source.registryId,
+                'kind': _driveKinds[source.kind],
                 'session': path(),
                 'deep': request.deep,
                 'kinds': kinds,
@@ -286,7 +308,7 @@ class RustEngine implements Engine {
       state = _map(bridge.callSync({'method': 'scan_poll', 'job': job}));
     } on EngineFailure catch (error) {
       debugPrint('Ajian: scan ${session.id}: $error');
-      _endScan(session, ScanStatus.stopped, error.message);
+      _endScan(session, ScanStatus.stopped, brokenFailure);
       return;
     }
     final status = switch (state['status']) {
@@ -298,7 +320,7 @@ class RustEngine implements Engine {
     };
     final error = state['error'] is String ? state['error'] as String : null;
     if (error != null) debugPrint('Ajian: scan ${session.id} failed: $error');
-    final shown = error == null ? null : _failure(error);
+    final shown = error == null ? null : _failure(error, brokenFailure);
     final stage = switch (state['stage']) {
       'permission' => ScanStage.permission,
       'filesystem' => ScanStage.filesystem,
@@ -318,6 +340,8 @@ class RustEngine implements Engine {
       'cancelled' => AccessFailure.cancelled,
       'refused' => AccessFailure.refused,
       'timed_out' => AccessFailure.timedOut,
+      'replaced' => AccessFailure.replaced,
+      'no_card' => AccessFailure.noCard,
       'failed' => AccessFailure.failed,
       _ => null,
     };
@@ -433,35 +457,58 @@ class RustEngine implements Engine {
       _tell(await _of(sessionId), 'scan_stop');
 
   @override
+  Future<void> cancelScan(String sessionId) async =>
+      _tell(await _of(sessionId), 'scan_cancel');
+
+  @override
+  Future<void> releaseDrive(String sessionId) async {
+    final session = await _of(sessionId);
+    await bridge.call({'method': 'device_close', 'session': session.path});
+    session.driveOpen = false;
+    await _checkDrives(_sessions.values);
+  }
+
+  @override
   Future<List<SessionInfo>> sessions() async {
     await _loadSaved();
-    for (final session in [..._sessions.values]) {
-      await _checkDrive(session);
-    }
-    return _sessions.values.map((s) => s.info).toList()
+    await _checkDrives(_sessions.values);
+    return _sessions.values
+        // One that still waits for permission may never become a session.
+        .where((s) => s.progress.stage != ScanStage.permission)
+        .map((s) => s.info)
+        .toList()
       ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
   }
 
   @override
   Future<SessionInfo> session(String sessionId) async {
     final session = await _of(sessionId);
-    await _checkDrive(session);
+    await _checkDrives([session]);
     return session.info;
   }
 
-  /// Asks whether the drive of a session that had it open still gives
-  /// data; a card that was pulled out does not.
-  Future<void> _checkDrive(_Session session) async {
-    if (!session.driveOpen || session.job != null) return;
+  /// Asks whether the drives of the sessions that had one open still give
+  /// data; a card that was pulled out does not. The engine asks each drive
+  /// once and does not wait long for it.
+  Future<void> _checkDrives(Iterable<_Session> sessions) async {
+    final open = [
+      for (final session in sessions)
+        if (session.driveOpen && session.job == null) session,
+    ];
+    if (open.isEmpty) return;
     try {
       final answer = _map(
-        await bridge
-            .call({'method': 'device_status', 'session': session.path})
-            .timeout(const Duration(seconds: 5)),
+        await bridge.call({
+          'method': 'device_status',
+          'sessions': [for (final session in open) session.path],
+        }),
       );
-      session.driveOpen = answer['open'] == true;
+      final states = answer['open'] as List;
+      for (final (index, session) in open.indexed) {
+        // No answer in time (`null`) says nothing.
+        if (states[index] == false) session.driveOpen = false;
+      }
     } on Object catch (error) {
-      // A drive too slow to answer must not hold back the list of sessions.
       debugPrint('Ajian: device_status: $error');
     }
   }
@@ -874,7 +921,7 @@ class RustEngine implements Engine {
         // The engine refused, for one because the destination holds the
         // image or lies on the drive. Nothing was written.
         debugPrint('Ajian: restore: $error');
-        final failure = _failure(error.message);
+        final failure = _failure(error.message, refusedFailure);
         if (failure == driveNotOpenFailure) session.driveOpen = false;
         finish(
           RestoreSummary(
@@ -884,7 +931,11 @@ class RustEngine implements Engine {
             folder: destination,
             skipped: {
               ...left,
-              if (files.isNotEmpty) SkipReason.writeFailed: files.length,
+              if (files.isNotEmpty)
+                failure == driveNotOpenFailure
+                        ? SkipReason.unreadable
+                        : SkipReason.writeFailed:
+                    files.length,
             },
             failure: failure,
           ),
@@ -928,10 +979,12 @@ class RustEngine implements Engine {
           }
         }
         final saved = _int(state['saved']);
-        final failed = _int(state['failed']);
+        final unreadable = _int(state['unreadable']);
+        final failed = _int(state['failed']) - unreadable;
         final error = state['error'];
-        final failure = error is String ? _failure(error) : null;
+        final failure = error is String ? _failure(error, brokenFailure) : null;
         if (failure != null) debugPrint('Ajian: restore: $error');
+        if (failure == driveDisconnectedFailure) session.driveOpen = false;
         finish(
           RestoreSummary(
             saved: saved,
@@ -940,7 +993,11 @@ class RustEngine implements Engine {
             verified: saved,
             bytes: _int(state['saved_bytes']),
             folder: folder,
-            skipped: {...left, if (failed > 0) SkipReason.writeFailed: failed},
+            skipped: {
+              ...left,
+              if (failed > 0) SkipReason.writeFailed: failed,
+              if (unreadable > 0) SkipReason.unreadable: unreadable,
+            },
             failure: failure,
           ),
           _int(state['files_total']),
@@ -992,19 +1049,20 @@ class RustEngine implements Engine {
     unawaited(_sourceEvents.close());
   }
 
-  /// The failures the interface has its own words for, by what the engine
-  /// says; anything else stays in the engine's words.
-  static String _failure(String message) {
-    if (message.contains('drive of this session is not open')) {
-      return driveNotOpenFailure;
+  /// Which of the failures the interface has words for [message] is;
+  /// [otherwise] for one it has none for. The engine's words are for the log.
+  static String _failure(String message, String otherwise) {
+    const known = {
+      'drive of this session is not open': driveNotOpenFailure,
+      'drive was disconnected': driveDisconnectedFailure,
+      'destination is on the drive being recovered': sameDriveFailure,
+      'destination holds the image': holdsImageFailure,
+      'cannot tell which drive the destination is on': unknownDriveFailure,
+    };
+    for (final entry in known.entries) {
+      if (message.contains(entry.key)) return entry.value;
     }
-    if (message.contains('drive was disconnected')) {
-      return driveDisconnectedFailure;
-    }
-    if (message.contains('destination is on the drive being recovered')) {
-      return sameDriveFailure;
-    }
-    return message;
+    return otherwise;
   }
 
   static Map<String, Object?> _map(Object? value) =>

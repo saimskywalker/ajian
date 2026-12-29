@@ -119,7 +119,12 @@ class _RealSourcesState extends ConsumerState<RealSources>
     final home = ref.read(homeProvider);
     final started = await ref
         .read(directProvider.notifier)
-        .scan(drive, kinds: home.kinds, deep: home.deep);
+        .scan(
+          drive,
+          kinds: home.kinds,
+          deep: home.deep,
+          stillHere: () => mounted,
+        );
     if (started && mounted) context.go(Routes.scan);
   }
 
@@ -355,6 +360,8 @@ enum _RowState {
   cancelled,
   refused,
   timedOut,
+  replaced,
+  noCard,
   failed,
 }
 
@@ -385,6 +392,8 @@ class _DriveRow extends ConsumerWidget {
       DirectPhase.cancelled => _RowState.cancelled,
       DirectPhase.refused => _RowState.refused,
       DirectPhase.timedOut => _RowState.timedOut,
+      DirectPhase.replaced => _RowState.replaced,
+      DirectPhase.noCard => _RowState.noCard,
       DirectPhase.failed => _RowState.failed,
       null => scanning ? _RowState.scanning : _RowState.ready,
     };
@@ -413,10 +422,9 @@ class _DriveRow extends ConsumerWidget {
       _RowState.cancelled => l.driveCancelled,
       _RowState.refused => l.driveRefused,
       _RowState.timedOut => l.driveTimedOut,
-      _RowState.failed => switch (mine?.detail) {
-        final detail? => '${l.driveFailed} ${l.copySystemSaid(detail)}',
-        null => l.driveFailed,
-      },
+      _RowState.replaced => l.driveReplaced,
+      _RowState.noCard => l.driveNoCard,
+      _RowState.failed => l.driveFailed,
       _ => null,
     };
     final actions = switch (state) {

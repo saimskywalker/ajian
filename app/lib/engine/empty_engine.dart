@@ -40,6 +40,12 @@ class EmptyEngine implements Engine {
   Future<void> stopScan(String sessionId) async {}
 
   @override
+  Future<void> cancelScan(String sessionId) async {}
+
+  @override
+  Future<void> releaseDrive(String sessionId) async {}
+
+  @override
   Future<List<SessionInfo>> sessions() async => const [];
 
   @override

@@ -191,6 +191,7 @@ class Source {
     this.mountPoints = const [],
     this.imagePath,
     this.devicePath,
+    this.registryId,
   });
 
   final String id;
@@ -218,6 +219,10 @@ class Source {
   /// For a drive read directly: its raw device node, such as `/dev/rdisk4`.
   /// The scan asks for the system's administrator permission first.
   final String? devicePath;
+
+  /// For a drive read directly: the number the system gave it when it was
+  /// plugged in. A node goes to the next drive, this number does not.
+  final int? registryId;
 }
 
 /// What to scan and what to look for.
@@ -255,7 +260,14 @@ enum AccessFailure {
   /// The prompt was not answered in time.
   timedOut,
 
-  /// The drive could not be opened; [ScanProgress.error] says why.
+  /// Another drive is in the place of the one that was chosen.
+  replaced,
+
+  /// The card reader is empty.
+  noCard,
+
+  /// The drive could not be opened; [ScanProgress.error] says why, for the
+  /// log.
   failed,
 }
 
@@ -269,6 +281,21 @@ const driveDisconnectedFailure = 'drive-disconnected';
 /// [RestoreSummary.failure] when the destination is on the same physical
 /// drive as the source, whichever volume of it.
 const sameDriveFailure = 'same-drive';
+
+/// [RestoreSummary.failure] when the destination holds the image file.
+const holdsImageFailure = 'holds-image';
+
+/// [RestoreSummary.failure] when nobody can say which drive the destination
+/// is on, such as inside a mounted disk image.
+const unknownDriveFailure = 'unknown-drive';
+
+/// [RestoreSummary.failure] when the restore did not start for another
+/// reason.
+const refusedFailure = 'refused';
+
+/// [ScanProgress.error] and [RestoreSummary.failure] when it broke off for
+/// another reason; the log says which.
+const brokenFailure = 'broken';
 
 enum ScanStatus { running, paused, finished, stopped }
 
@@ -313,15 +340,16 @@ class ScanProgress {
   /// A guess at the time left. `null` when there is no basis for one.
   final Duration? remaining;
 
-  /// Why the scan ended early, when it failed; in the engine's words.
+  /// Why the scan ended early, when it failed: one of the failures named in
+  /// this file.
   final String? error;
 
   /// Set when a drive was not read at all because it could not be opened.
   /// Then there is no session to open.
   final AccessFailure? access;
 
-  /// How much the deep scan had to skip because the source could not read
-  /// it. Known when the scan has ended.
+  /// How much of the source could not be read. For an image file known when
+  /// the scan has ended.
   final int unreadableBytes;
 
   int get foundTotal => found.values.fold(0, (a, b) => a + b);
@@ -701,7 +729,13 @@ class RestorePlan {
   bool get allIntact => count > 0 && intactCount == count;
 }
 
-enum SkipReason { partialNotIncluded, writeFailed }
+enum SkipReason {
+  partialNotIncluded,
+  writeFailed,
+
+  /// The source could not give the file.
+  unreadable,
+}
 
 /// What a restore did.
 class RestoreSummary {
@@ -725,7 +759,7 @@ class RestoreSummary {
   final Map<SkipReason, int> skipped;
 
   /// Why the restore as a whole was refused or ended early: one of the
-  /// failures named in this file, or the engine's words.
+  /// failures named in this file.
   final String? failure;
 }
 

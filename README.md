@@ -57,7 +57,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 | Deleted files on FAT12/16/32, exFAT and NTFS | Works |
 | Deep scan for JPEG, PNG, HEIC, MP4, MOV, PDF, ZIP and Office files | Works |
 | Copy a card or drive to an image first, then scan it (macOS) | Built, not yet tried on many real cards |
-| Read a drive directly | Not yet |
+| Read a drive directly (macOS) | Built and tried with disk images, not yet on real cards |
 | Preview | JPEG and PNG; video and documents not yet |
 | **Rawa Rontek**: repair videos that will not play | In progress in the engine, not in the app |
 | **Lebur Saketi**: erase for good | Files and folders, hardly tried yet; drives and free space planned |

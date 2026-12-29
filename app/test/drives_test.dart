@@ -15,6 +15,7 @@
 import 'dart:io';
 
 import 'package:ajian/features/home/copy_controller.dart';
+import 'package:ajian/features/home/direct_controller.dart';
 import 'package:ajian/features/home/real_sources.dart';
 import 'package:ajian/platform/drives.dart';
 import 'package:ajian/platform/plist.dart';
@@ -70,6 +71,27 @@ void main() {
         ),
       ).single;
       expect(card.kind, DriveKind.sdCard);
+    });
+
+    test('a drive carries the number the system gave it', () {
+      final ids = parseRegistryIds('''
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array>
+<dict><key>BSD Name</key><string>disk4</string><key>Whole</key><true/>
+<key>IORegistryEntryID</key><integer>4294972345</integer></dict>
+<dict><key>BSD Name</key><string>disk4s1</string><key>Whole</key><false/>
+<key>IORegistryEntryID</key><integer>4294972349</integer></dict>
+<dict><key>Whole</key><true/></dict>
+</array></plist>''');
+      expect(ids, {'disk4': 4294972345});
+      expect(parseRegistryIds('not a list'), isEmpty);
+      final card = parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => fixture('diskutil_info_$id.plist'),
+        registryIds: ids,
+      ).single;
+      expect(card.registryId, 4294972345);
+      expect(driveSource(card).registryId, 4294972345);
     });
 
     test('a disk that may be internal is left out', () {

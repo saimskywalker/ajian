@@ -23,7 +23,7 @@
   "noDevices": "Belum ada perangkat terhubung",
   "sourceSdCard": "Kartu SD",
   "sourceFlashDrive": "Flashdisk",
-  "sourceExternal": "HDD eksternal",
+  "sourceExternal": "Drive eksternal",
   "sourceInternal": "PC ini ({label})",
   "@sourceInternal": {
     "placeholders": {
@@ -35,7 +35,7 @@
   "sourceImage": "Disk image",
   "refSdCard": "kartu SD ini",
   "refFlashDrive": "flashdisk ini",
-  "refExternal": "HDD ini",
+  "refExternal": "drive ini",
   "refInternal": "drive {label}",
   "@refInternal": {
     "placeholders": {
@@ -642,6 +642,14 @@
       }
     }
   },
+  "skipUnreadable": "{count} file tidak bisa dibaca dari sumbernya",
+  "@skipUnreadable": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
   "openFolder": "Buka folder",
   "backToResults": "Kembali ke hasil",
   "simulatedWrite": "Contoh: mesin tiruan tidak menulis file apa pun.",
@@ -1107,7 +1115,7 @@
   "drivesRefresh": "Periksa lagi",
   "drivesEmpty": "Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu tersimpan. Drive akan muncul di sini.",
   "drivesLater": "Ajian belum bisa membaca drive secara langsung di sistem ini, baru di macOS. Untuk sekarang, buka file image dari drive itu.",
-  "drivesWhyCopy": "Ajian hanya membaca kartu dan tidak pernah menulis ke sana. macOS meminta kata sandi administrator sekali, lalu pemindaian langsung berjalan. Kartu yang mulai rusak (sering terputus atau sangat lambat) lebih aman disalin dulu ke file image, lalu salinan itu yang dipindai, supaya kartu tidak dibebani lebih lama.",
+  "drivesWhyCopy": "Ajian hanya membaca drive dan tidak pernah menulis ke sana. macOS meminta kata sandi administrator sekali, lalu pemindaian langsung berjalan. Kalau mau, salin dulu ke file image lalu pindai salinannya; penyalinan berhenti di bagian pertama yang tidak bisa dibaca.",
   "driveCopy": "Salin dulu ke file image",
   "driveKindSd": "Kartu SD",
   "driveKindUsb": "Flashdisk",
@@ -1179,22 +1187,8 @@
   },
   "includeExisting": "Sertakan file yang masih ada",
   "includeExistingTip": "Secara bawaan hanya file terhapus yang ditampilkan dan dipilih, supaya yang tidak pernah hilang tidak ikut dipulihkan.",
-  "scanFailed": "Pindai berhenti karena galat: {reason}",
-  "@scanFailed": {
-    "placeholders": {
-      "reason": {
-        "type": "String"
-      }
-    }
-  },
-  "restoreRefused": "Pemulihan ditolak, tidak ada yang ditulis: {reason}",
-  "@restoreRefused": {
-    "placeholders": {
-      "reason": {
-        "type": "String"
-      }
-    }
-  },
+  "scanFailed": "Pindai berhenti karena galat. Yang sudah ditemukan tetap tersimpan.",
+  "restoreRefused": "Pemulihan tidak bisa dimulai, jadi tidak ada file yang ditulis. Coba pilih folder lain.",
   "sessionImageMissing": "File image tidak ada lagi di {path}. Daftar file tetap bisa dilihat; untuk pratinjau dan pemulihan, kembalikan file image ke tempat itu.",
   "@sessionImageMissing": {
     "placeholders": {
@@ -1210,19 +1204,27 @@
   "driveScanCard": "Pindai kartu ini",
   "driveScanDrive": "Pindai drive ini",
   "driveWaiting": "Menunggu izin…",
-  "driveWaitingHint": "Ketik kata sandi administrator di jendela macOS. Ajian hanya membaca, tidak menulis apa pun ke sana.",
+  "driveWaitingHint": "Ketik kata sandi administrator di jendela macOS. Ajian hanya membaca, tidak menulis apa pun ke drive.",
   "driveCancelled": "Izin dibatalkan, jadi tidak ada yang dibaca.",
   "driveRefused": "macOS tidak memberi izin membaca drive ini. Perlu kata sandi akun administrator.",
-  "driveFailed": "Drive ini tidak bisa dibuka.",
+  "driveFailed": "Drive ini tidak bisa dibuka. Cabut, colokkan lagi, lalu tekan Coba lagi.",
+  "driveReplaced": "Di tempat ini sekarang ada drive lain, jadi tidak ada yang dibaca. Lihat lagi daftar drive, lalu pilih drive-nya.",
+  "driveNoCard": "Tidak ada kartu di pembaca kartu. Masukkan kartunya, lalu tekan Coba lagi.",
+  "driveRelease": "Lepaskan drive",
+  "driveReleaseTip": "Ajian berhenti membaca drive ini. Sesudah itu, untuk pratinjau dan memulihkan, drive harus dipindai ulang.",
+  "nothingWritten": "Tidak ada file yang ditulis.",
+  "restoreStopped": "Pemulihan berhenti karena galat. File yang sudah tersimpan aman.",
+  "restoreHoldsImage": "File image sumber ada di folder itu, jadi tidak ada file yang ditulis. Pilih folder lain.",
+  "restoreUnknownDrive": "Ajian tidak bisa memastikan folder itu ada di drive lain, jadi tidak ada file yang ditulis. Folder di dalam file image atau brankas yang terpasang juga tidak bisa dipakai. Pilih folder biasa di disk lain.",
   "driveRetry": "Coba lagi",
   "driveScanning": "Sedang dipindai",
   "driveShowScan": "Lihat pemindaian",
   "stagePermission": "Menunggu izin administrator macOS",
-  "sessionDriveMissing": "Drive ini tidak sedang terbaca. Daftar file tetap bisa dibuka; untuk pratinjau dan memulihkan, colokkan lagi kartu ini dan pindai ulang.",
-  "sessionDriveMissingShort": "Colokkan lagi kartu ini dan pindai ulang",
+  "sessionDriveMissing": "Drive ini tidak sedang terbaca. Daftar file tetap bisa dibuka; untuk pratinjau dan memulihkan, colokkan lagi drive ini dan pindai ulang.",
+  "sessionDriveMissingShort": "Colokkan lagi drive ini dan pindai ulang",
   "driveTimedOut": "Jendela macOS tidak dijawab sampai batas waktunya, jadi tidak ada yang dibaca.",
-  "scanDriveGone": "Drive tercabut, jadi pemindaian berhenti. Yang sudah ditemukan tetap tersimpan. Colokkan lagi lalu pindai dari awal.",
-  "scanUnreadable": "{size} tidak bisa dibaca, jadi file di sana bisa hilang atau rusak. Drive ini mungkin mulai rusak: salin dulu ke file image, lalu pindai salinannya.",
+  "scanDriveGone": "Drive tercabut, jadi pemindaian berhenti. Daftar yang sudah ditemukan tetap ada, tetapi itu bukan salinan file-nya. Colokkan lagi lalu pindai dari awal.",
+  "scanUnreadable": "{size} tidak bisa dibaca, jadi file di sana bisa hilang atau rusak. Drive ini mungkin mulai rusak: pulihkan dulu file yang paling penting.",
   "restoreDriveGone": "Drive tercabut sebelum pemulihan selesai. File yang sudah tersimpan aman; untuk sisanya, colokkan lagi drive itu dan pindai ulang.",
   "restoreSameDrive": "Folder itu ada di drive yang sama dengan file yang dipulihkan, jadi tidak ada yang ditulis. Pilih folder di drive lain, bukan partisi lain dari drive ini.",
   "@scanUnreadable": {

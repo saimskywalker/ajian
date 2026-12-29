@@ -10,6 +10,7 @@ import '../../util/format.dart';
 import '../../widgets/controls.dart';
 import '../results/item_thumb.dart';
 import '../shared/source_text.dart';
+import '../shared/unreadable_notice.dart';
 import '../shared/unsearched_notice.dart';
 import 'session_controller.dart';
 
@@ -57,7 +58,7 @@ class ScanScreen extends ConsumerWidget {
             child: Text(
               error == driveDisconnectedFailure
                   ? l.scanDriveGone
-                  : l.scanFailed(error),
+                  : l.scanFailed,
               style: const TextStyle(
                 fontSize: 14,
                 height: 1.45,
@@ -72,10 +73,7 @@ class ScanScreen extends ConsumerWidget {
         ],
         if (progress.unreadableBytes > 0) ...[
           const SizedBox(height: 12),
-          Text(
-            l.scanUnreadable(context.fmt.bytes(progress.unreadableBytes)),
-            style: AjianText.muted.copyWith(height: 1.45),
-          ),
+          UnreadableNotice(bytes: progress.unreadableBytes),
         ],
         const SizedBox(height: 16),
         _Buttons(progress: progress),

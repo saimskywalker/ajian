@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../engine/models.dart';
 import '../../router.dart';
+import '../../state/providers.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
 import '../scan/session_controller.dart';
@@ -65,7 +66,22 @@ class ResultsHeader extends ConsumerWidget {
         const SizedBox(width: 16),
         if (running)
           _ScanStrip(progress: progress)
-        else
+        else ...[
+          if (session.info.source.devicePath != null &&
+              !session.info.driveMissing) ...[
+            Tooltip(
+              message: l.driveReleaseTip,
+              child: TextButton(
+                onPressed: () async {
+                  await ref.read(engineProvider).releaseDrive(session.id);
+                  await ref.read(sessionProvider.notifier).refresh();
+                  ref.invalidate(sessionsProvider);
+                },
+                child: Text(l.driveRelease),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
           OutlinedButton(
             onPressed: () async {
               // A drive is chosen again from the list: another one may be
@@ -78,6 +94,7 @@ class ResultsHeader extends ConsumerWidget {
             },
             child: Text(l.rescan),
           ),
+        ],
       ],
     );
   }
