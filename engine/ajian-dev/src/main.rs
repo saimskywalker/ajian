@@ -6,10 +6,10 @@
 
 use std::ffi::OsString;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
-use ajian_core::restore::{dest_holds_source, restore};
+use ajian_core::restore::{dest_holds_source, restore_into};
 use ajian_core::{Flow, Namer, Progress, ScanOptions};
 use ajian_erase::{Outcome, shown};
 use ajian_io::ImageFile;
@@ -166,8 +166,8 @@ fn recover(image: &Path, folder: &Path, all: bool) -> Result<(), String> {
         .iter()
         .filter(|item| all || item.state == State::Deleted)
     {
-        let dest: PathBuf = folder.join(namer.path_for(item));
-        match restore(&source, item, &dest) {
+        let (dest, outcome) = restore_into(None, &source, item, folder, &mut namer, &mut |_| {});
+        match outcome {
             Ok(_) => saved = saved.saturating_add(1),
             Err(error) => {
                 failed = failed.saturating_add(1);

@@ -1,17 +1,20 @@
 //! Copy a found file to another disk and prove the copy.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ajian_io::ReadAt;
 use ajian_model::FoundItem;
 
-use crate::{Error, Result};
+use crate::{Error, Namer, Result};
 
 /// How much is copied at a time.
 const CHUNK: usize = 1 << 20;
+
+/// How many names are tried for one file.
+const MAX_NAMES: u32 = 1000;
 
 /// Calls `visit` with the item's bytes in file order, in pieces of at most
 /// [`CHUNK`] bytes, and stops early when `visit` returns `false`.
@@ -107,7 +110,7 @@ impl Volume {
                 Ok(there) => {
                     return Ok(there.is_dir() && there.dev() == self.folder.metadata()?.dev());
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
@@ -141,6 +144,36 @@ impl Volume {
     #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as on Unix")]
     fn holds(&self, _file: &File) -> std::io::Result<bool> {
         Ok(true)
+    }
+}
+
+/// Restores `item` below `folder` under the name `namer` gives it, and
+/// returns where that is with what [`restore_on`] says about `volume`. `naming` hears of every
+/// path before it is tried.
+///
+/// The destination decides which names are equal, and may see one in two
+/// spellings that `namer` keeps apart. When a name turns out to be taken, the
+/// next number is tried; the file that has it stays as it is.
+pub fn restore_into(
+    volume: Option<&Volume>,
+    source: &dyn ReadAt,
+    item: &FoundItem,
+    folder: &Path,
+    namer: &mut Namer,
+    naming: &mut dyn FnMut(&Path),
+) -> (PathBuf, Result<u64>) {
+    let mut tries = 1u32;
+    loop {
+        let relative = namer.path_for(item);
+        naming(&relative);
+        let dest = folder.join(relative);
+        let outcome = restore_on(volume, source, item, &dest);
+        let taken = matches!(&outcome, Err(Error::Write { path, error })
+            if *path == dest && error.kind() == ErrorKind::AlreadyExists);
+        if !taken || tries >= MAX_NAMES {
+            return (dest, outcome);
+        }
+        tries = tries.saturating_add(1);
     }
 }
 
@@ -227,7 +260,7 @@ fn write_and_verify(
         };
         match written.read_exact(part) {
             Ok(()) => same = part == piece,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => same = false,
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => same = false,
             Err(error) => return Err(write_error(error)),
         }
         Ok(same)

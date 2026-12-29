@@ -1,6 +1,7 @@
 //! Where a restored file goes below the destination folder.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use ajian_model::{FoundItem, Origin};
@@ -56,7 +57,9 @@ const MAX_EXTENSION: usize = 16;
 /// destination.
 #[derive(Debug, Default)]
 pub struct Namer {
-    used: HashSet<String>,
+    /// Every path given out, with the last number tried for it. Files that
+    /// share a name are numbered from there, not from the start.
+    used: HashMap<String, u32>,
 }
 
 impl Namer {
@@ -67,7 +70,8 @@ impl Namer {
     }
 
     /// The relative path for `item`: its original folder and name where
-    /// known, otherwise a name built from where it was found.
+    /// known, otherwise a name built from where it was found. Every call
+    /// gives a new path, so asking again gives the next number.
     pub fn path_for(&mut self, item: &FoundItem) -> PathBuf {
         let mut parts: Vec<String> = Vec::new();
         match (&item.folder, item.origin) {
@@ -92,20 +96,26 @@ impl Namer {
     /// `name`, or `name (2)`, `name (3)` and so on when the folder already
     /// has it. Compared without case, as Windows and macOS do.
     fn unique(&mut self, folder_key: &str, name: &str) -> String {
-        let mut candidate = name.to_owned();
-        let mut number = 1u32;
+        let key = |name: &str| format!("{folder_key}/{}", name.to_lowercase());
+        let base = key(name);
+        let Some(last) = self.used.get(&base) else {
+            self.used.insert(base, 1);
+            return name.to_owned();
+        };
+        let mut number = *last;
         loop {
-            let key = format!("{folder_key}/{}", candidate.to_lowercase());
-            if self.used.insert(key) {
-                return candidate;
-            }
             number = number.saturating_add(1);
-            candidate = match name.rsplit_once('.') {
+            let candidate = match name.rsplit_once('.') {
                 Some((stem, extension)) if !stem.is_empty() => {
                     format!("{stem} ({number}).{extension}")
                 }
                 _ => format!("{name} ({number})"),
             };
+            if let Entry::Vacant(free) = self.used.entry(key(&candidate)) {
+                free.insert(1);
+                self.used.insert(base, number);
+                return candidate;
+            }
         }
     }
 }
@@ -223,6 +233,34 @@ mod tests {
         assert_eq!(first, PathBuf::from("A").join("a.jpg"));
         assert_eq!(second, PathBuf::from("a").join("A (2).JPG"));
         assert_eq!(third, PathBuf::from("A").join("a (3).jpg"));
+    }
+
+    #[test]
+    fn a_numbered_name_that_is_taken_is_skipped() {
+        let mut namer = Namer::new();
+        let mut name = |name| {
+            let path = namer.path_for(&item(None, Some(name), Origin::Filesystem));
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(name("a (2).jpg"), "a (2).jpg");
+        assert_eq!(name("a.jpg"), "a.jpg");
+        assert_eq!(name("a.jpg"), "a (3).jpg");
+        assert_eq!(name("A (2).jpg"), "A (2) (2).jpg");
+        assert_eq!(name("a.jpg"), "a (4).jpg");
+    }
+
+    #[test]
+    fn many_files_of_one_name_are_named_in_little_time() {
+        let mut namer = Namer::new();
+        let same = item(Some("A"), Some("a.jpg"), Origin::Filesystem);
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            namer.path_for(&same);
+            // Counting from the start each time would take hours.
+            assert!(start.elapsed().as_secs() < 60);
+        }
+        let last = namer.path_for(&same);
+        assert_eq!(last, PathBuf::from("A").join("a (100001).jpg"));
     }
 
     #[test]
