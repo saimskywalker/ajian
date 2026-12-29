@@ -49,6 +49,13 @@ Future<void> _start(
   await nextPoll(tester);
 }
 
+class _BrokenPicker extends FakeErasePicker {
+  const _BrokenPicker();
+
+  @override
+  Future<List<String>> pickFiles() async => throw StateError('no dialog');
+}
+
 EraseStep _step(WidgetTester tester) =>
     containerOf(tester).read(eraseProvider).step;
 
@@ -109,7 +116,12 @@ void main() {
       await nextPoll(tester);
       expect(find.text(l.lsPlanSum('2', '3 MB')), findsOneWidget);
       expect(find.text('/t/a.txt'), findsOneWidget);
-      expect(find.text(l.lsSkippedTitle('1')), findsOneWidget);
+      // In the summary, and above their list.
+      expect(find.text(l.lsSkippedTitle('1')), findsNWidgets(2));
+      expect(
+        tester.getTopLeft(find.text('/t/b.txt')).dy,
+        lessThan(tester.getTopLeft(find.text('/t/twin')).dy),
+      );
       expect(find.text(l.lsWhyHardLinked('3')), findsOneWidget);
       expect(
         find.text(l.lsDoubt('2', l.lsRemainDriveMayKeepOldBlocks)),
@@ -292,9 +304,22 @@ void main() {
     for (var i = 0; i < 5; i++) {
       await nextPoll(tester);
     }
-    expect(find.text(id.lsFailErasing), findsOneWidget);
+    expect(find.text(id.lsFailUnanswered), findsOneWidget);
     expect(eraser.stops, 1);
-    expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+    expect(eraser.closed, [1]);
+
+    // It may still be ending: a warning, and then the person decides.
+    Future<AppExitResponse> close() => tester.binding.handleRequestAppExit();
+    expect(await close(), AppExitResponse.cancel);
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    await tester.tap(find.text(id.lsLeaveWait));
+    await tester.pumpAndSettle();
+    expect(await close(), AppExitResponse.cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsLeaveAnyway));
+    await tester.pumpAndSettle();
+    expect(await close(), AppExitResponse.exit);
   });
 
   testWidgets('a check that does not start says so and can be repeated', (
@@ -325,7 +350,7 @@ void main() {
     expect(_step(tester), EraseStep.review);
 
     eraser.pageError = null;
-    final retry = find.text(id.lsRetry).last;
+    final retry = find.text(id.lsRetry).first;
     await tester.ensureVisible(retry);
     await tester.tap(retry);
     await settle(tester);
@@ -371,6 +396,71 @@ void main() {
     await nextPoll(tester);
     expect(find.text(id.lsResultUntouched), findsOneWidget);
     expect(find.text(id.lsNoProof), findsNothing);
+  });
+
+  testWidgets('nothing erased without a stop has a heading of its own', (
+    tester,
+  ) async {
+    final eraser = FakeEraser(
+      result: const EraseResult(kept: 2, untouched: true),
+    );
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.finish();
+    await nextPoll(tester);
+    expect(find.text(id.lsResultNothing('3')), findsOneWidget);
+    expect(find.text(id.lsNoProof), findsNothing);
+  });
+
+  testWidgets('the reasons of the system go to the log', (tester) async {
+    final log = <String?>[];
+    final before = debugPrint;
+    debugPrint = (text, {wrapWidth}) => log.add(text);
+    try {
+      final eraser = FakeEraser();
+      await pumpErase(tester, eraser, picker: const _BrokenPicker());
+      await press(tester, id.lsAddFiles);
+      expect(find.text(id.lsPickFailed), findsOneWidget);
+      expect(log.single, contains('no dialog'));
+
+      await press(tester, id.lsAddFolder);
+      await press(tester, id.lsCheck);
+      eraser.fail(
+        const EraseFailure(
+          'unprotected',
+          path: '/t/app',
+          detail: 'os error 13',
+        ),
+      );
+      await nextPoll(tester);
+      expect(find.text(id.lsFailUnprotected('/t/app')), findsOneWidget);
+      expect(find.textContaining('os error 13'), findsNothing);
+      expect(log.last, contains('os error 13'));
+    } finally {
+      debugPrint = before;
+    }
+  });
+
+  testWidgets('macOS learns when to ask, and in which language', (
+    tester,
+  ) async {
+    final sent = <MethodCall>[];
+    const channel = MethodChannel('ajian/exit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      sent.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpErase(tester, FakeEraser(), locale: const Locale('en'));
+    final en = lookupAppLocalizations(const Locale('en'));
+    expect(sent.last.method, 'ready');
+    expect(sent.last.arguments, {
+      'title': en.quitTitle,
+      'body': en.quitBody,
+      'wait': en.quitWait,
+      'quit': en.quitAnyway,
+    });
   });
 
   testWidgets('something left out of the plan is not "finished"', (

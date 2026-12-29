@@ -185,8 +185,8 @@ class EraseEntry {
 }
 
 abstract interface class Eraser {
-  /// [paths] the way the engine writes them for people: nothing invisible,
-  /// and no name that can pass for another.
+  /// [paths] the way the engine writes them for people, with characters that
+  /// cannot be seen written out.
   List<String> shown(List<String> paths);
 
   /// Starts listing what erasing [paths] would do and returns the job's

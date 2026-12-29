@@ -64,6 +64,7 @@ String failureText(AppLocalizations l, EraseFailure? failure) =>
       'home_unknown' => l.lsFailHome,
       'unprotected' => l.lsFailUnprotected(failure?.path ?? ''),
       'planning' => l.lsFailPlanning,
+      'unanswered' => l.lsFailUnanswered,
       // Not knowing what went wrong, assume the worst.
       _ => l.lsFailErasing,
     };

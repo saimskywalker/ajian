@@ -50,6 +50,10 @@ class EraseFlow {
   final bool failed;
 
   ErasePlan? get plan => status?.plan;
+
+  /// Whether the app lost sight of an erase that may still be ending.
+  bool get mayBeEnding =>
+      step == EraseStep.failed && status?.failure?.code == 'unanswered';
 }
 
 /// Lebur Saketi from the choice to the result. Kept while the app runs, so
@@ -101,7 +105,7 @@ class EraseController extends Notifier<EraseFlow> {
       shown = _eraser.shown(first);
     } on Object catch (error) {
       debugPrint('Ajian: the choice: $error');
-      // Harder to read, and just as impossible to mistake.
+      // Harder to read, and just as open about what is hidden.
       shown = [for (final path in first) Uri.encodeFull(path)];
     }
     state = EraseFlow(chosen: chosen, shown: shown, failed: failed);
@@ -232,17 +236,7 @@ class EraseController extends Notifier<EraseFlow> {
     } on Object catch (error) {
       debugPrint('Ajian: the state: $error');
       if (++_misses < _maxMisses) return;
-      _timer?.cancel();
-      // Without an answer, an erase that was started may have done anything.
-      stop();
-      final code = state.step == EraseStep.erasing ? 'erasing' : 'planning';
-      _go(
-        EraseStep.failed,
-        status: EraseStatus(
-          phase: ErasePhase.failed,
-          failure: EraseFailure(code),
-        ),
-      );
+      _giveUp();
       return;
     }
     final step = switch (status.phase) {
@@ -257,7 +251,26 @@ class EraseController extends Notifier<EraseFlow> {
     if (step != EraseStep.planning && step != EraseStep.erasing) {
       _timer?.cancel();
     }
+    if (status.failure case final failure?) {
+      debugPrint('Ajian: the engine: ${failure.code}: ${failure.detail}');
+    }
     _go(step, status: status, failed: failed && step == EraseStep.confirm);
+  }
+
+  /// Lets go of a job whose state cannot be read. An erase that was started
+  /// may have done anything, and ends only after the piece it is writing.
+  void _giveUp() {
+    final code = state.step == EraseStep.erasing ? 'unanswered' : 'planning';
+    stop();
+    _drop();
+    state = EraseFlow(
+      step: EraseStep.failed,
+      chosen: state.chosen,
+      status: EraseStatus(
+        phase: ErasePhase.failed,
+        failure: EraseFailure(code),
+      ),
+    );
   }
 }
 

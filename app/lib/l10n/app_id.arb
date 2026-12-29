@@ -767,14 +767,7 @@
     }
   },
   "lsCheck": "Lihat yang akan dihapus",
-  "lsPickFailed": "Dialog pilih file tidak bisa dibuka: {reason}",
-  "@lsPickFailed": {
-    "placeholders": {
-      "reason": {
-        "type": "String"
-      }
-    }
-  },
+  "lsPickFailed": "Dialog pilih file tidak bisa dibuka. Coba lagi.",
   "lsPlanning": "Memeriksa pilihan Anda",
   "lsPlanningNote": "Ajian hanya melihat. Belum ada yang diubah.",
   "lsReviewTitle": "Yang akan dihapus",
@@ -853,7 +846,7 @@
   "lsTypeThis": "Ketik teks ini, persis seperti tertulis:",
   "lsPhraseLabel": "Teks konfirmasi",
   "lsRefused": "Teks konfirmasi tidak cocok. Tidak ada yang dihapus.",
-  "lsStartFailed": "Penghapusan tidak dimulai. Tidak ada yang dihapus. Kembali dan periksa lagi.",
+  "lsStartFailed": "Penghapusan tidak dimulai. Tidak ada yang dihapus. Coba lagi, atau kembali dan ubah pilihan.",
   "lsCheckFailed": "Pemeriksaan tidak dimulai. Tidak ada yang dihapus. Coba lagi, atau ubah pilihan.",
   "lsErase": "Hapus {items} item",
   "@lsErase": {
@@ -894,6 +887,14 @@
   "lsResultUntouched": "Dihentikan, tidak ada yang dihapus",
   "lsResultSome": "Selesai, tetapi ada yang tidak dihapus: {count}",
   "@lsResultSome": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsResultNothing": "Tidak ada yang dihapus. Item yang tertinggal: {count}",
+  "@lsResultNothing": {
     "placeholders": {
       "count": {
         "type": "String"
@@ -982,7 +983,7 @@
   },
   "lsFailTitle": "Tidak bisa dilanjutkan",
   "lsFailHome": "Folder pengguna Anda tidak diketahui, jadi tidak bisa dilindungi. Tidak ada yang dihapus.",
-  "lsFailUnprotected": "{path} tidak bisa dilindungi. Tidak ada yang dihapus. Ubah pilihan lalu coba lagi.",
+  "lsFailUnprotected": "{path} tidak bisa dilindungi. Tidak ada yang dihapus. Pastikan folder ini bisa dibuka, lalu coba lagi.",
   "@lsFailUnprotected": {
     "placeholders": {
       "path": {
@@ -992,10 +993,19 @@
   },
   "lsFailPlanning": "Pemeriksaan gagal. Tidak ada yang dihapus. Ubah pilihan lalu coba lagi.",
   "lsFailErasing": "Penghapusan terputus dan tidak ada laporannya. Sebagian item mungkin sudah hilang atau rusak. Periksa sendiri foldernya.",
+  "lsFailUnanswered": "Aplikasi kehilangan kontak dengan penghapusan, dan tidak ada laporannya. Penghapusan mungkin masih berlangsung sebentar. Sebagian item mungkin sudah hilang atau rusak. Tunggu sebentar, lalu periksa sendiri foldernya.",
   "lsCloseTitle": "Penghapusan masih berjalan",
   "lsCloseBody": "Kalau dihentikan, jendela tetap terbuka supaya hasilnya bisa dilihat. File yang sedang ditimpa akan rusak.",
   "lsCloseStop": "Hentikan penghapusan",
   "lsCloseKeep": "Lanjutkan penghapusan",
+  "lsLeaveTitle": "Penghapusan mungkin belum berakhir",
+  "lsLeaveBody": "Kalau ditutup sekarang, file yang sedang ditimpa bisa rusak. Lebih aman tunggu sebentar.",
+  "lsLeaveAnyway": "Tutup saja",
+  "lsLeaveWait": "Tunggu",
+  "quitTitle": "Ajian tidak menjawab",
+  "quitBody": "Penghapusan mungkin sedang berjalan. Kalau Ajian ditutup sekarang, file yang sedang ditimpa bisa rusak dan tidak ada laporannya.",
+  "quitWait": "Tunggu",
+  "quitAnyway": "Tutup saja",
   "lsRunningTag": "Berjalan",
   "lsWhyFilesystemRoot": "Ini akar sebuah drive.",
   "lsWhyMountPoint": "Drive lain terpasang di sini.",
