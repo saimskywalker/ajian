@@ -4,7 +4,6 @@
   "close": "Tutup",
   "cancel": "Batal",
   "later": "Nanti saja",
-  "soon": "Segera",
   "back": "Kembali",
   "change": "Ganti",
   "navNewScan": "Pindai baru",
@@ -16,7 +15,7 @@
   "expandPanel": "Buka panel",
   "sectionDevices": "Perangkat",
   "pancasonaSub": "Pulihkan file terhapus",
-  "rawaRontekSub": "Perbaiki foto dan video",
+  "rawaRontekSub": "Perbaiki video",
   "leburSaketiSub": "Hapus permanen",
   "simulatedNote": "Data contoh, bukan disk Anda",
   "settings": "Pengaturan",
@@ -727,34 +726,149 @@
   "reportDesc": "Simpan laporan diagnostik untuk dikirim ke kami.",
   "rrSubtitle": "Perbaiki satu video yang tidak bisa diputar.",
   "rrDrop": "Letakkan video di sini",
-  "rrDropHint": "MP4 atau MOV. Ajian hanya membaca file itu; hasil perbaikan disimpan sebagai file baru.",
+  "rrDropHint": "MP4 atau MOV. Ajian hanya membaca file itu dan tidak pernah mengubahnya. Hasilnya disimpan sebagai file baru.",
   "rrChoose": "Pilih video",
-  "rrReference": "Video pembanding (opsional)",
-  "rrReferenceHint": "Video sehat dari kamera atau HP yang sama membantu Ajian mengenali formatnya.",
-  "rrChooseReference": "Pilih video pembanding",
+  "rrNoEngine": "Mesin Ajian tidak ditemukan, jadi perbaikan video tidak bisa dipakai. Pasang ulang aplikasinya.",
+  "rrNotVideo": "Itu bukan file MP4 atau MOV. Untuk sekarang, hanya video jenis itu yang bisa diperbaiki.",
+  "rrSameFile": "Itu video rusak yang sama. Pilih video lain yang bisa diputar.",
+  "rrNotStarted": "Perbaikan tidak bisa dimulai. Belum ada yang ditulis. Coba lagi.",
+  "rrPickFailed": "Dialog pilih file tidak bisa dibuka. Coba lagi.",
+  "rrVideo": "Video yang rusak",
+  "rrReference": "Video sehat dari kamera yang sama (opsional)",
+  "rrReferenceHint": "Kalau daftar isi rekaman hilang, Ajian perlu contoh: video yang bisa diputar, dari kamera atau HP yang sama, dengan pengaturan yang sama. Video ini juga hanya dibaca.",
+  "rrChooseReference": "Pilih video sehat",
+  "rrRemoveReference": "Jangan pakai video ini",
+  "rrPlace": "Tempat file baru",
+  "rrPlaceHint": "Kalau di drive video ini masih ada file yang ingin dipulihkan, simpan ke drive lain.",
+  "rrChoosePlace": "Pilih folder",
+  "rrSameDrive": "Folder ini ada di drive yang sama dengan video yang rusak. File baru bisa menimpa data terhapus yang belum dipulihkan. Kalau masih ada yang ingin dipulihkan dari drive itu, pilih drive lain.",
   "rrStart": "Perbaiki",
-  "rrStageReading": "Membaca data video",
-  "rrStageRebuilding": "Membangun indeks baru",
-  "rrStageChecking": "Mengecek hasilnya sampai akhir",
-  "rrProgressLabel": "Kemajuan perbaikan",
-  "rrBefore": "Sebelum",
-  "rrAfter": "Sesudah",
-  "rrBeforeText": "Tidak bisa diputar",
-  "rrAfterText": "Bisa diputar {played} dari {total}",
-  "@rrAfterText": {
+  "rrRunning": "Sedang memperbaiki",
+  "rrStopping": "Perbaikan sedang berhenti",
+  "rrStageReading": "Langkah 1 dari 3: mencari gambar dan suara",
+  "rrStageWriting": "Langkah 2 dari 3: menulis file baru",
+  "rrStageChecking": "Langkah 3 dari 3: membandingkan file baru dengan rekaman asli",
+  "rrProgress": "{part} dari langkah ini",
+  "@rrProgress": {
     "placeholders": {
-      "played": {
-        "type": "String"
-      },
-      "total": {
+      "part": {
         "type": "String"
       }
     }
   },
-  "rrUnsupported": "Hanya MP4 dan MOV yang bisa diperbaiki di versi 1.",
+  "rrProgressLabel": "Kemajuan perbaikan",
+  "rrReadingNote": "File bisa dibaca beberapa kali, jadi angkanya bisa mulai lagi dari awal.",
+  "rrStopNote": "Anda boleh membuka halaman lain. Kalau dihentikan sebelum selesai, file baru tidak jadi dibuat.",
+  "rrDone": "File baru sudah dibuat",
+  "rrWatch": "Belum tentu semuanya bisa diputar. Ajian mencari dan menyusun data gambar dan suara, tetapi tidak membuka gambarnya, jadi kerusakan di dalam gambar tidak terlihat. Tonton file baru sampai habis. Kalau ada yang kurang, simpan juga file lama.",
+  "rrFound": "Isi file baru",
+  "rrKept": "Daftar isi asli rekaman masih ada dan dipakai, sebatas data yang cocok.",
+  "rrRebuilt": "Daftar isi file baru dibuat dari data rekaman, dengan video sehat sebagai contoh.",
+  "rrPicture": "Gambar: {length}, {width} × {height} piksel",
+  "@rrPicture": {
+    "placeholders": {
+      "length": {
+        "type": "String"
+      },
+      "width": {
+        "type": "String"
+      },
+      "height": {
+        "type": "String"
+      }
+    }
+  },
+  "rrNoPicture": "Gambar: tidak ada di file baru.",
+  "rrSound": "Suara: {length}",
+  "@rrSound": {
+    "placeholders": {
+      "length": {
+        "type": "String"
+      }
+    }
+  },
+  "rrSoundNone": "Suara: tidak ada. Menurut daftar isi yang dipakai, kamera tidak merekam suara.",
+  "rrSoundLost": "Suara: tidak ada. Seharusnya ada, tetapi tidak bisa ditemukan dengan pasti.",
+  "rrShare": "Data rekaman di file baru: {used} dari {total} ({part})",
+  "@rrShare": {
+    "placeholders": {
+      "used": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      },
+      "part": {
+        "type": "String"
+      }
+    }
+  },
+  "rrShareRest": "Sisanya tidak ada di file baru. Sebagian mungkin gambar atau suara yang tidak bisa diambil Ajian. Simpan video yang rusak.",
+  "rrDamaged": "Tempat yang tampak rusak: {count}. Di sana gambar atau suara bisa hilang atau salah.",
+  "@rrDamaged": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "rrNoDamage": "Tempat yang tampak rusak: tidak ditemukan.",
+  "rrCut": "Rekaman terputus di ujungnya. Bagian yang tidak utuh tidak disertakan.",
+  "rrStoppedEarly": "Pencarian berhenti sebelum selesai karena terlalu banyak yang harus diperiksa. Mungkin masih ada gambar dan suara yang belum diambil.",
+  "rrTryReference": "Mungkin masih ada yang lain di rekaman, tetapi Ajian tidak bisa memastikannya. Mencoba lagi dengan video sehat dari kamera yang sama kadang membantu.",
+  "rrGuesses": "Yang belum pasti",
+  "rrNewFile": "File baru",
   "rrAnother": "Perbaiki video lain",
-  "rrFailed": "Video ini tidak bisa diperbaiki.",
-  "lsSoon": "Segera hadir",
+  "rrAgain": "Kembali ke pilihan",
+  "rrOtherPlace": "Pilih folder lain",
+  "rrGuessConstantFrameRate": "Semua gambar ditampilkan sama lama, seperti di video sehat.",
+  "rrGuessAverageFrameRate": "Kecepatan gambar di video sehat berubah-ubah, jadi dipakai rata-ratanya. Gerakan bisa terlalu cepat atau lambat.",
+  "rrGuessFrameRateFromSound": "Kecepatan gambar dipilih supaya gambar sama panjang dengan suaranya. Gerakan bisa terlalu cepat atau lambat.",
+  "rrGuessSettingsNotConfirmed": "Ukuran dan pengaturan gambar diambil dari video sehat. Rekaman ini tidak bisa memastikannya. Kalau aslinya berbeda, gambarnya akan kacau.",
+  "rrGuessDisplayOrder": "Urutan tampil gambar tidak terbaca. Gerakan bisa tersendat.",
+  "rrGuessNoKeyframe": "Tidak ada gambar yang pasti bisa menjadi awal. Bagian awal bisa tampak kacau atau tidak muncul.",
+  "rrGuessRotation": "Arah gambar mengikuti video sehat. Kalau kameranya dipegang berbeda, gambarnya bisa miring atau terbalik.",
+  "rrGuessOtherTracksLeftOut": "Kamera ini juga merekam data lain, misalnya lokasi atau kode waktu. Data itu tidak ada di file baru.",
+  "rrGuessSoundMayDrift": "Suara dan gambar bisa tidak pas di beberapa bagian.",
+  "rrGuessUnusualGaps": "Di antara beberapa gambar ada data yang tidak dikenali. Di sana bisa ada yang hilang atau salah.",
+  "rrGuessReferenceUneven": "Di video sehat pun cara ini tidak cocok sepenuhnya, jadi sedikit gambar atau suara di sini bisa hilang atau salah.",
+  "rrGuessSoundStart": "Suara dan gambar bisa tidak mulai bersamaan dengan tepat.",
+  "rrGuessReferenceNotUsed": "Penyusunan ulang dengan video sehat tidak bisa dilakukan. Hanya bagian awal yang cocok dengan daftar isi asli yang diambil. Mungkin masih ada yang lain di rekaman. Anda bisa mencoba video sehat lain dari kamera yang sama.",
+  "rrGuessRebuildGivesLittle": "Hanya bagian awal yang cocok dengan daftar isi asli yang diambil, karena penyusunan ulang dengan video sehat tidak jelas lebih baik. Mungkin masih ada yang lain di rekaman. Anda bisa mencoba video sehat lain dari kamera yang sama.",
+  "rrGuessDetailsLeftOut": "Beberapa keterangan teknis tentang gambar dan suara tidak ikut disalin ke file baru.",
+  "rrGuessLastSound": "Suara di ujung akhir hanya diperkirakan dari letaknya. Bisa jadi itu derau.",
+  "rrGuessSoundNotChecked": "Suaranya tidak bisa diperiksa. Sebagian bisa hilang atau berupa derau.",
+  "rrGuessSoundUnlikeAac": "Sebagian besar suaranya tidak berbentuk seperti seharusnya. Bisa rusak, atau jenisnya tidak dikenali.",
+  "rrGuessVideoNotChecked": "Gambarnya tidak bisa diperiksa. Sebagian bisa hilang atau rusak.",
+  "rrGuessOther": "Ada hal lain yang belum pasti, yang belum bisa dijelaskan versi ini.",
+  "rrFailTitle": "Tidak ada file baru",
+  "rrFailUntouched": "Ajian tidak mengubah video yang rusak.",
+  "rrFailNothingToRepairTitle": "Tidak ada yang perlu diperbaiki",
+  "rrFailNothingToRepair": "Susunan file ini utuh, sejauh yang bisa diperiksa tanpa membuka gambarnya. Kalau tetap tidak bisa diputar, penyebabnya di tempat lain. Coba pemutar video lain, atau salin file ini ke komputer lalu putar dari sana.",
+  "rrFailReferenceNeededTitle": "Perlu video sehat sebagai contoh",
+  "rrFailReferenceNeeded": "Rekaman ini tidak punya daftar isi yang cocok dengan datanya. Pilih video yang bisa diputar, dari kamera atau HP yang sama, dengan ukuran gambar dan pengaturan yang sama. Kalau tidak ada, rekam video pendek yang baru dengan kamera itu, di kartu lain.",
+  "rrFailUnusableReference": "Video sehat yang dipilih tidak bisa dipakai sebagai contoh. Mungkin video itu juga rusak, atau jenisnya belum didukung. Pilih video lain dari kamera yang sama yang bisa diputar.",
+  "rrFailReferenceMismatch": "Video sehat itu tidak cocok dengan rekaman ini. Mungkin kamera atau pengaturannya berbeda. Bisa juga file yang rusak ini tidak berisi video. Coba video sehat lain, dengan ukuran gambar dan pengaturan yang sama.",
+  "rrFailNoVideo": "Tidak ditemukan gambar video di file ini. Mungkin isinya sudah hilang atau tertimpa data lain. Kalau file ini hasil pemulihan, coba pulihkan lagi dari kartu aslinya.",
+  "rrFailUnsupported": "File ini belum bisa diperbaiki Ajian. Mungkin filenya terenkripsi, cara perekamannya belum didukung, atau daftar isinya ada dan Ajian tidak bisa memperbaiki atau memeriksa masalahnya. Simpan file ini; versi Ajian berikutnya mungkin bisa memperbaikinya.",
+  "rrFailCheckFailed": "Hasilnya tidak lolos pemeriksaan, jadi tidak disimpan. Pastikan video tidak sedang disalin atau dipakai aplikasi lain, lalu coba lagi.",
+  "rrFailCancelledTitle": "Perbaikan dihentikan",
+  "rrFailCancelled": "File baru tidak jadi dibuat. Kalau drive tujuan terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di sana.",
+  "rrFailOutputExists": "Sudah ada file dengan nama itu, dan Ajian tidak pernah menimpa file. Kembali ke pilihan untuk mendapat nama lain, atau pilih folder lain.",
+  "rrFailRead": "Salah satu file tidak bisa dibaca. Pastikan kartu atau drive video dan file baru masih terpasang. Kalau tetap gagal, salin videonya ke komputer lalu perbaiki salinannya, atau pilih folder lain untuk file baru. Kalau ada drive yang terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan.",
+  "rrFailWriteFull": "Tempat di folder tujuan tidak cukup. File baru perlu ruang kira-kira sebesar video yang rusak. Kosongkan ruang atau pilih folder lain.",
+  "rrFailWriteTooLarge": "Drive tujuan tidak bisa menyimpan file sebesar ini. Kartu dan flashdisk sering dibatasi 4 GB per file. Pilih folder di drive lain.",
+  "rrFailWriteDenied": "Ajian tidak boleh menulis di folder itu. Pilih folder lain, misalnya di Dokumen.",
+  "rrFailWrite": "File baru tidak bisa ditulis. Pastikan drive tujuan masih terpasang, atau pilih folder lain. Kalau drive itu terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan.",
+  "rrFailUnanswered": "Ajian kehilangan kontak dengan perbaikan, yang mungkin masih berjalan. Tunggu dulu, lalu lihat folder tujuan: mungkin file barunya sudah ada, atau ada sisa file tersembunyi yang namanya berakhiran .part. Setelah itu tutup dan buka lagi Ajian sebelum mencoba lagi.",
+  "rrFailOther": "Perbaikan berhenti karena masalah yang tidak dikenali. Mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan. Coba lagi, atau pilih folder lain.",
+  "rrCloseTitle": "Perbaikan masih berjalan",
+  "rrCloseBody": "Kalau dihentikan sebelum selesai, file baru tidak jadi dibuat. Jendela tetap terbuka. Tutup setelah perbaikan berhenti.",
+  "rrCloseStop": "Hentikan perbaikan",
+  "rrCloseKeep": "Lanjutkan perbaikan",
+  "rrLeaveTitle": "Perbaikan mungkin belum berakhir",
+  "rrLeaveBody": "Kalau ditutup sekarang, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan. Video yang rusak tidak terpengaruh.",
+  "rrPartMac": "Untuk melihat file tersembunyi di Finder, tekan Command-Shift-titik.",
   "lsLead": "Pilih file atau folder. Ajian menunjukkan dulu apa saja yang akan dihapus. Belum ada yang berubah sampai Anda mengonfirmasi.",
   "lsNoEngine": "Mesin Ajian tidak ditemukan, jadi penghapusan tidak bisa dipakai. Pasang ulang aplikasinya.",
   "lsDemo": "Ini mode demo. Penghapusan tidak tersedia di sini, supaya tidak ada file asli yang terhapus.",
@@ -1024,7 +1138,7 @@
   "lsLeaveAnyway": "Tetap tutup",
   "lsLeaveWait": "Tunggu",
   "quitTitle": "Ajian tidak menjawab",
-  "quitBody": "Penghapusan mungkin sedang berjalan. Kalau Ajian ditutup sekarang, file yang sedang ditimpa bisa rusak dan tidak ada laporannya.",
+  "quitBody": "Penghapusan atau perbaikan mungkin sedang berjalan. Kalau Ajian ditutup sekarang, file yang sedang ditimpa bisa rusak, perbaikan yang berjalan terputus, dan tidak ada laporannya.",
   "quitWait": "Tunggu",
   "quitAnyway": "Tetap tutup",
   "lsRunningTag": "Berjalan",
@@ -1120,7 +1234,6 @@
   "logoLabel": "Logo Ajian: gunungan pixel",
   "devBuild": "Versi pengembangan",
   "devBuildNote": "Gratis dan open source, tanpa batas pemulihan. Aplikasi ini masih dikembangkan.",
-  "rrSoonBody": "Perbaikan foto dan video yang rusak sedang dikerjakan dan belum bisa dipakai di versi ini.",
   "engineMissing": "Mesin pemulihan tidak ditemukan di aplikasi ini, jadi belum ada yang bisa dipindai. Pasang ulang Ajian.",
   "imageChoiceTitle": "Buka file image",
   "imageChoiceHint": "File image adalah salinan utuh sebuah kartu atau drive (.img, .dd, .iso, .bin, .dmg mentah). Foto, video dan dokumen biasa tidak bisa dibuka di sini. Bisa juga diseret ke kotak ini.",

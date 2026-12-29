@@ -27,7 +27,7 @@ class MockEngine implements Engine {
 
   final int seed;
 
-  /// The time between two steps of a scan, a restore or a repair.
+  /// The time between two steps of a scan or a restore.
   final Duration tick;
   final int scanTicks;
   final int restoreTicks;
@@ -560,53 +560,6 @@ class MockEngine implements Engine {
             _timers.remove(t);
             unawaited(out.close());
           }
-        });
-        _timers.add(timer!);
-      },
-      onCancel: () {
-        timer?.cancel();
-        _timers.remove(timer);
-      },
-    );
-    return out.stream;
-  }
-
-  @override
-  Stream<RepairProgress> repairVideo(String path, {String? referencePath}) {
-    const steps = 24;
-    const duration = Duration(minutes: 4, seconds: 18);
-    late StreamController<RepairProgress> out;
-    Timer? timer;
-    var step = 0;
-    out = StreamController<RepairProgress>(
-      onListen: () {
-        out.add(const RepairProgress(stage: RepairStage.reading, fraction: 0));
-        timer = Timer.periodic(tick, (t) {
-          step++;
-          if (step >= steps) {
-            out.add(
-              const RepairProgress(
-                stage: RepairStage.done,
-                fraction: 1,
-                playable: duration,
-                duration: duration,
-              ),
-            );
-            t.cancel();
-            _timers.remove(t);
-            unawaited(out.close());
-            return;
-          }
-          out.add(
-            RepairProgress(
-              stage: step < steps ~/ 3
-                  ? RepairStage.reading
-                  : step < steps * 3 ~/ 4
-                  ? RepairStage.rebuilding
-                  : RepairStage.checking,
-              fraction: step / steps,
-            ),
-          );
         });
         _timers.add(timer!);
       },

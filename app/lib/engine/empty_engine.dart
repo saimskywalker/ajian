@@ -97,9 +97,5 @@ class EmptyEngine implements Engine {
       Stream.error(_why);
 
   @override
-  Stream<RepairProgress> repairVideo(String path, {String? referencePath}) =>
-      Stream.error(_why);
-
-  @override
   Future<void> dispose() async {}
 }

@@ -61,7 +61,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 | Copy a card or drive to an image first, then scan it (macOS) | Built, not yet tried on many real cards |
 | Read a drive directly (macOS) | Built and tried with disk images, not yet on real cards |
 | Preview | JPEG and PNG; video and documents not yet |
-| **Rawa Rontek**: repair videos that will not play | In progress in the engine, not in the app |
+| **Rawa Rontek**: repair videos that will not play | MP4 and MOV that were cut off, often with a healthy video from the same camera; tried with generated videos only. Pictures are not decoded, so watch the result |
 | **Lebur Saketi**: erase for good | Files and folders, hardly tried yet; drives and free space planned |
 
 The three modes are named after an *ajian*, a spell of power in Javanese

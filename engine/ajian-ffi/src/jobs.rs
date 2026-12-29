@@ -1,4 +1,4 @@
-//! The scans, restores and erases that are running, by number.
+//! The scans, restores, erases and repairs that are running, by number.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::Result;
 use crate::erase::EraseJob;
+use crate::repair::RepairJob;
 use crate::restore::RestoreJob;
 use crate::scan::ScanJob;
 
@@ -15,6 +16,7 @@ pub(crate) enum Job {
     Scan(Arc<ScanJob>),
     Restore(Arc<RestoreJob>),
     Erase(Arc<EraseJob>),
+    Repair(Arc<RepairJob>),
 }
 
 static JOBS: LazyLock<Mutex<HashMap<u64, Job>>> = LazyLock::new(Mutex::default);
@@ -92,6 +94,13 @@ pub(crate) fn erase(id: u64) -> Result<Arc<EraseJob>> {
     }
 }
 
+pub(crate) fn repair(id: u64) -> Result<Arc<RepairJob>> {
+    match lock(&JOBS).get(&id) {
+        Some(Job::Repair(job)) => Ok(Arc::clone(job)),
+        _ => Err(format!("no repair has the number {id}")),
+    }
+}
+
 /// Forgets a job and tells it to stop, in case it still runs.
 pub(crate) fn close(id: u64) {
     // A large job takes a while to drop, and nobody should wait for that.
@@ -100,6 +109,7 @@ pub(crate) fn close(id: u64) {
         Some(Job::Scan(job)) => job.stop(),
         Some(Job::Restore(job)) => job.cancel(),
         Some(Job::Erase(job)) => job.close(),
+        Some(Job::Repair(job)) => job.stop(),
         None => {}
     }
 }

@@ -17,6 +17,7 @@ ajian-core = { path = "../ajian-core" }
 ajian-erase = { path = "../ajian-erase" }
 ajian-io = { path = "../ajian-io" }
 ajian-model = { path = "../ajian-model" }
+ajian-repair = { path = "../ajian-repair" }
 ajian-session = { path = "../ajian-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -7,8 +7,9 @@ import '../../widgets/controls.dart';
 import '../../widgets/pixel_art.dart';
 import 'erase_text.dart';
 
-/// One step of Lebur Saketi. Takes the keyboard focus when it appears, on no
-/// button, so that a key pressed for the step before does nothing here.
+/// One step of Lebur Saketi, or of Rawa Rontek with its own [mark]. Takes the
+/// keyboard focus when it appears, on no button, so that a key pressed for the
+/// step before does nothing here.
 class ErasePage extends StatefulWidget {
   const ErasePage({
     super.key,
@@ -16,6 +17,7 @@ class ErasePage extends StatefulWidget {
     this.title = 'Lebur Saketi',
     this.subtitle,
     this.focus,
+    this.mark = const PixelArt(PixelSprite.flame, height: 36),
   });
 
   final String title;
@@ -24,6 +26,7 @@ class ErasePage extends StatefulWidget {
 
   /// What takes the focus instead of the page itself.
   final FocusNode? focus;
+  final Widget mark;
 
   @override
   State<ErasePage> createState() => _ErasePageState();
@@ -53,7 +56,7 @@ class _ErasePageState extends State<ErasePage> {
     child: SimplePage(
       title: widget.title,
       subtitle: widget.subtitle,
-      leading: const PixelArt(PixelSprite.flame, height: 36),
+      leading: widget.mark,
       children: widget.children,
     ),
   );

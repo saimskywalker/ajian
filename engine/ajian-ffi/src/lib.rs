@@ -10,8 +10,8 @@
 //! the system's administrator prompt (see `authopen.rs`). The open drive is
 //! kept for the session that scanned it, until the app releases it.
 //!
-//! A scan, a restore or an erase runs on a thread of its own. The request that starts
-//! it returns a job number; the app asks for the job's state with a poll
+//! A scan, a restore, an erase or a repair runs on a thread of its own. The
+//! request that starts it returns a job number; the app asks for the job's state with a poll
 //! request and closes the job when it is over. Found items are written to an
 //! `ajian-session` file in batches while the scan runs, so the app can page
 //! through them before the scan ends.
@@ -29,6 +29,8 @@ mod jobs;
 mod media;
 mod query;
 mod ranges;
+mod repair;
+mod repair_wire;
 mod restore;
 mod scan;
 mod wire;
@@ -268,6 +270,18 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
         }
         Request::EraseStop { job } => {
             jobs::erase(job)?.stop();
+            json(())
+        }
+        Request::RepairStart {
+            broken,
+            reference,
+            output,
+        } => json(wire::Started {
+            job: repair::start(broken, reference, output)?,
+        }),
+        Request::RepairPoll { job } => json(jobs::repair(job)?.snapshot()),
+        Request::RepairStop { job } => {
+            jobs::repair(job)?.stop();
             json(())
         }
         Request::JobClose { job } => {
