@@ -401,6 +401,7 @@ mod tests {
         let card = folder.0.join("card");
         let over = AtomicBool::new(false);
         let mut protected = 0;
+        let mut unexpected = None;
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
@@ -410,18 +411,24 @@ mod tests {
             });
             let started = Instant::now();
             let mut tries = 0;
-            // On a busy computer the drive can be away every time, so this
-            // goes on until it was there once.
+            // The drive is there only briefly in each round, and can be away
+            // every time. So this goes on until it was there once.
             while tries < 300 || (protected == 0 && started.elapsed() < Duration::from_secs(30)) {
                 tries += 1;
                 let refused = start(None, &path, ids.clone(), &card, "Ajian").err();
                 match refused.as_deref() {
                     Some(device::SAME_DRIVE) => protected += 1,
-                    other => assert_eq!(other, Some(device::NOT_OPEN)),
+                    Some(device::NOT_OPEN) => {}
+                    // Said after the scope, which waits for the other thread.
+                    _ => {
+                        unexpected = Some(refused);
+                        break;
+                    }
                 }
             }
             over.store(true, Ordering::Relaxed);
         });
+        assert_eq!(unexpected, None);
         assert!(protected > 0);
         let left: Vec<_> = fs::read_dir(&card).unwrap().collect();
         assert_eq!(left.len(), 1, "{left:?}");
