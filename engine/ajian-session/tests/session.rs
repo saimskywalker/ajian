@@ -1004,6 +1004,23 @@ fn migrating_keeps_when_the_scan_ended() {
 }
 
 #[test]
+fn a_crashed_scan_ended_with_the_last_change_in_the_log() {
+    for (log, ended) in [(&[0u8; 32][..], 1_600_000_500), (&[], 1_600_000_000)] {
+        let dir = TempDir::new();
+        drop(new_session(&dir));
+        back_to_version_1(&dir.file());
+        let mut beside = dir.file().into_os_string();
+        beside.push("-wal");
+        std::fs::write(&beside, log).unwrap();
+        change_at(Path::new(&beside), 1_600_000_500);
+        change_at(&dir.file(), 1_600_000_000);
+
+        let session = Session::open(&dir.file()).unwrap();
+        assert_eq!(session.ended().unwrap(), Some(ended));
+    }
+}
+
+#[test]
 fn a_version_1_file_that_cannot_be_written_can_still_be_read() {
     let dir = TempDir::new();
     let mut session = new_session(&dir);
