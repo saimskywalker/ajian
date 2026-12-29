@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../engine/models.dart';
+import '../../engine/native_bridge.dart';
 import '../../router.dart';
 import '../../state/providers.dart';
 import '../../theme/tokens.dart';
@@ -14,6 +15,23 @@ class ResultsHeader extends ConsumerWidget {
   const ResultsHeader({super.key, required this.session});
 
   final ActiveSession session;
+
+  Future<void> _release(BuildContext context, WidgetRef ref) async {
+    final messages = ScaffoldMessenger.of(context);
+    final l = context.l10n;
+    final sessions = ref.read(sessionProvider.notifier);
+    try {
+      await ref.read(engineProvider).releaseDrive(session.id);
+    } on EngineFailure catch (error) {
+      debugPrint('Ajian: the drive was not released: ${error.message}');
+      if (error.message == driveInUseFailure) {
+        messages.showSnackBar(SnackBar(content: Text(l.driveInUse)));
+      }
+      return;
+    }
+    await sessions.refresh();
+    if (context.mounted) ref.invalidate(sessionsProvider);
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -72,11 +90,7 @@ class ResultsHeader extends ConsumerWidget {
             Tooltip(
               message: l.driveReleaseTip,
               child: TextButton(
-                onPressed: () async {
-                  await ref.read(engineProvider).releaseDrive(session.id);
-                  await ref.read(sessionProvider.notifier).refresh();
-                  ref.invalidate(sessionsProvider);
-                },
+                onPressed: () => _release(context, ref),
                 child: Text(l.driveRelease),
               ),
             ),

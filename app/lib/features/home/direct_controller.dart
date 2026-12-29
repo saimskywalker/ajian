@@ -78,6 +78,9 @@ class _Attempt {
 class DirectScanController extends Notifier<DirectScan?> {
   _Attempt? _attempt;
 
+  /// Whether the list of drives is being read for another try.
+  bool _looking = false;
+
   @override
   DirectScan? build() => null;
 
@@ -88,13 +91,28 @@ class DirectScanController extends Notifier<DirectScan?> {
   /// The user may do something else while the prompt is up. When [stillHere]
   /// says they left, or they have asked for another session, the scan runs
   /// among the saved sessions and takes nothing off the screen.
+  ///
+  /// Another try after a failure first looks which drive is there now: one
+  /// that was unplugged and plugged in again is a new one to the system.
   Future<bool> scan(
     ExternalDrive drive, {
     required Set<Kind> kinds,
     required bool deep,
     required bool Function() stillHere,
   }) async {
-    if (state?.phase == DirectPhase.waiting) return false;
+    if (state?.phase == DirectPhase.waiting || _looking) return false;
+    final before = state;
+    if (before != null && before.drive.id == drive.id) {
+      final ExternalDrive? now;
+      _looking = true;
+      try {
+        now = await _lookAgain(before, drive);
+      } finally {
+        _looking = false;
+      }
+      if (now == null || !ref.mounted) return false;
+      drive = now;
+    }
     final attempt = _attempt = _Attempt();
     final sessions = ref.read(sessionProvider.notifier);
     final turn = sessions.turn;
@@ -151,6 +169,40 @@ class DirectScanController extends Notifier<DirectScan?> {
       }
       return false;
     }
+  }
+
+  /// The drive that [drive], whose last try ended as [before], is now. `null`
+  /// when it is not there, or when another one is: then the state says so.
+  Future<ExternalDrive?> _lookAgain(
+    DirectScan before,
+    ExternalDrive drive,
+  ) async {
+    List<ExternalDrive> drives;
+    try {
+      drives = await ref
+          .refresh(drivesProvider.future)
+          .timeout(const Duration(seconds: 10));
+    } on Object catch (error) {
+      debugPrint('Ajian: the drives could not be listed: $error');
+      return ref.mounted ? drive : null;
+    }
+    if (!ref.mounted) return null;
+    bool same(ExternalDrive other) =>
+        other.name == drive.name &&
+        other.kind == drive.kind &&
+        other.sizeBytes == drive.sizeBytes;
+    final here = drives.where((other) => other.id == drive.id).firstOrNull;
+    // A reader has the size of the card that was just put in.
+    if (here != null && (same(here) || before.phase == DirectPhase.noCard)) {
+      return here;
+    }
+    // Plugged in again, it may have got another place in the list.
+    final moved = drives.where(same).toList();
+    if (moved.length == 1) return moved.single;
+    state = here == null
+        ? null
+        : DirectScan(drive: here, phase: DirectPhase.replaced);
+    return null;
   }
 
   /// The first step after the prompt. Unlike `firstWhere` this does not

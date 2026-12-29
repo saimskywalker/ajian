@@ -278,6 +278,10 @@ const driveNotOpenFailure = 'drive-not-open';
 /// unplugged meanwhile. What was found or saved until then stays.
 const driveDisconnectedFailure = 'drive-disconnected';
 
+/// The [EngineFailure] of letting go of a drive that a scan or restore, of
+/// whichever session, is still reading.
+const driveInUseFailure = 'drive-in-use';
+
 /// [RestoreSummary.failure] when the destination is on the same physical
 /// drive as the source, whichever volume of it.
 const sameDriveFailure = 'same-drive';

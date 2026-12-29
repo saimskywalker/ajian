@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:ajian/app.dart';
 import 'package:ajian/engine/engine.dart';
+import 'package:ajian/engine/native_bridge.dart';
 import 'package:ajian/features/home/direct_controller.dart';
 import 'package:ajian/features/scan/session_controller.dart';
 import 'package:ajian/platform/drives.dart';
@@ -52,6 +53,15 @@ class PromptEngine extends StandInEngine {
   }
 
   final List<String> cancelled = [];
+
+  /// Whether another scan or restore reads the drives.
+  bool inUse = false;
+
+  @override
+  Future<void> releaseDrive(String sessionId) async {
+    if (inUse) throw const EngineFailure(driveInUseFailure);
+    await super.releaseDrive(sessionId);
+  }
 
   /// Giving up closes the prompt, as the real engine does.
   @override
@@ -250,7 +260,7 @@ void main() {
       (
         AccessFailure.failed,
         'Drive ini tidak bisa dibuka. Cabut, colokkan lagi, lalu tekan '
-            'Coba lagi.',
+            '“Coba lagi”.',
       ),
       (AccessFailure.replaced, 'Di tempat ini sekarang ada drive lain'),
       (AccessFailure.noCard, 'Tidak ada kartu di pembaca kartu'),
@@ -272,6 +282,69 @@ void main() {
       expect(_enabled(tester, _copy), isTrue);
       expect(drives.listed > listed, access != AccessFailure.failed);
     }
+  });
+
+  testWidgets('another try looks which drive is there now', (tester) async {
+    ExternalDrive card(String id, int number, {int size = 32}) => ExternalDrive(
+      id: id,
+      name: 'STORAGE DEVICE',
+      sizeBytes: size * 1000 * 1000 * 1000,
+      kind: DriveKind.sdCard,
+      registryId: number,
+    );
+    final engine = PromptEngine(access: AccessFailure.failed);
+    final drives = FakeDrives(drives: [card('disk4', 1)]);
+    await pumpRealApp(tester, engine: engine, drives: drives);
+
+    Future<void> press(String label) async {
+      await tester.tap(find.text(label));
+      await settle(tester);
+    }
+
+    Future<void> fail(AccessFailure access) async {
+      engine.access = access;
+      engine.answer();
+      await settle(tester);
+    }
+
+    await press(_scan);
+    await fail(AccessFailure.failed);
+    // Unplugged and plugged in: the same name, but a new number.
+    drives.drives = [card('disk4', 2)];
+    await press('Coba lagi');
+    expect(engine.drives.last.registryId, 2);
+    await fail(AccessFailure.failed);
+    // This time it got another name as well.
+    drives.drives = [card('disk7', 3)];
+    await press('Coba lagi');
+    expect(engine.drives.last.devicePath, '/dev/rdisk7');
+    expect(engine.drives.last.registryId, 3);
+    await fail(AccessFailure.failed);
+
+    // Another drive is there: it is shown, and only then scanned.
+    final asked = engine.drives.length;
+    drives.drives = [card('disk7', 4, size: 64)];
+    await press('Coba lagi');
+    expect(engine.drives, hasLength(asked));
+    expect(
+      find.textContaining('Di tempat ini sekarang ada drive lain'),
+      findsOneWidget,
+    );
+    await press('Coba lagi');
+    expect(engine.drives.last.registryId, 4);
+    // The reader was empty; whatever card is put in is meant.
+    await fail(AccessFailure.noCard);
+    drives.drives = [card('disk7', 5, size: 128)];
+    await press('Coba lagi');
+    expect(engine.drives.last.registryId, 5);
+    await fail(AccessFailure.failed);
+
+    // Nothing is plugged in: there is nothing to try.
+    final last = engine.drives.length;
+    drives.drives = [];
+    await press('Coba lagi');
+    expect(engine.drives, hasLength(last));
+    expect(find.text('Coba lagi'), findsNothing);
   });
 
   testWidgets('a late answer takes nothing off the screen', (tester) async {
@@ -359,10 +432,17 @@ void main() {
     }
     await tester.tap(find.text('Lihat hasil'));
     await settle(tester);
+    // Another session's scan reads the same drive.
+    engine.inUse = true;
+    await tester.tap(find.text('Lepaskan drive'));
+    await settle(tester);
+    expect(find.textContaining('Drive ini masih dibaca'), findsOneWidget);
+    expect(find.text('Lepaskan drive'), findsOneWidget);
+    engine.inUse = false;
     await tester.tap(find.text('Lepaskan drive'));
     await settle(tester);
     expect(find.text('Lepaskan drive'), findsNothing);
-    expect(find.textContaining('colokkan lagi drive ini'), findsOneWidget);
+    expect(find.textContaining('pastikan drive tercolok'), findsOneWidget);
   });
 
   testWidgets('waiting for the prompt can be given up', (tester) async {

@@ -50,7 +50,9 @@ abstract interface class Engine {
   Future<void> cancelScan(String sessionId);
 
   /// Lets go of the drive the session keeps open, so that it is read no
-  /// more. Other sessions of the same drive lose it as well.
+  /// more. Other sessions of the same drive lose it as well. Throws an
+  /// [EngineFailure] with [driveInUseFailure] while one of them is scanned
+  /// or restored.
   Future<void> releaseDrive(String sessionId);
 
   /// Saved sessions, newest first.

@@ -457,14 +457,21 @@ class RustEngine implements Engine {
       _tell(await _of(sessionId), 'scan_stop');
 
   @override
-  Future<void> cancelScan(String sessionId) async =>
-      _tell(await _of(sessionId), 'scan_cancel');
+  Future<void> cancelScan(String sessionId) async {
+    // The engine may need a moment to end it; it is no session any more.
+    final session = await _of(sessionId)
+      ..cancelled = true;
+    _tell(session, 'scan_cancel');
+  }
 
   @override
   Future<void> releaseDrive(String sessionId) async {
     final session = await _of(sessionId);
-    await bridge.call({'method': 'device_close', 'session': session.path});
-    session.driveOpen = false;
+    try {
+      await bridge.call({'method': 'device_close', 'session': session.path});
+    } on EngineFailure catch (error) {
+      throw EngineFailure(_failure(error.message, error.message));
+    }
     await _checkDrives(_sessions.values);
   }
 
@@ -474,6 +481,7 @@ class RustEngine implements Engine {
     await _checkDrives(_sessions.values);
     return _sessions.values
         // One that still waits for permission may never become a session.
+        .where((s) => !s.cancelled)
         .where((s) => s.progress.stage != ScanStage.permission)
         .map((s) => s.info)
         .toList()
@@ -489,7 +497,8 @@ class RustEngine implements Engine {
 
   /// Asks whether the drives of the sessions that had one open still give
   /// data; a card that was pulled out does not. The engine asks each drive
-  /// once and does not wait long for it.
+  /// once and does not wait long for it. Only this answer ends a session's
+  /// drive: other failures may come from a drive that is merely slow.
   Future<void> _checkDrives(Iterable<_Session> sessions) async {
     final open = [
       for (final session in sessions)
@@ -920,9 +929,8 @@ class RustEngine implements Engine {
       } on EngineFailure catch (error) {
         // The engine refused, for one because the destination holds the
         // image or lies on the drive. Nothing was written.
-        debugPrint('Ajian: restore: $error');
         final failure = _failure(error.message, refusedFailure);
-        if (failure == driveNotOpenFailure) session.driveOpen = false;
+        _logRestore(failure, error.message);
         finish(
           RestoreSummary(
             saved: 0,
@@ -972,10 +980,12 @@ class RustEngine implements Engine {
           );
           return;
         }
-        for (final entry in state['results'] as List) {
-          final result = _map(entry);
-          if (result['error'] case final String error) {
-            debugPrint('Ajian: not restored, item ${result['id']}: $error');
+        if (kDebugMode) {
+          for (final entry in state['results'] as List) {
+            final result = _map(entry);
+            if (result['error'] case final String error) {
+              debugPrint('Ajian: not restored, item ${result['id']}: $error');
+            }
           }
         }
         final saved = _int(state['saved']);
@@ -983,8 +993,7 @@ class RustEngine implements Engine {
         final failed = _int(state['failed']) - unreadable;
         final error = state['error'];
         final failure = error is String ? _failure(error, brokenFailure) : null;
-        if (failure != null) debugPrint('Ajian: restore: $error');
-        if (failure == driveDisconnectedFailure) session.driveOpen = false;
+        if (failure != null) _logRestore(failure, error as String);
         finish(
           RestoreSummary(
             saved: saved,
@@ -1049,12 +1058,18 @@ class RustEngine implements Engine {
     unawaited(_sourceEvents.close());
   }
 
+  /// The engine's words may name a recovered file or a folder of the user:
+  /// they are for whoever develops the app, not for the log of a release.
+  static void _logRestore(String failure, String message) =>
+      debugPrint('Ajian: restore: $failure${kDebugMode ? ': $message' : ''}');
+
   /// Which of the failures the interface has words for [message] is;
   /// [otherwise] for one it has none for. The engine's words are for the log.
   static String _failure(String message, String otherwise) {
     const known = {
       'drive of this session is not open': driveNotOpenFailure,
       'drive was disconnected': driveDisconnectedFailure,
+      'still reading this drive': driveInUseFailure,
       'destination is on the drive being recovered': sameDriveFailure,
       'destination holds the image': holdsImageFailure,
       'cannot tell which drive the destination is on': unknownDriveFailure,
@@ -1155,6 +1170,9 @@ class _Session {
 
   /// For a session of a drive: whether the engine has the drive open.
   bool driveOpen = false;
+
+  /// Told to end as if it had never been started.
+  bool cancelled = false;
   Timer? timer;
 
   /// When the deep scan began, and at which byte.
