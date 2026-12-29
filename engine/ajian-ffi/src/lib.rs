@@ -173,9 +173,7 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             json(())
         }
         Request::SessionDiscard { session } => {
-            // Nothing else is ever removed.
-            drop(open(&session)?);
-            scan::discard(&session);
+            scan::discard_ended(&session)?;
             json(())
         }
         Request::SessionInfo { session } => json(session_info(&session)?),

@@ -15,7 +15,7 @@ use ajian_session::{ItemId, Session};
 use serde::Serialize;
 
 use crate::device::{self, DISCONNECTED, Device, InUse, Source};
-use crate::jobs::{self, Job, lock};
+use crate::jobs::{self, Job, SessionInUse, lock};
 use crate::{Result, text};
 
 /// What became of one file.
@@ -148,6 +148,8 @@ pub(crate) fn start(
     dest: &Path,
     folder: &str,
 ) -> Result<Started> {
+    // Before it is opened: nobody may remove it from here on.
+    let session_in_use = SessionInUse::new(session_path);
     let session = Session::open(session_path).map_err(text)?;
     // One lookup for the reading and the check: a drive released meanwhile
     // must not leave the reading without the check.
@@ -199,8 +201,8 @@ pub(crate) fn start(
                 )
             }));
             // Before the job says it is done: the app may let go of the drive
-            // right after that.
-            drop(in_use);
+            // or give up the session right after that.
+            drop((in_use, session_in_use));
             let mut state = lock(&job.state);
             state.error = match outcome {
                 Ok(Ok(())) => None,
@@ -418,6 +420,24 @@ mod tests {
         let left: Vec<_> = fs::read_dir(&card).unwrap().collect();
         assert_eq!(left.len(), 1, "{left:?}");
         device::release(&path).unwrap();
+    }
+
+    /// A session is not discarded under a running restore, also when the app
+    /// has closed the job already.
+    #[test]
+    fn a_session_being_restored_from_is_not_discarded() {
+        let (folder, path, ids) = session("restoring");
+        // Enough work to be still at it.
+        let many = ids.repeat(5000);
+        let started = start(None, &path, many, &folder.0.join("out"), "Ajian").unwrap();
+        let job = jobs::restore(started.job).unwrap();
+        let refused = crate::scan::discard_ended(&path).unwrap_err();
+        assert!(refused.contains("still uses"), "{refused}");
+        assert!(!job.snapshot().done && path.exists());
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(started.job);
+        assert_eq!(crate::scan::discard_ended(&path), Ok(()));
+        assert!(!path.exists());
     }
 
     /// The destination turns out to be on a volume nobody checked: nothing

@@ -17,7 +17,7 @@ use ajian_session::{Health, Session, SourceInfo};
 use serde::Serialize;
 
 use crate::device::{self, DISCONNECTED, Device, Expected, IDENTIFIER_PREFIX, InUse};
-use crate::jobs::{self, Job, lock};
+use crate::jobs::{self, Job, SessionInUse, lock};
 use crate::ranges::{Failures, Ranges};
 use crate::wire::{DriveKind, KindCounts};
 use crate::{
@@ -29,6 +29,8 @@ use crate::{
 const BATCH: usize = 256;
 /// or sooner, so that the first results show up at once.
 const FLUSH_EVERY: Duration = Duration::from_millis(250);
+/// How the app ends the names of its session files.
+const SESSION_EXTENSION: &str = "ajian";
 /// How often a paused scan looks whether it may go on.
 const PAUSE_STEP: Duration = Duration::from_millis(50);
 
@@ -580,7 +582,7 @@ type Opened = std::result::Result<(Input, Session), Failure>;
 
 /// Removes the session file of a scan that was cancelled, and lets go of
 /// its drive.
-pub(crate) fn discard(session: &Path) {
+fn discard(session: &Path) {
     device::forget(session);
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut path = session.as_os_str().to_owned();
@@ -588,6 +590,31 @@ pub(crate) fn discard(session: &Path) {
         // Most of them do not exist.
         let _ = fs::remove_file(PathBuf::from(path));
     }
+}
+
+/// As [`discard`], for a scan that is over and that the app gave up late.
+///
+/// The path comes with a request, so it is only believed to be what it says
+/// when everything fits: a full path (which leaves out the `file:` addresses
+/// `SQLite` knows), named like a session, of an ordinary file and no link,
+/// which says what it scanned, and which no job uses.
+pub(crate) fn discard_ended(session: &Path) -> Result<()> {
+    if !session.is_absolute()
+        || session
+            .extension()
+            .is_none_or(|end| end != SESSION_EXTENSION)
+    {
+        return Err("the request names no session file".to_owned());
+    }
+    if !fs::symlink_metadata(session).map_err(text)?.is_file() {
+        return Err("the session is not an ordinary file".to_owned());
+    }
+    jobs::unless_in_use(session, || ())?;
+    // Closed again before the file is removed, as Windows wants it.
+    Session::open(session)
+        .and_then(|session| session.source())
+        .map_err(text)?;
+    jobs::unless_in_use(session, || discard(session))
 }
 
 /// Starts `job`, which calls `open` and scans what it gives into
@@ -602,6 +629,7 @@ fn spawn(
     let id = jobs::add(Job::Scan(Arc::clone(&job)));
     let kinds = kinds.to_vec();
     let session_path = session_path.to_path_buf();
+    let in_use = SessionInUse::new(&session_path);
     let spawned = thread::Builder::new()
         .name("ajian-scan".to_owned())
         .spawn(move || {
@@ -610,6 +638,9 @@ fn spawn(
                 let (input, session) = open(&job)?;
                 run(&job, &input, session, deep, &kinds).map_err(Failure::from)
             }));
+            // Before the job says it is done: the app may give the session up
+            // right after that.
+            drop(in_use);
             if job.discard.load(Ordering::Relaxed) {
                 // When the drive did not even open, no session was made and
                 // whatever is at its path is not ours.
@@ -1039,6 +1070,167 @@ mod tests {
             items.sort();
             assert_eq!(items, expected, "{name}");
         }
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    /// A source that gives nothing any more, for good, once a read reaches
+    /// `end`.
+    struct Dying {
+        data: Vec<u8>,
+        end: u64,
+        dead: AtomicBool,
+    }
+
+    impl ReadAt for Dying {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+            // The first pass looks at the end of the disk as well.
+            if offset == self.end && buf.len() > 512 << 10 {
+                self.dead.store(true, Ordering::Relaxed);
+            }
+            if self.dead.load(Ordering::Relaxed) {
+                return Err(ajian_io::Error::Read {
+                    offset,
+                    source: io::Error::other("dead"),
+                });
+            }
+            let at = usize::try_from(offset).unwrap().min(self.data.len());
+            let len = buf.len().min(self.data.len() - at);
+            buf[..len].copy_from_slice(&self.data[at..at + len]);
+            Ok(len)
+        }
+
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    /// An entry of a ZIP archive, not compressed.
+    fn zipped(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        for _ in 0..2 {
+            out.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
+        }
+        out.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
+        out.extend([0, 0]);
+        out.extend(name.as_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// Broken files wait for the rest of them. What they are is known by
+    /// then, whatever becomes of the drive.
+    #[test]
+    fn a_waiting_file_keeps_its_type_when_the_source_dies() {
+        let folder = std::env::temp_dir().join(format!("ajian-dying-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut data = vec![0u8; 4 << 20];
+        let mut heic = boxed(b"ftyp", b"heic\0\0\0\0mif1heic");
+        // The picture data goes on past the end of the disk.
+        heic.extend((8u32 << 20).to_be_bytes());
+        heic.extend(b"mdat");
+        data[64 << 10..(64 << 10) + heic.len()].copy_from_slice(&heic);
+        let mut docx = zipped("[Content_Types].xml", &[b'x'; 700]);
+        docx.extend(zipped("word/document.xml", &[b'y'; 900]));
+        data[128 << 10..(128 << 10) + docx.len()].copy_from_slice(&docx);
+        let scan = |name: &str, kinds: &[Kind], end: u64| {
+            let path = folder.join(name);
+            let info = SourceInfo {
+                name: "x".to_owned(),
+                size: data.len() as u64,
+                identifier: "x".to_owned(),
+                started: 0,
+            };
+            let session = Session::create(&path, &info).unwrap();
+            let source = Arc::new(Dying {
+                data: data.clone(),
+                end,
+                dead: AtomicBool::new(false),
+            });
+            let job = Arc::new(ScanJob::new(Stage::Filesystem, info.size));
+            spawn(Arc::clone(&job), &path, true, kinds, move |job| {
+                Ok((Input::new(job, source, None), session))
+            })
+            .unwrap();
+            let state = wait(&job, |state| state.stage == Stage::Done);
+            assert_eq!(state.status, Status::Finished);
+            assert_eq!(state.unreadable > 0, end != u64::MAX);
+            let stored = Session::open(&path).unwrap();
+            let mut items: Vec<(String, Kind)> = (1..10)
+                .filter_map(|id| stored.item(ajian_session::ItemId(id)).unwrap())
+                .map(|stored| (stored.item.format.unwrap(), stored.item.kind))
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            items
+        };
+        let photo = ("heic".to_owned(), Kind::Photo);
+        let both = [("docx".to_owned(), Kind::Document), photo.clone()];
+        for (name, end) in [("whole", u64::MAX), ("dies", 2 << 20)] {
+            assert_eq!(scan(&format!("{name}-all"), &[], end), both, "{name}");
+            let photos = scan(&format!("{name}-photos"), &[Kind::Photo], end);
+            assert_eq!(photos, std::slice::from_ref(&photo), "{name}");
+        }
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    /// Only a session file nobody uses is removed for a late cancel.
+    #[test]
+    fn only_a_session_that_is_not_in_use_is_discarded() {
+        let folder = std::env::temp_dir().join(format!("ajian-discard-{}", std::process::id()));
+        let (job, session) = paused(&folder);
+        // The scan still runs.
+        let refused = discard_ended(&session).unwrap_err();
+        assert!(refused.contains("still uses"), "{refused}");
+        // By another path to the same file, too.
+        let detour = folder.join("..").join(folder.file_name().unwrap());
+        let refused = discard_ended(&detour.join("one.ajian")).unwrap_err();
+        assert!(refused.contains("still uses"), "{refused}");
+        assert!(session.exists());
+        job.stop();
+        job.set_paused(false);
+        wait(&job, |state| state.stage == Stage::Done);
+
+        // The same file under another name, and as an address.
+        let other = folder.join("one.db");
+        fs::copy(&session, &other).unwrap();
+        assert!(discard_ended(&other).is_err());
+        let address = format!("file:{}", session.display());
+        for no_path in [address.as_str(), "one.ajian"] {
+            let refused = discard_ended(Path::new(no_path)).unwrap_err();
+            assert!(refused.contains("names no session"), "{refused}");
+        }
+        assert!(discard_ended(&folder.join("missing.ajian")).is_err());
+        let place = folder.join("folder.ajian");
+        fs::create_dir(&place).unwrap();
+        assert!(discard_ended(&place).is_err());
+        #[cfg(unix)]
+        {
+            let link = folder.join("link.ajian");
+            std::os::unix::fs::symlink(&session, &link).unwrap();
+            assert!(discard_ended(&link).is_err());
+            assert!(fs::symlink_metadata(&link).is_ok());
+        }
+        let text = folder.join("text.ajian");
+        fs::write(&text, b"no session").unwrap();
+        assert!(discard_ended(&text).is_err());
+        // A database with the right version that does not say what it is of.
+        let mut bytes = fs::read(&session).unwrap();
+        let key = b"identifier";
+        let places: Vec<usize> = (0..bytes.len() - key.len())
+            .filter(|&at| bytes[at..].starts_with(key))
+            .collect();
+        for at in places {
+            bytes[at + key.len() - 1] = b's';
+        }
+        let foreign = folder.join("foreign.ajian");
+        fs::write(&foreign, bytes).unwrap();
+        assert!(Session::open(&foreign).is_ok());
+        assert!(discard_ended(&foreign).is_err());
+        assert!(foreign.exists());
+        assert!(other.exists() && session.exists() && place.exists() && text.exists());
+
+        // Given up right after its end, it goes.
+        assert_eq!(discard_ended(&session), Ok(()));
+        assert!(!session.exists() && other.exists());
         let _ = fs::remove_dir_all(&folder);
     }
 

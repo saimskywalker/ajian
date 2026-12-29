@@ -70,7 +70,9 @@ class RustEngine implements Engine {
 
   static Future<String> _defaultSessionsFolder() async {
     final support = await getApplicationSupportDirectory();
-    return '${support.path}${Platform.pathSeparator}sessions';
+    // On Linux it is relative when XDG_DATA_HOME is; the engine throws no
+    // session away that is not named by its full path.
+    return '${support.absolute.path}${Platform.pathSeparator}sessions';
   }
 
   bool ownsSource(String sourceId) =>
