@@ -17,7 +17,7 @@ const TAIL_SEARCH: u64 = 256 << 10;
 /// The start of a frame that is needed to recognise it.
 const HEADER: u64 = 64;
 /// How often progress is reported.
-const REPORT_EVERY: u64 = 8 << 20;
+pub(crate) const REPORT_EVERY: u64 = 8 << 20;
 /// The last frames of a recording that was cut off may wait for frames that
 /// were never written.
 const WAITING: usize = 16;
@@ -269,9 +269,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 continue;
             }
             self.out.limited |= self.reader.spent();
-            self.out.cut = cut;
+            // More media may follow in another range.
+            self.out.cut |= cut;
             if !cut && !self.out.runs.is_empty() {
-                self.tail(pos, end);
+                self.tail(pos, end)?;
             }
             break;
         }
@@ -279,14 +280,14 @@ impl<'r> Walker<'r, '_, '_, '_> {
     }
 
     /// Accounts for `pos..end`, after which nothing follows.
-    fn tail(&mut self, pos: u64, end: u64) {
+    fn tail(&mut self, pos: u64, end: u64) -> Result<(), Error> {
         let taken = self.pcm_tail(pos, end);
         if let Some(start) = self.aac_before(pos, end) {
             let skipped = start.saturating_sub(pos);
             self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
             let fit = self.reference.layout.fit_any(skipped);
             self.account(fit, skipped);
-            return;
+            return Ok(());
         }
         // The last piece of sound or of another track may be cut off, and
         // space that was reserved may be empty. Anything longer is damage.
@@ -303,25 +304,29 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 .max(self.reference.layout.longest_sound.saturating_mul(2)),
         };
         let left = end.saturating_sub(pos).saturating_sub(taken);
-        if left > cut.saturating_add(HEADER) && !self.empty(pos.saturating_add(taken), end, cut) {
+        if left > cut.saturating_add(HEADER) && !self.empty(pos.saturating_add(taken), end, cut)? {
             self.account(Fit::Unknown, 0);
         }
+        Ok(())
     }
 
     /// Whether `pos..end` is a piece of at most `cut` bytes and then zeros.
-    fn empty(&mut self, pos: u64, end: u64, cut: u64) -> bool {
+    fn empty(&mut self, pos: u64, end: u64, cut: u64) -> Result<bool, Error> {
         let mut at = pos.saturating_add(cut).saturating_add(HEADER);
+        // The search has been here before.
+        self.told = None;
         while at < end {
+            self.tell(at, end)?;
             let window = self.reader.window(at);
             let len = to_u64(window.len()).min(end.saturating_sub(at));
             let zeros = to_u64(window.iter().take_while(|&&byte| byte == 0).count());
             self.reader.spend(zeros.max(1));
             if len == 0 || zeros < len {
-                return false;
+                return Ok(false);
             }
             at = at.saturating_add(len);
         }
-        true
+        Ok(true)
     }
 
     /// Notes when the sound found so far is ahead of the video, or behind
@@ -341,6 +346,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
     }
 
     fn push_video(&mut self, offset: u64, sample: &Sample) {
+        if std::mem::take(&mut self.out.cut) {
+            // The frame that was cut off is not the last one after all.
+            self.account(Fit::Unknown, 0);
+        }
         if self.sound > 0 {
             self.compare_clocks(0);
             if self.aac().is_some() {

@@ -87,8 +87,8 @@ pub enum Guess {
     /// Searching the reference itself does not find exactly what its index
     /// says, so a few samples may be missing or wrong here too.
     ReferenceUneven,
-    /// In the reference sound and picture do not start together. Here they
-    /// do, because the recording does not say when.
+    /// How far apart sound and picture start in the reference could not be
+    /// kept, because the recording does not say when they started.
     SoundStart,
     /// The recording's own index held details about its samples, such as
     /// which ones others depend on, that are not in the repaired file.
@@ -130,7 +130,7 @@ impl fmt::Display for Guess {
                 "the reference itself is not found again exactly, \
                  so a few samples may be missing or wrong"
             }
-            Self::SoundStart => "sound and picture start together; in the reference they do not",
+            Self::SoundStart => "sound and picture do not start as far apart as in the reference",
             Self::DetailsLeftOut => "some details about the samples are left out of the index",
             Self::LastSound => "the last moment of sound is known only by its place",
             Self::SoundNotChecked => "the sound could not be checked for damage",

@@ -73,9 +73,8 @@ impl Plan {
         };
         let rebuilt = Self::rebuild(broken, reference, &parts, limits, progress);
         let Some(start) = start else { return rebuilt };
-        let frames = |plan: &Self| plan.report.video.as_ref().map_or(0, |video| video.frames);
         match rebuilt {
-            Ok(plan) if frames(&plan) > frames(&start) => Ok(plan),
+            Ok(plan) if plan.is_worth_more_than(&start) => Ok(plan),
             Ok(_)
             | Err(
                 Error::UnusableReference(_)
@@ -86,6 +85,34 @@ impl Plan {
             ) => Ok(start),
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether this new index gives more than `start`, the part of the
+    /// recording that its own index fits.
+    fn is_worth_more_than(&self, start: &Self) -> bool {
+        let frames = |plan: &Self| plan.report.video.as_ref().map_or(0, |video| video.frames);
+        // How long there is something to see, and something to hear.
+        let worth = |plan: &Self| {
+            let video = plan.report.video.as_ref();
+            let sound = match plan.report.sound {
+                SoundReport::Found { duration_ms, .. } => duration_ms,
+                _ => 0,
+            };
+            sound.saturating_add(video.map_or(0, |video| video.duration_ms))
+        };
+        // The start has the times of the recording itself. A little more is
+        // no reason to give them up for a guess.
+        let guessed = self.report.guesses.iter().any(|guess| {
+            matches!(
+                guess,
+                Guess::AverageFrameRate
+                    | Guess::FrameRateFromSound
+                    | Guess::DisplayOrder
+                    | Guess::SoundStart
+            )
+        });
+        let least = if guessed { worth(start) / 10 } else { 0 };
+        frames(self) > frames(start) && worth(self) > worth(start).saturating_add(least)
     }
 
     /// Works out a new index with the help of `reference`.
@@ -123,6 +150,9 @@ impl Plan {
         );
         fail_on_read_error(&mut reader)?;
         let (walked, video) = walked?;
+        // Nothing can be read any more with one whose work is used up, and a
+        // recording that does not match uses up a lot.
+        let mut reader = Reader::bounded(broken);
         let matches = matches_reference(&learned, &walked, &video, &mut reader, parts);
         fail_on_read_error(&mut reader)?;
         matches?;
@@ -492,10 +522,14 @@ fn keep_index(
             format!("its index is whole, but {damaged} of its samples are damaged")
         } else if sound_guess == Some(Guess::SoundUnlikeAac) {
             "its index is whole, but most of its sound does not have the expected form".to_owned()
-        } else if video_unchecked {
-            "its index is whole, but its kind of video cannot be checked for damage".to_owned()
         } else {
-            return Err(Error::NothingToRepair);
+            let what = match (video_unchecked, sound_guess.is_some()) {
+                (true, true) => "video and sound",
+                (true, false) => "video",
+                (false, true) => "sound",
+                (false, false) => return Err(Error::NothingToRepair),
+            };
+            format!("its index is whole, but its {what} could not be checked for damage")
         };
         return Err(Error::Unsupported(why));
     }
@@ -712,6 +746,7 @@ fn build(
     // Sound first: its length may decide the frame rate.
     let mut sound = SoundReport::NotRecorded;
     let mut sound_track = None;
+    let mut late = None;
     match audio {
         Some(Err(reason)) => {
             sound = SoundReport::NotFound {
@@ -726,9 +761,7 @@ fn build(
         Some(Ok(audio)) => {
             let track = movie.tracks.get(audio.track).ok_or_else(lost)?;
             let video = movie.tracks.get(video_track).ok_or_else(lost)?;
-            if start_differs(video, track, movie.timescale) {
-                guesses.push(Guess::SoundStart);
-            }
+            late = Some(Late::learn(video, track, movie.timescale));
             let track = new_sound(track, &audio, sound_chunks, &mut walked, movie.timescale);
             sound = SoundReport::Found {
                 codec: track
@@ -774,25 +807,39 @@ fn build(
     track.edits = Vec::new();
     let had_delays = track.table.delays.is_some();
     let mut delays = None;
+    // How long after the start of the media the first frame is shown.
+    let mut held = 0u64;
     if video.order_known() {
         match display_delays(&walked.order, each) {
             Some((_, 0)) => {}
             Some((list, delay)) => {
                 delays = Some((0, list));
-                track.edits.push(Edit {
-                    duration: rescale(
-                        u64::from(frames).saturating_mul(u64::from(each)),
-                        track.timescale,
-                        movie.timescale,
-                    ),
-                    start: Some(u64::from(delay).saturating_mul(u64::from(each))),
-                    rate: NORMAL,
-                });
+                held = u64::from(delay).saturating_mul(u64::from(each));
             }
             None => guesses.push(Guess::DisplayOrder),
         }
     } else if had_delays {
         guesses.push(Guess::DisplayOrder);
+    }
+    // An edit list takes back the delay that reordering causes, except for
+    // what the reference leaves of it.
+    let kept = late
+        .as_ref()
+        .map_or(0, |late| late.kept(held, track.timescale));
+    if late.is_some_and(|late| late.differs(kept, track.timescale)) {
+        guesses.push(Guess::SoundStart);
+    }
+    if held > kept {
+        let length = u64::from(frames).saturating_mul(u64::from(each));
+        track.edits.push(Edit {
+            duration: rescale(
+                length.saturating_add(kept),
+                track.timescale,
+                movie.timescale,
+            ),
+            start: Some(held.saturating_sub(kept)),
+            rate: NORMAL,
+        });
     }
     if walked.sync.is_empty() {
         walked.sync.push(1);
@@ -864,37 +911,76 @@ fn build(
     finish(movie, head, report, false)
 }
 
-/// Whether sound and picture of the reference do not start together in the
-/// way the new file has it: the first frame with the first sound that the
-/// edit list does not leave out.
-fn start_differs(video: &Track, sound: &Track, movie_scale: u32) -> bool {
-    // Microseconds of nothing at the start, and where the media starts.
-    let start = |track: &Track| {
-        let mut empty = 0u64;
-        for edit in &track.edits {
-            match edit.start {
-                None => empty = empty.saturating_add(edit.duration),
-                Some(start) => {
-                    return (rescale(empty, movie_scale, 1_000_000), start);
+/// How much later than its first sound the first picture of the reference is
+/// shown.
+struct Late {
+    /// In the time scale of the video, and less than nothing when the sound
+    /// comes later. Frames that are left out at the start count too, since
+    /// they take the sound with them.
+    ticks: i64,
+    /// How much of it comes from reordering alone.
+    reordered: u64,
+    timescale: u32,
+    /// The edit lists do more than set the start.
+    cut: bool,
+}
+
+impl Late {
+    fn learn(video: &Track, sound: &Track, movie_scale: u32) -> Self {
+        // How much of nothing comes first, and where the media starts.
+        let start = |track: &Track| {
+            let mut empty = 0u64;
+            for edit in &track.edits {
+                match edit.start {
+                    None => empty = empty.saturating_add(edit.duration),
+                    Some(start) => return (empty, start),
                 }
             }
+            (empty, 0)
+        };
+        let (video_empty, video_start) = start(video);
+        let empty = |ticks: u64| signed(rescale(ticks, movie_scale, video.timescale));
+        // The silence at the start of the sound is kept as it is.
+        let apart = empty(video_empty).saturating_sub(empty(start(sound).0));
+        let shown = first_shown(&video.table).saturating_sub(signed(video_start));
+        let played = |track: &Track| track.edits.iter().filter(|e| e.start.is_some()).count();
+        Self {
+            ticks: apart.saturating_add(shown),
+            reordered: u64::try_from(shown).unwrap_or(0),
+            timescale: video.timescale,
+            cut: played(video) > 1 || played(sound) > 1,
         }
-        (rescale(empty, movie_scale, 1_000_000), 0)
-    };
-    let (video_empty, video_start) = start(video);
-    // Frames that are left out at the start take the sound with them.
-    let trimmed = video_start.saturating_sub(first_shown(&video.table));
-    let trimmed = rescale(trimmed, video.timescale, 1_000_000);
-    let sound_empty = start(sound).0;
-    let played = |track: &Track| track.edits.iter().filter(|e| e.start.is_some()).count();
-    // The movie's time scale is often no finer than a millisecond.
-    video_empty.abs_diff(sound_empty.saturating_add(trimmed)) > 2_000
-        || played(video) > 1
-        || played(sound) > 1
+    }
+
+    /// How much of `held`, the delay that reordering causes in the new
+    /// video, stays there so that it starts as late as the reference. Only
+    /// reordering is the same in every recording of a camera.
+    fn kept(&self, held: u64, timescale: u32) -> u64 {
+        let most = u64::try_from(self.ticks).unwrap_or(0).min(self.reordered);
+        rescale(most, self.timescale, timescale).min(held)
+    }
+
+    /// Whether the new video, which starts `kept` late, does not start as in
+    /// the reference.
+    fn differs(&self, kept: u64, timescale: u32) -> bool {
+        let wanted = rescale(self.ticks.unsigned_abs(), self.timescale, 1_000_000);
+        let kept = rescale(kept, timescale, 1_000_000);
+        let apart = if self.ticks < 0 {
+            wanted.saturating_add(kept)
+        } else {
+            wanted.abs_diff(kept)
+        };
+        // The movie's time scale is often no finer than a millisecond.
+        apart > 2_000 || self.cut
+    }
+}
+
+fn signed(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// When the first frame to be shown is shown, in the track's time scale.
-fn first_shown(table: &Table) -> u64 {
+fn first_shown(table: &Table) -> i64 {
     let Some((_, delays)) = &table.delays else {
         return 0;
     };
@@ -907,12 +993,13 @@ fn first_shown(table: &Table) -> u64 {
         all.take(few).collect()
     };
     let mut decoded = 0i64;
-    let mut first = i64::MAX;
+    let mut first = None;
     for (delay, time) in each(delays).into_iter().zip(each(&table.times)) {
-        first = first.min(decoded.saturating_add(i64::from(delay.cast_signed())));
+        let shown = decoded.saturating_add(i64::from(delay.cast_signed()));
+        first = Some(first.map_or(shown, |first: i64| first.min(shown)));
         decoded = decoded.saturating_add(i64::from(time));
     }
-    u64::try_from(first).unwrap_or(0)
+    first.unwrap_or(0)
 }
 
 /// The new sound track, modelled on the reference's.

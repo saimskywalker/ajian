@@ -97,6 +97,8 @@ pub struct Spec {
     pub frames: usize,
     /// Every second frame is a B-frame, stored after the frame it needs.
     pub b_frames: bool,
+    /// The late start that reordering causes is not taken back by an edit.
+    pub no_edits: bool,
     pub slices: u32,
     /// Parameter sets before every keyframe.
     pub sets_inside: bool,
@@ -138,6 +140,7 @@ pub const SPEC: Spec = Spec {
     height: 1088,
     frames: 60,
     b_frames: false,
+    no_edits: false,
     slices: 1,
     sets_inside: false,
     pps_id: 0,
@@ -614,7 +617,11 @@ pub fn make(spec: &Spec) -> Made {
         TIMESCALE,
         length,
         (spec.width, spec.height),
-        if spec.b_frames { TICKS } else { 0 },
+        if spec.b_frames && !spec.no_edits {
+            TICKS
+        } else {
+            0
+        },
         stbl(entry, &video, PER_CHUNK, times, &extra),
     );
     match spec.audio {
@@ -693,4 +700,14 @@ impl Made {
     pub fn headless(&self) -> Vec<u8> {
         self.cut(self.media.1 - self.media.0)
     }
+}
+
+/// Media in which a long frame seems to start at every sixth byte, so that a
+/// search uses up the work allowed.
+pub fn nested(len: usize) -> Vec<u8> {
+    let mut data = noise(len, 4);
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = [0, 0, 0x40, 0, 0x65, *byte | 1][i % 6];
+    }
+    data
 }
