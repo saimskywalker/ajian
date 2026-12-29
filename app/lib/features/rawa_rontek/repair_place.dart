@@ -24,13 +24,23 @@ bool isVideoFile(String path) {
   return lower.endsWith('.mp4') || lower.endsWith('.mov');
 }
 
-/// A path in [folder] for the repaired [video] that nothing has yet, named
+/// Whether something has the name [path], even a link that leads nowhere.
+Future<bool> nameTaken(String path) async {
+  try {
+    return await FileSystemEntity.type(path, followLinks: false) !=
+        FileSystemEntityType.notFound;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+/// A path in [folder] for the repaired [video] that is not [taken], named
 /// after it. The name only says where it comes from, not that it plays.
-String newVideoPath(
+Future<String> newVideoPath(
   String folder,
   String video, {
-  bool Function(String)? taken,
-}) {
+  Future<bool> Function(String path) taken = nameTaken,
+}) async {
   final name = _fileName(video);
   final dot = name.lastIndexOf('.');
   // Safe on every filesystem, never hidden, and short enough everywhere.
@@ -38,7 +48,10 @@ String newVideoPath(
     name
         .substring(0, dot)
         .replaceAll(
-          RegExp(r'[<>:"|?*\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e]'),
+          RegExp(
+            r'[<>:"|?*\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e'
+            r'\u2060-\u206f\ufeff]',
+          ),
           '_',
         )
         .replaceFirst(RegExp(r'^\.+'), '_')
@@ -51,22 +64,12 @@ String newVideoPath(
       : '$folder${windows ? r'\' : '/'}';
   String path(int number) =>
       '$start$stem-ajian${number == 1 ? '' : '-$number'}${name.substring(dot)}';
-  final isTaken = taken ?? _exists;
   var number = 1;
   // The engine refuses a name that is taken, so this may give up.
-  while (number < 1000 && isTaken(path(number))) {
+  while (number < 1000 && await taken(path(number))) {
     number++;
   }
   return path(number);
-}
-
-bool _exists(String path) {
-  try {
-    return FileSystemEntity.typeSync(path, followLinks: false) !=
-        FileSystemEntityType.notFound;
-  } on FileSystemException {
-    return false;
-  }
 }
 
 /// Whether [folder] is known to be on the drive that holds [video]. `false`

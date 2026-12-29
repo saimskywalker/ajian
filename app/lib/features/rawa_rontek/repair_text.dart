@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import '../../l10n/gen/app_localizations.dart';
 
 /// The engine's doubt about the new file, in words. One that is newer than
@@ -25,6 +27,12 @@ String guessText(AppLocalizations l, String guess) => switch (guess) {
   _ => l.rrGuessOther,
 };
 
+/// [text] speaks of a hidden file. Where the way to see one is known, says so.
+String withHiddenHint(AppLocalizations l, String text) =>
+    defaultTargetPlatform == TargetPlatform.macOS
+    ? '$text ${l.rrPartMac}'
+    : text;
+
 /// Why there is no new file, and what to do next.
 String failureText(AppLocalizations l, String? code) => switch (code) {
   'nothing_to_repair' => l.rrFailNothingToRepair,
@@ -34,15 +42,15 @@ String failureText(AppLocalizations l, String? code) => switch (code) {
   'no_video' => l.rrFailNoVideo,
   'unsupported' => l.rrFailUnsupported,
   'check_failed' => l.rrFailCheckFailed,
-  'cancelled' => l.rrFailCancelled,
+  'cancelled' => withHiddenHint(l, l.rrFailCancelled),
   'output_exists' => l.rrFailOutputExists,
-  'read' => l.rrFailRead,
+  'read' => withHiddenHint(l, l.rrFailRead),
   'write_full' => l.rrFailWriteFull,
   'write_too_large' => l.rrFailWriteTooLarge,
   'write_denied' => l.rrFailWriteDenied,
-  'write' => l.rrFailWrite,
-  'unanswered' => l.rrFailUnanswered,
-  _ => l.rrFailOther,
+  'write' => withHiddenHint(l, l.rrFailWrite),
+  'unanswered' => withHiddenHint(l, l.rrFailUnanswered),
+  _ => withHiddenHint(l, l.rrFailOther),
 };
 
 String failureTitle(AppLocalizations l, String? code) => switch (code) {

@@ -9,6 +9,7 @@ import '../../theme/tokens.dart';
 import '../../util/format.dart';
 import '../lebur_saketi/erase_controller.dart';
 import 'repair_controller.dart';
+import 'repair_text.dart';
 
 /// Keeps the app open while a repair runs, and asks whether to stop it. When
 /// the repair does not come to its stop, or the app lost sight of it, there is
@@ -97,7 +98,7 @@ class _RepairExitGuardState extends ConsumerState<RepairExitGuard> {
     final l = context.l10n;
     final leave = await _ask(
       title: l.rrLeaveTitle,
-      body: l.rrLeaveBody,
+      body: withHiddenHint(l, l.rrLeaveBody),
       yes: l.lsLeaveAnyway,
       no: l.lsLeaveWait,
     );

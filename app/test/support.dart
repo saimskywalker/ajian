@@ -81,6 +81,7 @@ Future<void> pumpApp(
           return used;
         }),
         pickersProvider.overrideWithValue(pickers ?? FakePickers()),
+        nameTakenProvider.overrideWithValue((_) async => false),
       ],
       child: const AjianApp(),
     ),

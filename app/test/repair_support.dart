@@ -130,6 +130,7 @@ Future<void> pumpRepair(
   Pickers? pickers,
   DriveService? drives,
   Eraser? eraser,
+  Future<bool> Function(String path)? taken,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -148,6 +149,7 @@ Future<void> pumpRepair(
         driveServiceProvider.overrideWithValue(drives ?? FakeDrives()),
         repairerProvider.overrideWithValue(repairer),
         eraserProvider.overrideWithValue(eraser),
+        nameTakenProvider.overrideWithValue(taken ?? (_) async => false),
         pickersProvider.overrideWithValue(
           pickers ?? RepairPickers(videos: ['/t/in/broken.mp4']),
         ),

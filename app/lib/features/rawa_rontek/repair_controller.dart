@@ -18,6 +18,11 @@ final repairerProvider = Provider<Repairer?>((ref) {
   return bridge == null ? null : RustRepairer(bridge: bridge);
 });
 
+/// Asks whether a name is taken, so that tests need no disk.
+final nameTakenProvider = Provider<Future<bool> Function(String path)>(
+  (ref) => nameTaken,
+);
+
 /// What the screen shows. [prepare] is the form: the broken video, a healthy
 /// one, and where the new file goes.
 enum RepairStep { choose, prepare, running, done, failed }
@@ -45,7 +50,7 @@ class RepairFlow {
   /// A healthy video of the same camera.
   final String? reference;
 
-  /// Where the new file goes, and its whole path.
+  /// Where the new file goes, and its whole path, once a free name is found.
   final String? folder;
   final String? output;
   final int? job;
@@ -70,6 +75,9 @@ class RepairController extends Notifier<RepairFlow> {
   Timer? _timer;
   int _misses = 0;
   int _stopping = 0;
+
+  /// Counts the searches for a free name. Only the last one matters.
+  int _search = 0;
 
   /// The last repair the app lost sight of. Never cleared: nothing tells when
   /// it ended.
@@ -136,7 +144,7 @@ class RepairController extends Notifier<RepairFlow> {
 
   /// The healthy video, or none. Also from a repair that ended: everything
   /// else stays chosen.
-  void chooseReference(String? path) {
+  Future<void> chooseReference(String? path) {
     final notice = path == null
         ? null
         : !isVideoFile(path)
@@ -144,20 +152,25 @@ class RepairController extends Notifier<RepairFlow> {
         : path == state.video
         ? RepairNotice.sameFile
         : null;
-    _prepare(
+    return _prepare(
       reference: notice == null ? path : state.reference,
       folder: state.folder,
       notice: notice,
     );
   }
 
-  void chooseFolder(String folder) =>
+  Future<void> chooseFolder(String folder) =>
       _prepare(reference: state.reference, folder: folder);
 
   /// Back to the form after a repair that ended, with the same choices.
-  void again() => _prepare(reference: state.reference, folder: state.folder);
+  Future<void> again() =>
+      _prepare(reference: state.reference, folder: state.folder);
 
-  void _prepare({String? reference, String? folder, RepairNotice? notice}) {
+  Future<void> _prepare({
+    String? reference,
+    String? folder,
+    RepairNotice? notice,
+  }) async {
     final video = state.video;
     if (state.step == RepairStep.running || video == null) return;
     _drop();
@@ -166,9 +179,27 @@ class RepairController extends Notifier<RepairFlow> {
       video: video,
       reference: reference,
       folder: folder,
-      // Anew each time: the last one may be taken by now.
-      output: folder == null ? null : newVideoPath(folder, video),
       notice: notice,
+    );
+    final search = ++_search;
+    if (folder == null) return;
+    // Anew each time: the last name may be taken by now. A slow drive holds
+    // up nothing else.
+    final output = await newVideoPath(
+      folder,
+      video,
+      taken: ref.read(nameTakenProvider),
+    );
+    if (!ref.mounted || search != _search || state.step != RepairStep.prepare) {
+      return;
+    }
+    state = RepairFlow(
+      step: RepairStep.prepare,
+      video: video,
+      reference: reference,
+      folder: folder,
+      output: output,
+      notice: state.notice,
     );
   }
 
@@ -176,6 +207,7 @@ class RepairController extends Notifier<RepairFlow> {
   void reset() {
     if (state.step == RepairStep.running) return;
     _drop();
+    _search++;
     state = const RepairFlow();
   }
 

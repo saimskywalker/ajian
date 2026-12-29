@@ -66,12 +66,17 @@ class RepairDone extends ConsumerWidget {
       padding: const EdgeInsets.only(bottom: 6),
       child: Text(line, style: text),
     );
-    // Only a recording whose own index fits a part of it can hold more.
+    // An index that fits only the start is always cut before a damaged place.
+    // One that fits to the end can look the same, so the text says "may".
     final mayHoldMore =
         !report.rebuilt &&
         flow.reference == null &&
+        report.lastFrameCut &&
         report.damagedPlaces > 0 &&
         report.usedBytes < report.mediaBytes;
+    final anotherMayHelp = report.guesses.any(
+      const {'reference_not_used', 'rebuild_gives_little'}.contains,
+    );
     // Two that are newer than this version read the same.
     final doubts = {for (final guess in report.guesses) guessText(l, guess)};
     return ErasePage(
@@ -112,7 +117,7 @@ class RepairDone extends ConsumerWidget {
                 onPressed: () => ref.read(pickersProvider).reveal(flow.folder!),
                 child: Text(l.openFolder),
               ),
-              if (mayHoldMore)
+              if (mayHoldMore || anotherMayHelp)
                 OutlinedButton(
                   onPressed: () => pickReference(ref),
                   child: Text(l.rrChooseReference),

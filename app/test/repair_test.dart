@@ -1,5 +1,6 @@
 // Rawa Rontek on a repairer that touches nothing: what each step shows, that
 // every word of the engine arrives, and that no repair gets lost.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
@@ -273,9 +274,8 @@ void main() {
         );
         expect(find.text(l.rrAgain), shows(way != _Way.end), reason: code);
         expect(find.text(l.rrAnother), findsOneWidget);
-        control
-          ..again()
-          ..start();
+        await control.again();
+        control.start();
         await settle(tester);
         expect(flowOf(tester).step, RepairStep.running);
       }
@@ -342,6 +342,7 @@ void main() {
       mediaBytes: 200,
       usedBytes: 50,
       damagedPlaces: 1,
+      lastFrameCut: true,
       outputBytes: 60,
     );
     repairer.finish(start);
@@ -355,6 +356,118 @@ void main() {
     await nextPoll(tester);
     expect(find.text(id.rrDone), findsOneWidget);
     expect(find.text(id.rrTryReference), findsNothing);
+  });
+
+  testWidgets('a healthy video is offered only where one can help', (
+    tester,
+  ) async {
+    final repairer = FakeRepairer();
+    final pickers = RepairPickers(videos: ['/t/a.mp4', '/t/good.mp4']);
+    await pumpRepair(tester, repairer, pickers: pickers);
+    await _start(tester, id);
+    final control = containerOf(tester).read(repairProvider.notifier);
+    repairer.fail('reference_needed');
+    await nextPoll(tester);
+    await control.chooseReference('/t/good.mp4');
+    control.start();
+    for (final (guess, offered) in [
+      ('reference_not_used', true),
+      ('rebuild_gives_little', true),
+      ('sound_not_checked', false),
+    ]) {
+      repairer.finish(
+        RepairReport(
+          rebuilt: false,
+          mediaBytes: 200,
+          usedBytes: 50,
+          damagedPlaces: 1,
+          lastFrameCut: true,
+          outputBytes: 60,
+          guesses: [guess],
+        ),
+      );
+      await nextPoll(tester);
+      expect(
+        find.text(id.rrChooseReference),
+        offered ? findsOneWidget : findsNothing,
+        reason: guess,
+      );
+      await control.again();
+      control.start();
+    }
+    // The recording's own index fits to the end: nobody looks at another.
+    repairer.fail('cancelled');
+    await nextPoll(tester);
+    await control.chooseReference(null);
+    control.start();
+    repairer.finish(
+      const RepairReport(
+        rebuilt: false,
+        mediaBytes: 200,
+        usedBytes: 50,
+        damagedPlaces: 1,
+        outputBytes: 60,
+      ),
+    );
+    await nextPoll(tester);
+    expect(find.text(id.rrDone), findsOneWidget);
+    expect(find.text(id.rrTryReference), findsNothing);
+    expect(find.text(id.rrChooseReference), findsNothing);
+  });
+
+  testWidgets('on a Mac the texts say how to see a hidden file', (
+    tester,
+  ) async {
+    final repairer = FakeRepairer();
+    await pumpRepair(tester, repairer);
+    await _start(tester, id);
+    final control = containerOf(tester).read(repairProvider.notifier);
+    for (final code in _failures(id).keys) {
+      repairer.fail(code);
+      await nextPoll(tester);
+      final hidden = find.textContaining('.part').evaluate().isNotEmpty;
+      expect(
+        find.textContaining(id.rrPartMac),
+        hidden ? findsOneWidget : findsNothing,
+        reason: code,
+      );
+      await control.again();
+      control.start();
+    }
+    repairer.fail('write');
+    await nextPoll(tester);
+    expect(find.textContaining(id.rrPartMac), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('a slow search for a name holds up nothing', (tester) async {
+    final repairer = FakeRepairer();
+    final answers = <String, Completer<bool>>{};
+    final pickers = RepairPickers(videos: ['/t/a.mp4'], folder: '/slow');
+    await pumpRepair(
+      tester,
+      repairer,
+      pickers: pickers,
+      taken: (path) => (answers[path] = Completer()).future,
+    );
+    await press(tester, id.rrChoose);
+    await press(tester, id.rrChoosePlace);
+    final start = find.widgetWithText(FilledButton, id.rrStart);
+    expect(tester.widget<FilledButton>(start).onPressed, isNull);
+    pickers.folder = '/fast';
+    await press(tester, id.rrChoosePlace);
+    answers['/fast/a-ajian.mp4']!.complete(true);
+    await settle(tester);
+    answers['/fast/a-ajian-2.mp4']!.complete(false);
+    await settle(tester);
+    expect(find.text('/fast/a-ajian-2.mp4'), findsOneWidget);
+    // The answer about the folder before comes too late.
+    answers['/slow/a-ajian.mp4']!.complete(false);
+    await settle(tester);
+    expect(find.text('/fast/a-ajian-2.mp4'), findsOneWidget);
+    await press(tester, id.rrStart);
+    expect(repairer.started.single.output, '/fast/a-ajian-2.mp4');
+    repairer.finish();
+    await nextPoll(tester);
   });
 
   testWidgets('no damage is only said when it was looked for', (tester) async {
@@ -386,9 +499,8 @@ void main() {
       );
       expect(find.text(id.rrShare('100 B', '100 B', '100%')), findsOneWidget);
       expect(find.text(id.rrShareRest), findsNothing);
-      control
-        ..again()
-        ..start();
+      await control.again();
+      control.start();
     }
     repairer.finish();
     await nextPoll(tester);
@@ -552,9 +664,9 @@ void main() {
     expect(eraser.stops, 0);
 
     // The other way round: once the erase is over, the repair asks.
-    containerOf(tester).read(repairProvider.notifier)
-      ..again()
-      ..start();
+    final control = containerOf(tester).read(repairProvider.notifier);
+    await control.again();
+    control.start();
     eraser.fail(const EraseFailure('erasing'));
     await nextPoll(tester);
     expect(await _close(tester), AppExitResponse.cancel);
@@ -699,19 +811,31 @@ void main() {
     expect(find.text(id.rrWatch), findsOneWidget);
   });
 
-  test('the new file gets a name that nothing has', () {
-    String path(String folder, String video, [Set<String> taken = const {}]) =>
-        newVideoPath(folder, video, taken: taken.contains);
-    expect(path('/o', '/i/DJI 1.MP4'), '/o/DJI 1-ajian.MP4');
-    expect(path('/', '/i/a.b.mov'), '/a.b-ajian.mov');
+  test('the new file gets a name that nothing has', () async {
+    Future<String> path(
+      String folder,
+      String video, [
+      Set<String> taken = const {},
+    ]) => newVideoPath(
+      folder,
+      video,
+      taken: (path) async => taken.contains(path),
+    );
+    expect(await path('/o', '/i/DJI 1.MP4'), '/o/DJI 1-ajian.MP4');
+    expect(await path('/', '/i/a.b.mov'), '/a.b-ajian.mov');
     expect(
-      path('/o', '/i/a.mp4', {'/o/a-ajian.mp4', '/o/a-ajian-2.mp4'}),
+      await path('/o', '/i/a.mp4', {'/o/a-ajian.mp4', '/o/a-ajian-2.mp4'}),
       '/o/a-ajian-3.mp4',
     );
-    expect(path(r'D:\', r'E:\x\a.mp4'), r'D:\a-ajian.mp4');
-    expect(path(r'D:\y', r'E:\x\a.mp4'), r'D:\y\a-ajian.mp4');
-    expect(path('/o', '/i/..a:\n\u202eb.mp4'), '/o/_a___b-ajian.mp4');
-    expect(path('/o', '/i/${'é' * 200}.mp4'), '/o/${'é' * 50}-ajian.mp4');
+    expect(await path(r'D:\', r'E:\x\a.mp4'), r'D:\a-ajian.mp4');
+    expect(await path(r'D:\y', r'E:\x\a.mp4'), r'D:\y\a-ajian.mp4');
+    expect(await path('/o', '/i/..a:\n\u202eb.mp4'), '/o/_a___b-ajian.mp4');
+    expect(await path('/o', '/i/${'é' * 200}.mp4'), '/o/${'é' * 50}-ajian.mp4');
+
+    // Nothing that turns or hides the text of the name.
+    for (final c in ['\u061c', '\u2060', '\u2066', '\u2069', '\ufeff']) {
+      expect(await path('/o', '/i/a${c}b.mp4'), '/o/a_b-ajian.mp4');
+    }
 
     // Against real files: also a link that leads nowhere has its name.
     final folder = Directory.systemTemp.createTempSync('ajian-place-');
@@ -719,7 +843,7 @@ void main() {
     File('${folder.path}/a-ajian.mp4').createSync();
     Link('${folder.path}/a-ajian-2.mp4').createSync('${folder.path}/gone');
     expect(
-      newVideoPath(folder.path, '/i/a.mp4'),
+      await newVideoPath(folder.path, '/i/a.mp4'),
       '${folder.path}/a-ajian-3.mp4',
     );
   }, testOn: '!windows');
