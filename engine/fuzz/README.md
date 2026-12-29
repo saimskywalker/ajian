@@ -13,6 +13,7 @@ nightly, and `cargo clippy --workspace` and `cargo test --workspace` in
 | `io_sources` | `Window` and `Cached` over a `MemSource` return the same bytes as a slice of the data, for any window, block size, cache capacity, offset and length. |
 | `partitions` | `partitions` never panics on arbitrary MBR and GPT data (with the GPT checksums repaired, so the entry array is reached), and every partition it reports lies inside the source. |
 | `rebuild_mp4` | `rebuild_mp4` never panics on arbitrary data with up to four files starting in it, and every file it puts back lies in the free space it was given, has exactly the length it reports and shares no cluster with another. |
+| `repair_mp4` | Repairing never panics on a recording and a reference with arbitrary damage or made of arbitrary bytes, and every file it writes passes its own check, measures as whole and uses no more media than the input has. |
 
 ## Running a target
 

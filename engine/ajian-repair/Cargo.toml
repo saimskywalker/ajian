@@ -1,0 +1,15 @@
+[package]
+name = "ajian-repair"
+description = "Rawa Rontek: give MP4 and QuickTime recordings that were cut off a new index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ajian-formats = { path = "../ajian-formats" }
+ajian-io = { path = "../ajian-io" }
+
+[lints]
+workspace = true

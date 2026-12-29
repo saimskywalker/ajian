@@ -12,6 +12,7 @@ members = [
     "ajian-model",
     "ajian-part",
     "ajian-rebuild",
+    "ajian-repair",
     "ajian-session",
 ]
 # The fuzz targets need nightly and libFuzzer; they are a workspace of their own.

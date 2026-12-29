@@ -28,6 +28,7 @@ dependencies = [
  "ajian-model",
  "ajian-part",
  "ajian-rebuild",
+ "ajian-repair",
  "arbitrary",
  "libfuzzer-sys",
 ]
@@ -54,6 +55,14 @@ version = "0.0.0"
 dependencies = [
  "ajian-io",
  "ajian-model",
+]
+
+[[package]]
+name = "ajian-repair"
+version = "0.0.0"
+dependencies = [
+ "ajian-formats",
+ "ajian-io",
 ]
 
 [[package]]
