@@ -967,6 +967,100 @@ fn a_session_of_version_1_opens_with_everything_it_held() {
     assert_eq!(session.item(id).unwrap().unwrap().item, new);
 }
 
+/// Sets when the file was last changed.
+fn change_at(path: &Path, seconds: u64) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let at = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    file.set_modified(at).unwrap();
+}
+
+#[test]
+fn migrating_keeps_when_the_scan_ended() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    drop(session);
+    back_to_version_1(&dir.file());
+    change_at(&dir.file(), 1_600_000_000);
+
+    let session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+    drop(session);
+    // The file itself has changed by now, so the answer is a stored one.
+    change_at(&dir.file(), 1_700_000_000);
+    let mut session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+    // Reading, and noting how a file is, does not move it.
+    session.set_health(ItemId(1), Health::Intact).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+
+    // A scan that goes on has not ended until it says so again.
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    assert_eq!(session.ended().unwrap(), None);
+    session.set_ended(1_650_000_000).unwrap();
+    session.set_ended(1_650_000_001).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_650_000_001));
+}
+
+#[test]
+fn a_version_1_file_that_cannot_be_written_can_still_be_read() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    let id = session.add_items(std::slice::from_ref(&photo)).unwrap()[0];
+    drop(session);
+    back_to_version_1(&dir.file());
+    let writable = std::fs::metadata(dir.file()).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(dir.file(), locked).unwrap();
+
+    let mut session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.source().unwrap(), info());
+    assert_eq!(session.ended().unwrap(), None);
+    assert_eq!(session.item(id).unwrap().unwrap().item, photo);
+    let page = session
+        .page(&Filter::default(), Sort::ModifiedDesc, 0, 10)
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].item, photo);
+    assert!(session.add_items(std::slice::from_ref(&photo)).is_err());
+    drop(session);
+
+    // Once it can be written it is brought up to date like any other. SQLite
+    // gives the files it keeps next to it the same permissions.
+    for entry in std::fs::read_dir(&dir.0).unwrap() {
+        std::fs::set_permissions(entry.unwrap().path(), writable.clone()).unwrap();
+    }
+    let mut session = Session::open(&dir.file()).unwrap();
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+}
+
+#[test]
+fn code_inside_a_session_file_does_not_run() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    drop(session);
+    tamper(
+        &dir.file(),
+        "CREATE TRIGGER t AFTER INSERT ON items BEGIN DELETE FROM items; END",
+    );
+    let mut session = Session::open(&dir.file()).unwrap();
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    assert_eq!(session.count(&Filter::default()).unwrap(), 2);
+    drop(session);
+
+    tamper(
+        &dir.file(),
+        "ALTER TABLE items RENAME TO hidden; CREATE VIEW items AS SELECT * FROM hidden",
+    );
+    let session = Session::open(&dir.file()).unwrap();
+    assert!(session.count(&Filter::default()).is_err());
+}
+
 #[test]
 fn files_that_are_not_sessions_are_refused() {
     let dir = TempDir::new();

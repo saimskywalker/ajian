@@ -359,6 +359,9 @@ fn scans_pages_previews_and_restores_an_image_file() {
     assert_eq!(info["name"], "card.img");
     assert_eq!(info["size"], fixture.image.len());
     assert_eq!(info["image"], image.to_str().unwrap());
+    // The session says itself when the scan ended.
+    let (started, ended) = (info["started"].as_i64(), info["ended"].as_i64());
+    assert!(started.unwrap() <= ended.unwrap(), "{info}");
 
     // Every item, by folder and name: the root first, the carved one, which
     // has neither, last.

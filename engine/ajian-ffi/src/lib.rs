@@ -326,6 +326,7 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
         size: source.size,
         image: source.identifier,
         started: source.started,
+        ended: session.ended().map_err(text)?,
         items: totals.all.count,
         found: kind_counts(&totals),
         finished: session

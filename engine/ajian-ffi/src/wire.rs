@@ -349,6 +349,8 @@ pub(crate) struct SessionInfo {
     /// time.
     pub(crate) device_open: Option<bool>,
     pub(crate) started: i64,
+    /// When the scan ended, or `None` when the session does not say.
+    pub(crate) ended: Option<i64>,
     pub(crate) items: u64,
     pub(crate) found: KindCounts,
     /// Whether the scan ran to its end.

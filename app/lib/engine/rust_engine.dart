@@ -178,6 +178,9 @@ class RustEngine implements Engine {
           await bridge.call({'method': 'session_info', 'session': file.path}),
         );
         final started = _time(info['started']) ?? _clock();
+        // A session that does not say when its scan ended was last changed
+        // by it. Local time, like the time of a file.
+        final ended = _time(info['ended'])?.toLocal();
         final finished = info['finished'] == true;
         final unsearched = _int(info['unsearched']);
         final device = info['device'];
@@ -211,7 +214,7 @@ class RustEngine implements Engine {
                   unreadableBytes: _int(info['unreadable']),
                 ),
               )
-              ..finishedAt = file.lastModifiedSync()
+              ..finishedAt = ended ?? file.lastModifiedSync()
               // Unknown (`null`) is asked again when it matters.
               ..driveOpen = device is String && info['device_open'] != false;
       } on Object catch (error) {
