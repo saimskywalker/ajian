@@ -25,16 +25,26 @@ class DetailRows extends ConsumerWidget {
     String from(Provenance p) =>
         provenanceText(l, p, kind: item.kind, source: source);
     String when(DateTime t) => fmt.dateTime(t).replaceFirst(',', '');
+    String fromClock(Sourced<DateTime> time) =>
+        timeSource(l, time, kind: item.kind, source: source);
 
+    final name = item.name;
     final folder = item.folder;
     final taken = detail.takenAt;
     final modified = item.modified;
+    final created = detail.createdAt;
     final device = detail.device;
     final deleted = detail.deletedAt;
     final width = detail.width;
     final height = detail.height;
     return Column(
       children: [
+        if (name != null)
+          _DetailRow(
+            label: l.rowName,
+            value: name.value,
+            source: from(name.from),
+          ),
         _DetailRow(
           label: l.rowFolder,
           value: folder?.value ?? l.withoutFolder,
@@ -43,15 +53,21 @@ class DetailRows extends ConsumerWidget {
         ),
         if (taken != null)
           _DetailRow(
-            label: item.kind == Kind.video ? l.rowRecorded : l.rowTaken,
+            label: item.kind == Kind.photo ? l.rowTaken : l.rowRecorded,
             value: when(taken.value),
-            source: from(taken.from),
+            source: fromClock(taken),
           )
         else if (modified != null)
           _DetailRow(
             label: l.rowModified,
             value: when(modified.value),
-            source: from(modified.from),
+            source: fromClock(modified),
+          ),
+        if (created != null)
+          _DetailRow(
+            label: l.rowCreated,
+            value: when(created.value),
+            source: fromClock(created),
           ),
         if (device != null)
           _DetailRow(
@@ -116,26 +132,17 @@ class _DetailRow extends StatelessWidget {
         children: [
           Text(label, style: AjianText.small.copyWith(fontSize: 12)),
           const SizedBox(height: 2),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: Text(
-                  value,
-                  style: mono
-                      ? AjianText.mono.copyWith(fontWeight: FontWeight.w500)
-                      : const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                ),
-              ),
-              if (source != null) ...[
-                const SizedBox(width: 8),
-                Text(source!, style: AjianText.small.copyWith(fontSize: 11.5)),
-              ],
-            ],
+          Text(
+            value,
+            style: mono
+                ? AjianText.mono.copyWith(fontWeight: FontWeight.w500)
+                : const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
           ),
+          // On a line of its own, so that it never squeezes the value.
+          if (source != null) ...[
+            const SizedBox(height: 2),
+            Text(source!, style: AjianText.small.copyWith(fontSize: 11.5)),
+          ],
         ],
       ),
     ),

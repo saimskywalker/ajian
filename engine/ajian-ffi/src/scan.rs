@@ -778,6 +778,7 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
     if finished {
         session.checkpoint(FINISHED_STAGE, 1).map_err(text)?;
     }
+    session.set_ended(now()).map_err(text)?;
     Ok(finished)
 }
 

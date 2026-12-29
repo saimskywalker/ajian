@@ -9,11 +9,11 @@
 )]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use ajian_core::restore::{Volume, dest_holds_source, restore, restore_on};
-use ajian_core::{Error, Flow, ScanOptions, scan};
+use ajian_core::restore::{Volume, dest_holds_source, restore, restore_into, restore_on};
+use ajian_core::{Error, Flow, Namer, ScanOptions, scan};
 use ajian_io::{MemSource, ReadAt};
 use ajian_model::{Extent, FoundItem, Origin, Provenance, Sourced, State};
 
@@ -62,6 +62,19 @@ fn a_file_on_another_volume_than_the_checked_one_is_not_written() {
         let other = Volume::of(std::path::Path::new("/dev")).unwrap();
         let error = restore_on(Some(&other), &source, &found, &dest).unwrap_err();
         assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
+        // The same when the name is chosen on the way.
+        let mut namer = Namer::new();
+        let folder = dir.0.join("named");
+        let (_, outcome) = restore_into(
+            Some(&other),
+            &source,
+            &found,
+            &folder,
+            &mut namer,
+            &mut |_| {},
+        );
+        assert!(matches!(outcome, Err(Error::OtherVolume { .. })));
+        assert!(!folder.exists());
         // Not even a folder is made there.
         assert!(!dir.0.join("new").exists());
         // Nor does a link lead out of the folder.
@@ -121,6 +134,66 @@ fn never_overwrites() {
 
     assert!(matches!(error, Error::Write { .. }));
     assert_eq!(fs::read(&dest).unwrap(), b"mine");
+}
+
+#[test]
+fn a_name_the_destination_has_already_gets_the_next_number() {
+    let dir = TempDir::new("taken");
+    let source = MemSource::new(pattern(4096));
+    let mut namer = Namer::new();
+    let mut save = |name: &str| {
+        let mut found = item(10, vec![Extent::new(0, 10)]);
+        found.name = Some(Sourced::new(name.to_owned(), Provenance::Filesystem));
+        let (path, outcome) = restore_into(None, &source, &found, &dir.0, &mut namer, &mut |_| {});
+        (path.strip_prefix(&dir.0).unwrap().to_owned(), outcome)
+    };
+
+    fs::write(dir.0.join("a.bin"), b"mine").unwrap();
+    fs::write(dir.0.join("a (2).bin"), b"mine too").unwrap();
+    let (path, outcome) = save("a.bin");
+    assert_eq!(
+        (path.as_path(), outcome.unwrap()),
+        (Path::new("a (3).bin"), 10)
+    );
+    assert_eq!(fs::read(dir.0.join("a.bin")).unwrap(), b"mine");
+    assert_eq!(fs::read(dir.0.join("a (2).bin")).unwrap(), b"mine too");
+
+    // Two spellings of one name. macOS sees one, other systems see two.
+    let (_, first) = save("caf\u{e9}.bin");
+    let (_, second) = save("cafe\u{301}.bin");
+    assert_eq!((first.unwrap(), second.unwrap()), (10, 10));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 5);
+
+    // A file where a folder should be is no reason to try other names.
+    let mut found = item(10, vec![Extent::new(0, 10)]);
+    found.folder = Some(Sourced::new("a.bin".to_owned(), Provenance::Filesystem));
+    let mut tries = 0;
+    let mut naming = |_: &Path| tries += 1;
+    let (_, outcome) = restore_into(None, &source, &found, &dir.0, &mut namer, &mut naming);
+    assert!(outcome.is_err());
+    assert_eq!(tries, 1);
+}
+
+#[test]
+fn a_file_is_not_offered_names_for_ever() {
+    let dir = TempDir::new("all-taken");
+    let source = MemSource::new(pattern(4096));
+    let mut found = item(10, vec![Extent::new(0, 10)]);
+    found.name = Some(Sourced::new("a".to_owned(), Provenance::Filesystem));
+    fs::write(dir.0.join("a"), b"").unwrap();
+    for number in 2..=1100 {
+        fs::write(dir.0.join(format!("a ({number})")), b"").unwrap();
+    }
+    let (path, outcome) = restore_into(
+        None,
+        &source,
+        &found,
+        &dir.0,
+        &mut Namer::new(),
+        &mut |_| {},
+    );
+    assert!(matches!(outcome, Err(Error::Write { .. })));
+    assert_eq!(path, dir.0.join("a (1000)"));
 }
 
 #[test]

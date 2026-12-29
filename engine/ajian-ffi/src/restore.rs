@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use ajian_core::Namer;
-use ajian_core::restore::{Volume, dest_holds_source, restore_on};
+use ajian_core::restore::{Volume, dest_holds_source, restore_into};
 use ajian_io::ReadAt;
 use ajian_session::{ItemId, Session};
 use serde::Serialize;
@@ -269,12 +269,13 @@ fn run(
             job.record(item.size, failed(DISCONNECTED.to_owned(), true), None);
             continue;
         }
-        let relative = namer.path_for(&item);
-        let path = target.join(&relative);
-        lock(&job.state).current = Some(relative.to_string_lossy().into_owned());
-        // `restore` never overwrites, and reads the file back to compare it
-        // with the source before it reports success.
-        match restore_on(volume, source, &item, &path) {
+        let mut naming = |relative: &Path| {
+            lock(&job.state).current = Some(relative.to_string_lossy().into_owned());
+        };
+        // This never overwrites, and reads the file back to compare it with
+        // the source before it reports success.
+        let (path, outcome) = restore_into(volume, source, &item, target, &mut namer, &mut naming);
+        match outcome {
             Ok(bytes) => job.record(
                 item.size,
                 FileResult {

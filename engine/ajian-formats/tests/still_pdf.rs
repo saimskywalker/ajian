@@ -11,7 +11,7 @@
 
 mod still_util;
 
-use ajian_formats::Measure;
+use ajian_formats::{Measure, Stamp};
 use still_util::{assert_exact, measure, metadata, random};
 
 /// Builds a PDF section by section and keeps track of object offsets.
@@ -329,6 +329,29 @@ fn with_info(info: &[u8], trailer: &str) -> Vec<u8> {
 }
 
 #[test]
+fn dates_come_with_the_offset_they_record() {
+    let read = |info: &[u8]| metadata("pdf", &with_info(info, " /Info 15 0 R"));
+    let meta = read(b"<< /CreationDate (D:20240817140322+07'00') /ModDate (D:20240818090000Z) >>");
+    let clock = |stamp: Option<Stamp>| stamp.map(|s| (s.civil(), s.offset));
+    assert_eq!(
+        clock(meta.created),
+        Some(([2024, 8, 17, 14, 3, 22], Some(420)))
+    );
+    assert_eq!(
+        clock(meta.modified),
+        Some(([2024, 8, 18, 9, 0, 0], Some(0)))
+    );
+    assert_eq!(
+        read(b"<< /CreationDate (D:19040101000000Z) >>").created,
+        None
+    );
+    let day = read(b"<< /CreationDate (D:20240817) >>").created.unwrap();
+    assert!(day.day_only);
+    assert_eq!(day.civil(), [2024, 8, 17, 0, 0, 0]);
+    assert_eq!(read(b"<< /CreationDate (yesterday) >>").created, None);
+}
+
+#[test]
 fn metadata_is_best_effort() {
     let title = |info: &[u8], trailer: &str| metadata("pdf", &with_info(info, trailer)).title;
     assert_eq!(
@@ -341,8 +364,9 @@ fn metadata_is_best_effort() {
     );
     let utf16 = b"<< /Title (\xFE\xFF\0S\0e\0n\0j\0a) >>";
     assert_eq!(title(utf16, " /Info 15 0 R").as_deref(), Some("Senja"));
-    // Hex strings, references, encrypted files, a missing or dangling Info.
-    assert_eq!(title(b"<< /Title <5269676874> >>", " /Info 15 0 R"), None);
+    let hex = b"<< /Title <FEFF00530065006E006A0061> >>";
+    assert_eq!(title(hex, " /Info 15 0 R").as_deref(), Some("Senja"));
+    // References, encrypted files, a missing or dangling Info.
     assert_eq!(title(b"<< /Title 5 0 R >>", " /Info 15 0 R"), None);
     assert_eq!(
         title(b"<< /Title (Right) >>", " /Info 15 0 R /Encrypt 1 0 R"),

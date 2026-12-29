@@ -96,7 +96,8 @@ pub enum State {
 /// One file that a scan found.
 ///
 /// Times are seconds since 1970-01-01 UTC. Filesystems that store local time
-/// without a zone (FAT) are read as if that time were UTC.
+/// without a zone (FAT) are read as if that time were UTC, and so are the
+/// dates inside files: they are what the camera's clock showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundItem {
     /// The file's name without its folder.
@@ -114,10 +115,17 @@ pub struct FoundItem {
     pub extents_certain: bool,
     /// Last modification time.
     pub modified: Option<Sourced<i64>>,
+    /// How many minutes the clock of `modified` was ahead of UTC, when the
+    /// file itself records that.
+    pub modified_offset: Option<i16>,
     /// Creation time.
     pub created: Option<Sourced<i64>>,
+    /// The same as `modified_offset`, for `created`.
+    pub created_offset: Option<i16>,
     /// When it was deleted, where the filesystem records that.
     pub deleted_at: Option<Sourced<i64>>,
+    /// The camera or phone that made it.
+    pub device: Option<Sourced<String>>,
     /// Whether the filesystem still lists it.
     pub state: State,
     /// How it was found.
@@ -139,8 +147,11 @@ impl FoundItem {
             extents,
             extents_certain: true,
             modified: None,
+            modified_offset: None,
             created: None,
+            created_offset: None,
             deleted_at: None,
+            device: None,
             state,
             origin,
             kind: Kind::Other,

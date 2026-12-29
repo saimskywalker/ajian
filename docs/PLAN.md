@@ -58,9 +58,11 @@ from. Internal SSDs and snapshots come after version 1.
 - [ ] `ajian-verify`: health levels (structure, sample, full), badges with
       coverage, wrong-fragment detection (block discontinuities in JPEG,
       decode errors and frame counts in video), thumbnails.
-- [ ] Metadata from inside files: EXIF, MP4/MOV headers and device tags,
-      Office `core.xml`, PDF info; names derived from them; provenance on
-      every name, path and date.
+- [x] Metadata from inside files the deep scan finds: EXIF in JPEG, MP4/MOV
+      headers and device tags, PDF info; names derived from them; provenance
+      on every name and date.
+- [ ] The same for Office `core.xml` and for HEIC, and next to the
+      filesystem's dates for files that still have a name.
 - [ ] Embedded thumbnails attached to their parent; duplicates grouped by
       hash.
 - [ ] Orphan directory data found by the deep scan (FAT and exFAT folder

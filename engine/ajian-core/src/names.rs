@@ -1,14 +1,43 @@
 //! Where a restored file goes below the destination folder.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use ajian_model::{FoundItem, Origin};
 
 /// Names that Windows reserves for devices, whatever the extension.
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+const RESERVED: [&str; 30] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+    "CONIN$",
+    "CONOUT$",
 ];
 
 /// The longest name part kept, in characters.
@@ -28,7 +57,9 @@ const MAX_EXTENSION: usize = 16;
 /// destination.
 #[derive(Debug, Default)]
 pub struct Namer {
-    used: HashSet<String>,
+    /// Every path given out, with the last number tried for it. Files that
+    /// share a name are numbered from there, not from the start.
+    used: HashMap<String, u32>,
 }
 
 impl Namer {
@@ -39,7 +70,8 @@ impl Namer {
     }
 
     /// The relative path for `item`: its original folder and name where
-    /// known, otherwise a name built from where it was found.
+    /// known, otherwise a name built from where it was found. Every call
+    /// gives a new path, so asking again gives the next number.
     pub fn path_for(&mut self, item: &FoundItem) -> PathBuf {
         let mut parts: Vec<String> = Vec::new();
         match (&item.folder, item.origin) {
@@ -64,20 +96,26 @@ impl Namer {
     /// `name`, or `name (2)`, `name (3)` and so on when the folder already
     /// has it. Compared without case, as Windows and macOS do.
     fn unique(&mut self, folder_key: &str, name: &str) -> String {
-        let mut candidate = name.to_owned();
-        let mut number = 1u32;
+        let key = |name: &str| format!("{folder_key}/{}", name.to_lowercase());
+        let base = key(name);
+        let Some(last) = self.used.get(&base) else {
+            self.used.insert(base, 1);
+            return name.to_owned();
+        };
+        let mut number = *last;
         loop {
-            let key = format!("{folder_key}/{}", candidate.to_lowercase());
-            if self.used.insert(key) {
-                return candidate;
-            }
             number = number.saturating_add(1);
-            candidate = match name.rsplit_once('.') {
+            let candidate = match name.rsplit_once('.') {
                 Some((stem, extension)) if !stem.is_empty() => {
                     format!("{stem} ({number}).{extension}")
                 }
                 _ => format!("{name} ({number})"),
             };
+            if let Entry::Vacant(free) = self.used.entry(key(&candidate)) {
+                free.insert(1);
+                self.used.insert(base, number);
+                return candidate;
+            }
         }
     }
 }
@@ -94,7 +132,7 @@ fn fallback_name(item: &FoundItem) -> String {
 }
 
 /// One path part made safe, or `None` when nothing usable is left.
-fn safe_part(part: &str) -> Option<String> {
+pub(crate) fn safe_part(part: &str) -> Option<String> {
     let cleaned: String = part
         .chars()
         .map(|c| match c {
@@ -108,7 +146,7 @@ fn safe_part(part: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    let stem = cleaned.split('.').next().unwrap_or(cleaned);
+    let stem = cleaned.split('.').next().unwrap_or(cleaned).trim_end();
     if RESERVED
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(stem))
@@ -198,6 +236,34 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_name_that_is_taken_is_skipped() {
+        let mut namer = Namer::new();
+        let mut name = |name| {
+            let path = namer.path_for(&item(None, Some(name), Origin::Filesystem));
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(name("a (2).jpg"), "a (2).jpg");
+        assert_eq!(name("a.jpg"), "a.jpg");
+        assert_eq!(name("a.jpg"), "a (3).jpg");
+        assert_eq!(name("A (2).jpg"), "A (2) (2).jpg");
+        assert_eq!(name("a.jpg"), "a (4).jpg");
+    }
+
+    #[test]
+    fn many_files_of_one_name_are_named_in_little_time() {
+        let mut namer = Namer::new();
+        let same = item(Some("A"), Some("a.jpg"), Origin::Filesystem);
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            namer.path_for(&same);
+            // Counting from the start each time would take hours.
+            assert!(start.elapsed().as_secs() < 60);
+        }
+        let last = namer.path_for(&same);
+        assert_eq!(last, PathBuf::from("A").join("a (100001).jpg"));
+    }
+
+    #[test]
     fn carved_files_get_a_name_from_their_place() {
         let mut namer = Namer::new();
         let mut carved = item(None, None, Origin::Carved);
@@ -233,6 +299,8 @@ mod tests {
     #[test]
     fn device_names_and_bad_characters_are_made_safe() {
         assert_eq!(safe_part("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(safe_part("con .txt").as_deref(), Some("_con .txt"));
+        assert_eq!(safe_part("LPT\u{b2}").as_deref(), Some("_LPT\u{b2}"));
         assert_eq!(safe_part("a<b>:c?.jpg").as_deref(), Some("a_b__c_.jpg"));
         assert_eq!(safe_part("name. . ").as_deref(), Some("name"));
         assert_eq!(safe_part(" .. "), None);

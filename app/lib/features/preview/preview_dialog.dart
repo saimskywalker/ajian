@@ -228,8 +228,11 @@ class _PreviewDialogState extends ConsumerState<PreviewDialog> {
       Badge.unchecked => l.explainUnchecked,
     };
     if (item.origin != Origin.carved) return health;
-    final found = item.name == null ? l.carvedNoName : l.carvedNote;
-    return '$health $found';
+    return switch (item.name?.from) {
+      null => '$health ${l.carvedNoName}',
+      Provenance.derived => '$health ${l.carvedNote}',
+      _ => health,
+    };
   }
 }
 

@@ -26,7 +26,9 @@ The screenshots show the built-in demo with sample data.
   of cutting from header to footer, and can put back photos and videos that
   were stored in fragments.
 - **Names, folders and dates.** Taken from the filesystem where it still
-  knows them, each shown with its source.
+  knows them. A JPEG photo, video or PDF found without a name gets one built
+  from the date and camera, or the title, when the file records them. Each is
+  shown with its source.
 - **Only reads.** Ajian never writes to the source, and refuses to restore
   onto it.
 - **Private.** Everything runs on your computer, without an account.

@@ -26,6 +26,46 @@ String itemDateLine(BuildContext context, FoundItem item, SourceKind? source) {
   return from.isEmpty ? date : '$date · $from';
 }
 
+/// The name of an item, with a mark in front when Ajian built it. The mark
+/// comes first, so a long name cannot push it out.
+class _ItemName extends StatelessWidget {
+  const _ItemName({required this.item, required this.style});
+
+  final FoundItem item;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    return Row(
+      children: [
+        if (item.name?.from == Provenance.derived)
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: Tooltip(
+              message: l.provDerived,
+              excludeFromSemantics: true,
+              child: Icon(
+                Icons.drive_file_rename_outline,
+                size: 14,
+                color: AjianColors.soft,
+                semanticLabel: l.provDerived,
+              ),
+            ),
+          ),
+        Expanded(
+          child: Text(
+            itemName(l, item),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: style,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// The tick box of an item. Broken files cannot be chosen.
 class SelectBox extends ConsumerWidget {
   const SelectBox({super.key, required this.item});
@@ -112,10 +152,8 @@ class ItemTile extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          itemName(l, item),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        _ItemName(
+                          item: item,
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -213,21 +251,17 @@ class ItemRow extends StatelessWidget {
     final l = context.l10n;
     final fmt = context.fmt;
     final modified = item.modified;
-    Widget cell(String text, {bool mono = false, bool strong = false}) =>
-        Padding(
-          padding: const EdgeInsets.only(right: 10),
-          child: Text(
-            text,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: mono
-                ? AjianText.mono
-                : TextStyle(
-                    fontSize: 13,
-                    fontWeight: strong ? FontWeight.w600 : FontWeight.w400,
-                  ),
-          ),
-        );
+    Widget cell(String text, {bool mono = false}) => Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: mono
+            ? AjianText.mono
+            : const TextStyle(fontSize: 13, fontWeight: FontWeight.w400),
+      ),
+    );
     return DecoratedBox(
       decoration: const BoxDecoration(
         border: Border(bottom: BorderSide(color: Color(0xFFF0EBE2))),
@@ -242,7 +276,16 @@ class ItemRow extends StatelessWidget {
                 children: [
                   Expanded(
                     flex: 5,
-                    child: cell(itemName(l, item), strong: true),
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 10),
+                      child: _ItemName(
+                        item: item,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                   ),
                   Expanded(
                     flex: 4,

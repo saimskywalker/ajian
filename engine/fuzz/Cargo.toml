@@ -78,3 +78,17 @@ path = "fuzz_targets/repair_mp4.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "exif_metadata"
+path = "fuzz_targets/exif_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_metadata"
+path = "fuzz_targets/pdf_metadata.rs"
+test = false
+doc = false
+bench = false

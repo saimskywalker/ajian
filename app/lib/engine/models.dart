@@ -27,10 +27,14 @@ enum Provenance {
 
 /// A value together with where it came from.
 class Sourced<T> {
-  const Sourced(this.value, this.from);
+  const Sourced(this.value, this.from, {this.offsetMinutes});
 
   final T value;
   final Provenance from;
+
+  /// For a time: how far its clock was ahead of UTC, when the file records
+  /// that.
+  final int? offsetMinutes;
 }
 
 /// What kind of file something is, as a person would say it.
@@ -614,6 +618,7 @@ class ItemDetail {
     required this.item,
     required this.checkDepth,
     this.takenAt,
+    this.createdAt,
     this.device,
     this.width,
     this.height,
@@ -627,6 +632,9 @@ class ItemDetail {
 
   /// When the photo or video was taken.
   final Sourced<DateTime>? takenAt;
+
+  /// When a document was made, as the document says.
+  final Sourced<DateTime>? createdAt;
 
   /// The camera or phone.
   final Sourced<String>? device;

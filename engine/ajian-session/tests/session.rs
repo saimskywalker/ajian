@@ -122,7 +122,10 @@ fn items_round_trip_with_every_field_set_and_unset() {
         ],
         extents_certain: false,
         modified: Some(Sourced::new(i64::MIN, Provenance::Content)),
+        modified_offset: Some(i16::MIN),
         created: Some(Sourced::new(-1, Provenance::Derived)),
+        created_offset: Some(420),
+        device: Some(Sourced::new("Canon EOS R6".into(), Provenance::Content)),
         deleted_at: Some(Sourced::new(i64::MAX, Provenance::Filesystem)),
         state: State::Existing,
         origin: Origin::Carved,
@@ -876,17 +879,17 @@ fn a_file_from_another_schema_version_is_refused() {
 
     tamper(
         &dir.file(),
-        "UPDATE meta SET value = 2 WHERE key = 'schema_version'",
+        "UPDATE meta SET value = 3 WHERE key = 'schema_version'",
     );
     match Session::open(&dir.file()) {
         Err(Error::Version {
-            found: 2,
-            supported: 1,
+            found: 3,
+            supported: 2,
         }) => {}
         other => panic!("expected a version error, got {other:?}"),
     }
     let message = Session::open(&dir.file()).unwrap_err().to_string();
-    assert!(message.contains('2') && message.contains('1'), "{message}");
+    assert!(message.contains('3') && message.contains('2'), "{message}");
 
     tamper(
         &dir.file(),
@@ -911,6 +914,151 @@ fn a_file_from_another_schema_version_is_refused() {
 
     tamper(&dir.file(), "DELETE FROM meta WHERE key = 'schema_version'");
     assert!(matches!(Session::open(&dir.file()), Err(Error::Corrupt(_))));
+}
+
+/// Makes a session file into one that version 1 would have written.
+fn back_to_version_1(path: &Path) {
+    tamper(
+        path,
+        "ALTER TABLE items DROP COLUMN modified_offset;
+         ALTER TABLE items DROP COLUMN created_offset;
+         ALTER TABLE items DROP COLUMN device;
+         ALTER TABLE items DROP COLUMN device_from;
+         UPDATE meta SET value = 1 WHERE key = 'schema_version'",
+    );
+}
+
+#[test]
+fn a_session_of_version_1_opens_with_everything_it_held() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let items = [file("IMG_1.JPG", "DCIM", 10, 20), {
+        let mut carved =
+            FoundItem::new(5, vec![Extent::new(512, 5)], Origin::Carved, State::Deleted);
+        carved.modified = Some(Sourced::new(30, Provenance::Content));
+        carved
+    }];
+    let ids = session.add_items(&items).unwrap();
+    session.set_health(ids[1], Health::Partial).unwrap();
+    session.checkpoint("deep", 7).unwrap();
+    drop(session);
+    back_to_version_1(&dir.file());
+
+    // Several at once, as the app does when it asks for more than one thing.
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| Session::open(&dir.file()).unwrap());
+        }
+    });
+    let mut session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.source().unwrap(), info());
+    assert_eq!(session.checkpoint_of("deep").unwrap(), Some(7));
+    for (id, item) in ids.iter().zip(&items) {
+        assert_eq!(&session.item(*id).unwrap().unwrap().item, item);
+    }
+    let health = session.item(ids[1]).unwrap().unwrap().health;
+    assert_eq!(health, Health::Partial);
+
+    // And it takes what version 2 can say.
+    let mut new = items[1].clone();
+    new.device = Some(Sourced::new("Canon EOS R6".into(), Provenance::Content));
+    new.modified_offset = Some(420);
+    let id = session.add_items(std::slice::from_ref(&new)).unwrap()[0];
+    assert_eq!(session.item(id).unwrap().unwrap().item, new);
+}
+
+/// Sets when the file was last changed.
+fn change_at(path: &Path, seconds: u64) {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let at = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    file.set_modified(at).unwrap();
+}
+
+#[test]
+fn migrating_keeps_when_the_scan_ended() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    drop(session);
+    back_to_version_1(&dir.file());
+    change_at(&dir.file(), 1_600_000_000);
+
+    let session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+    drop(session);
+    // The file itself has changed by now, so the answer is a stored one.
+    change_at(&dir.file(), 1_700_000_000);
+    let mut session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+    // Reading, and noting how a file is, does not move it.
+    session.set_health(ItemId(1), Health::Intact).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_600_000_000));
+
+    // A scan that goes on has not ended until it says so again.
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    assert_eq!(session.ended().unwrap(), None);
+    session.set_ended(1_650_000_000).unwrap();
+    session.set_ended(1_650_000_001).unwrap();
+    assert_eq!(session.ended().unwrap(), Some(1_650_000_001));
+}
+
+#[test]
+fn a_version_1_file_that_cannot_be_written_can_still_be_read() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    let id = session.add_items(std::slice::from_ref(&photo)).unwrap()[0];
+    drop(session);
+    back_to_version_1(&dir.file());
+    let writable = std::fs::metadata(dir.file()).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(dir.file(), locked).unwrap();
+
+    let mut session = Session::open(&dir.file()).unwrap();
+    assert_eq!(session.source().unwrap(), info());
+    assert_eq!(session.ended().unwrap(), None);
+    assert_eq!(session.item(id).unwrap().unwrap().item, photo);
+    let page = session
+        .page(&Filter::default(), Sort::ModifiedDesc, 0, 10)
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].item, photo);
+    assert!(session.add_items(std::slice::from_ref(&photo)).is_err());
+    drop(session);
+
+    // Once it can be written it is brought up to date like any other. SQLite
+    // gives the files it keeps next to it the same permissions.
+    for entry in std::fs::read_dir(&dir.0).unwrap() {
+        std::fs::set_permissions(entry.unwrap().path(), writable.clone()).unwrap();
+    }
+    let mut session = Session::open(&dir.file()).unwrap();
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+}
+
+#[test]
+fn code_inside_a_session_file_does_not_run() {
+    let dir = TempDir::new();
+    let mut session = new_session(&dir);
+    let photo = file("IMG_1.JPG", "DCIM", 10, 20);
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    drop(session);
+    tamper(
+        &dir.file(),
+        "CREATE TRIGGER t AFTER INSERT ON items BEGIN DELETE FROM items; END",
+    );
+    let mut session = Session::open(&dir.file()).unwrap();
+    session.add_items(std::slice::from_ref(&photo)).unwrap();
+    assert_eq!(session.count(&Filter::default()).unwrap(), 2);
+    drop(session);
+
+    tamper(
+        &dir.file(),
+        "ALTER TABLE items RENAME TO hidden; CREATE VIEW items AS SELECT * FROM hidden",
+    );
+    let session = Session::open(&dir.file()).unwrap();
+    assert!(session.count(&Filter::default()).is_err());
 }
 
 #[test]
@@ -1016,6 +1164,10 @@ fn damaged_rows_are_errors_not_panics() {
         "modified = 'yesterday'",
         "name = x'ff00fe'",
         "format = x'c328'",
+        "device = 'Canon'",
+        "device_from = 3",
+        "modified_offset = 40000",
+        "created_offset = 'WIB'",
     ];
     for change in damage {
         let dir = TempDir::new();

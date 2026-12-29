@@ -1,10 +1,13 @@
-//! The few EXIF fields Ajian shows: camera make and model, and when the
-//! photo was taken.
+//! The few EXIF fields Ajian reads: camera make and model, which way up the
+//! photo is, and when it was taken. Where it was taken is left alone.
 //!
 //! EXIF is a TIFF structure: a header that gives the byte order and the
 //! offset of the first directory (IFD0), and directories of 12-byte entries.
 //! Only IFD0 and the Exif directory it points to are read, each once, so
 //! offsets that point back at themselves cannot cause a loop.
+
+use crate::time::{Stamp, millis, offset};
+use crate::util::clean;
 
 /// The most entries read from one directory.
 const MAX_ENTRIES: usize = 512;
@@ -13,9 +16,13 @@ const MAX_TEXT: usize = 256;
 
 const TAG_MAKE: u16 = 0x010F;
 const TAG_MODEL: u16 = 0x0110;
+const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_EXIF_IFD: u16 = 0x8769;
 const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+const TAG_OFFSET_TIME_ORIGINAL: u16 = 0x9011;
+const TAG_SUB_SEC_TIME_ORIGINAL: u16 = 0x9291;
 const TYPE_ASCII: u16 = 2;
+const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
 
 /// What was found in an EXIF block.
@@ -25,8 +32,10 @@ pub(crate) struct Exif {
     pub(crate) make: Option<String>,
     /// The camera model.
     pub(crate) model: Option<String>,
-    /// When the photo was taken, in Unix seconds, read as UTC.
-    pub(crate) taken: Option<i64>,
+    /// How to turn the picture to show it upright: 1 to 8, as EXIF counts.
+    pub(crate) orientation: Option<u16>,
+    /// When the photo was taken, by the camera's clock.
+    pub(crate) taken: Option<Stamp>,
 }
 
 impl Exif {
@@ -137,12 +146,7 @@ impl Tiff<'_> {
     }
 
     fn string(&self, entry: &Entry) -> Option<String> {
-        let text: String = String::from_utf8_lossy(self.text(entry)?)
-            .chars()
-            .filter(|c| !c.is_control() && *c != char::REPLACEMENT_CHARACTER)
-            .collect();
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        clean(&String::from_utf8_lossy(self.text(entry)?))
     }
 }
 
@@ -165,85 +169,32 @@ pub(crate) fn parse(data: &[u8]) -> Exif {
         match entry.tag {
             TAG_MAKE if exif.make.is_none() => exif.make = tiff.string(&entry),
             TAG_MODEL if exif.model.is_none() => exif.model = tiff.string(&entry),
+            TAG_ORIENTATION if entry.kind == TYPE_SHORT => {
+                exif.orientation = tiff.u16(entry.field).filter(|o| (1..=8).contains(o));
+            }
             TAG_EXIF_IFD if entry.kind == TYPE_LONG && entry.count == 1 => {
                 exif_ifd = tiff.u32(entry.field);
             }
             _ => {}
         }
     }
-    if let Some(offset) = exif_ifd {
-        exif.taken = tiff
-            .entries(offset)
-            .iter()
-            .find(|entry| entry.tag == TAG_DATE_TIME_ORIGINAL)
-            .and_then(|entry| tiff.text(entry))
-            .and_then(unix_seconds);
+    if let Some(at) = exif_ifd {
+        let entries = tiff.entries(at);
+        let text = |tag| tiff.text(entries.iter().find(|entry| entry.tag == tag)?);
+        exif.taken = text(TAG_DATE_TIME_ORIGINAL)
+            .and_then(Stamp::parse)
+            .map(|taken| Stamp {
+                // Some programs put both into the date itself.
+                millis: text(TAG_SUB_SEC_TIME_ORIGINAL)
+                    .and_then(millis)
+                    .or(taken.millis),
+                offset: text(TAG_OFFSET_TIME_ORIGINAL)
+                    .and_then(offset)
+                    .or(taken.offset),
+                ..taken
+            });
     }
     exif
-}
-
-/// Reads `YYYY:MM:DD HH:MM:SS` as a UTC time. Cameras that have no clock set
-/// write zeros or spaces, which is not a date.
-fn unix_seconds(text: &[u8]) -> Option<i64> {
-    let number = |from: usize, len: usize| -> Option<i64> {
-        let digits = text.get(from..from.checked_add(len)?)?;
-        digits.iter().try_fold(0i64, |n, b| {
-            b.is_ascii_digit().then(|| {
-                n.checked_mul(10)?
-                    .checked_add(i64::from(b.wrapping_sub(b'0')))
-            })?
-        })
-    };
-    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
-    let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
-    let sane = (1900..=9999).contains(&year)
-        && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-        && hour < 24
-        && minute < 60
-        && second <= 60;
-    if !sane {
-        return None;
-    }
-    let seconds = hour
-        .checked_mul(60)?
-        .checked_add(minute)?
-        .checked_mul(60)?
-        .checked_add(second)?;
-    days_from_civil(year, month, day)?
-        .checked_mul(86_400)?
-        .checked_add(seconds)
-}
-
-/// Days from 1970-01-01 to the given date in the Gregorian calendar.
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    // Count years from March, so that the leap day is the last day of a year.
-    let year = if month <= 2 {
-        year.checked_sub(1)?
-    } else {
-        year
-    };
-    let era = year.div_euclid(400);
-    let year_of_era = year.rem_euclid(400);
-    let month_from_march = if month > 2 {
-        month.checked_sub(3)?
-    } else {
-        month.checked_add(9)?
-    };
-    let day_of_year = month_from_march
-        .checked_mul(153)?
-        .checked_add(2)?
-        .checked_div(5)?
-        .checked_add(day)?
-        .checked_sub(1)?;
-    let day_of_era = year_of_era
-        .checked_mul(365)?
-        .checked_add(year_of_era.checked_div(4)?)?
-        .checked_sub(year_of_era.checked_div(100)?)?
-        .checked_add(day_of_year)?;
-    era.checked_mul(146_097)?
-        .checked_add(day_of_era)?
-        .checked_sub(719_468)
 }
 
 #[cfg(test)]
@@ -251,30 +202,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dates_become_unix_seconds() {
-        assert_eq!(unix_seconds(b"1970:01:01 00:00:00"), Some(0));
-        assert_eq!(unix_seconds(b"2000:03:01 00:00:00"), Some(951_868_800));
-        assert_eq!(unix_seconds(b"2024:02:29 12:34:56"), Some(1_709_210_096));
-        assert_eq!(unix_seconds(b"1969:12:31 23:59:59"), Some(-1));
-    }
-
-    #[test]
-    fn unset_or_broken_dates_are_not_dates() {
-        assert_eq!(unix_seconds(b"0000:00:00 00:00:00"), None);
-        assert_eq!(unix_seconds(b"    :  :     :  :  "), None);
-        assert_eq!(unix_seconds(b"2024:13:01 00:00:00"), None);
-        assert_eq!(unix_seconds(b"2024:01:01 25:00:00"), None);
-        assert_eq!(unix_seconds(b"2024:01:01"), None);
-        assert_eq!(unix_seconds(b""), None);
-    }
-
-    #[test]
     fn the_make_is_not_repeated() {
         let device = |make: &str, model: &str| {
             Exif {
                 make: Some(make.into()),
                 model: Some(model.into()),
-                taken: None,
+                ..Exif::default()
             }
             .device()
         };
@@ -284,6 +217,46 @@ mod tests {
         );
         assert_eq!(device("SONY", "ILCE-7M3").as_deref(), Some("SONY ILCE-7M3"));
         assert_eq!(Exif::default().device(), None);
+    }
+
+    /// A little-endian block: the orientation, and an Exif directory with a
+    /// date, an offset and a fraction.
+    fn block(orientation: u16, date: &[u8; 20], offset: &[u8; 7]) -> Vec<u8> {
+        let entry = |tag: u16, kind: u16, count: u32, value: [u8; 4]| {
+            let (tag, kind) = (tag.to_le_bytes(), kind.to_le_bytes());
+            [&tag[..], &kind, &count.to_le_bytes(), &value].concat()
+        };
+        let [low, high] = orientation.to_le_bytes();
+        [
+            &b"II*\0\x08\0\0\0\x02\0"[..],
+            &entry(TAG_ORIENTATION, TYPE_SHORT, 1, [low, high, 0, 0]),
+            &entry(TAG_EXIF_IFD, TYPE_LONG, 1, [38, 0, 0, 0]),
+            &[0; 4],
+            &[3, 0],
+            &entry(TAG_DATE_TIME_ORIGINAL, TYPE_ASCII, 20, [80, 0, 0, 0]),
+            &entry(TAG_OFFSET_TIME_ORIGINAL, TYPE_ASCII, 7, [100, 0, 0, 0]),
+            &entry(TAG_SUB_SEC_TIME_ORIGINAL, TYPE_ASCII, 3, *b"45\0\0"),
+            &[0; 4],
+            date,
+            offset,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn the_date_comes_with_its_fraction_and_offset() {
+        let exif = parse(&block(6, b"2024:08:17 14:03:22\0", b"+07:00\0"));
+        assert_eq!(exif.orientation, Some(6));
+        let taken = exif.taken.unwrap();
+        assert_eq!(taken.civil(), [2024, 8, 17, 14, 3, 22]);
+        assert_eq!((taken.millis, taken.offset), (Some(450), Some(420)));
+        // An offset of spaces is none, and there are eight orientations.
+        let exif = parse(&block(9, b"2024:08:17 14:03:22\0", b"   :  \0"));
+        assert_eq!(exif.orientation, None);
+        assert_eq!(exif.taken.unwrap().offset, None);
+        // No date, no fraction of one.
+        let exif = parse(&block(1, b"1904:01:01 00:00:00\0", b"+07:00\0"));
+        assert_eq!(exif.taken, None);
     }
 
     #[test]

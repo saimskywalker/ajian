@@ -178,6 +178,9 @@ class RustEngine implements Engine {
           await bridge.call({'method': 'session_info', 'session': file.path}),
         );
         final started = _time(info['started']) ?? _clock();
+        // A session that does not say when its scan ended was last changed
+        // by it. Local time, like the time of a file.
+        final ended = _time(info['ended'])?.toLocal();
         final finished = info['finished'] == true;
         final unsearched = _int(info['unsearched']);
         final device = info['device'];
@@ -211,7 +214,7 @@ class RustEngine implements Engine {
                   unreadableBytes: _int(info['unreadable']),
                 ),
               )
-              ..finishedAt = file.lastModifiedSync()
+              ..finishedAt = ended ?? file.lastModifiedSync()
               // Unknown (`null`) is asked again when it matters.
               ..driveOpen = device is String && info['device_open'] != false;
       } on Object catch (error) {
@@ -688,8 +691,8 @@ class RustEngine implements Engine {
     ];
   }
 
-  /// Collections need what is inside the files (camera, app), which the
-  /// engine does not read yet.
+  /// Collections need filters on what is inside the files (camera, app),
+  /// which the engine does not have yet.
   @override
   Future<List<SmartCollection>> collections(String sessionId) async => const [];
 
@@ -705,12 +708,19 @@ class RustEngine implements Engine {
     final json = _map(answer);
     final item = _item(json);
     final modified = item.modified;
+    final created = _sourcedTime(json['created']);
+    final recording = switch (item.kind) {
+      Kind.photo || Kind.video || Kind.audio => true,
+      _ => false,
+    };
     return ItemDetail(
       item: item,
       checkDepth: CheckDepth.none,
-      takenAt: modified != null && modified.from == Provenance.content
+      takenAt: recording && modified?.from == Provenance.content
           ? modified
           : null,
+      createdAt: created?.from == Provenance.content ? created : null,
+      device: _sourcedText(json['device']),
       deletedAt: _sourcedTime(json['deleted_at']),
       fragments: math.max(1, _int(json['fragments'])),
     );
@@ -1142,7 +1152,11 @@ class RustEngine implements Engine {
 
   static Sourced<DateTime>? _sourcedTime(Object? value) => switch (value) {
     {'value': final seconds, 'from': final from} => switch (_time(seconds)) {
-      final time? => Sourced(time, _provenance(from)),
+      final time? => Sourced(
+        time,
+        _provenance(from),
+        offsetMinutes: value['offset'] is int ? value['offset'] as int : null,
+      ),
       null => null,
     },
     _ => null,
