@@ -6,6 +6,7 @@ use ajian_model::{Kind, Origin, Provenance, Sourced, State};
 use ajian_session::{Health, KINDS, StoredItem, Tally};
 use serde::{Deserialize, Serialize};
 
+use crate::erase_wire::Part;
 use crate::query::Query;
 
 /// One request, named by its `method`.
@@ -87,6 +88,32 @@ pub(crate) enum Request {
         job: u64,
     },
     RestoreCancel {
+        job: u64,
+    },
+    /// Lists what erasing `paths` would do. Changes nothing. The plan stays
+    /// in the job, and [`Request::EraseStart`] can only act on that one.
+    ErasePlan {
+        paths: Vec<PathBuf>,
+        /// The app's own folders, which are never erased.
+        app_data: Vec<PathBuf>,
+    },
+    ErasePoll {
+        job: u64,
+    },
+    /// Rows of the plan, of what it leaves alone, or of the result.
+    ErasePage {
+        job: u64,
+        part: Part,
+        offset: usize,
+        limit: usize,
+    },
+    /// Erases what the job's plan lists, once, if `confirmation` is the
+    /// plan's phrase.
+    EraseStart {
+        job: u64,
+        confirmation: String,
+    },
+    EraseStop {
         job: u64,
     },
     /// Forgets a job. A job that still runs is told to stop.

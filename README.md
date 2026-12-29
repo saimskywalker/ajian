@@ -60,7 +60,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 | Read a drive directly | Not yet |
 | Preview | JPEG and PNG; video and documents not yet |
 | **Rawa Rontek**: repair videos that will not play | In progress in the engine, not in the app |
-| **Lebur Saketi**: erase for good | Planned |
+| **Lebur Saketi**: erase for good | Files and folders, hardly tried yet; drives and free space planned |
 
 The three modes are named after an *ajian*, a spell of power in Javanese
 legend. **Pancasona**, the one that recovers files, belongs to a warrior who

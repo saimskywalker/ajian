@@ -726,11 +726,317 @@
   "rrAnother": "Perbaiki video lain",
   "rrFailed": "Video ini tidak bisa diperbaiki.",
   "lsSoon": "Segera hadir",
-  "lsBody": "Lebur Saketi menghapus file, ruang kosong atau seluruh drive sampai tidak bisa dipulihkan lagi, dengan cara yang tepat untuk tiap jenis media, lalu membuktikannya dengan pindai pemulihan.",
-  "lsPoint1": "Hapus file, ruang kosong, atau seluruh drive",
-  "lsPoint2": "Cara yang sesuai untuk HDD, SSD dan flash",
-  "lsPoint3": "Sertifikat penghapusan setelah diverifikasi",
-  "lsVersion": "Hadir di versi 2.",
+  "lsLead": "Pilih file atau folder. Ajian menunjukkan dulu apa saja yang akan dihapus. Belum ada yang berubah sampai Anda mengonfirmasi.",
+  "lsNoEngine": "Mesin Ajian tidak ditemukan, jadi penghapusan tidak bisa dipakai. Pasang ulang aplikasinya.",
+  "lsDemo": "Ini mode demo. Penghapusan tidak tersedia di sini, supaya tidak ada file asli yang terhapus.",
+  "lsNothingChosen": "Belum ada yang dipilih.",
+  "lsAddFiles": "Tambah file",
+  "lsAddFolder": "Tambah folder",
+  "lsRemove": "Batalkan pilihan {name}",
+  "@lsRemove": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "lsCheck": "Lihat yang akan dihapus",
+  "lsPickFailed": "Dialog pilih file tidak bisa dibuka: {reason}",
+  "@lsPickFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "lsPlanning": "Memeriksa pilihan Anda",
+  "lsPlanningNote": "Ajian hanya melihat. Belum ada yang diubah.",
+  "lsReviewTitle": "Yang akan dihapus",
+  "lsPlanSum": "{items} item, {size}",
+  "@lsPlanSum": {
+    "placeholders": {
+      "items": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "lsPlanParts": "{files} file, {folders} folder, {links} tautan",
+  "@lsPlanParts": {
+    "placeholders": {
+      "files": {
+        "type": "String"
+      },
+      "folders": {
+        "type": "String"
+      },
+      "links": {
+        "type": "String"
+      }
+    }
+  },
+  "lsPlanEmpty": "Tidak ada yang bisa dihapus dari pilihan ini. Alasannya ada di bawah.",
+  "lsPlanEmptyShort": "Tidak ada yang bisa dihapus dari pilihan ini.",
+  "lsSkippedTitle": "Dibiarkan: {count}",
+  "@lsSkippedTitle": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsWarnTitle": "Isi lama mungkin masih tersisa",
+  "lsDoubt": "{count} file: {reason}",
+  "@lsDoubt": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      },
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "lsOutside": "Tidak terjangkau: salinan lain (cadangan, cloud, thumbnail), dan nama lama yang mungkin masih terbaca di disk.",
+  "lsShowMore": "Tampilkan lagi ({count} tersisa)",
+  "@lsShowMore": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsListFailed": "Daftar tidak bisa dibaca: {reason}",
+  "@lsListFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "lsRetry": "Coba lagi",
+  "lsChangeChoice": "Ubah pilihan",
+  "lsContinue": "Lanjut ke konfirmasi",
+  "lsConfirmTitle": "Hapus permanen?",
+  "lsConfirmBody": "{items} item, {size}, akan ditimpa dan dihapus. Ini tidak bisa dibatalkan, dan Ajian pun tidak bisa memulihkannya.",
+  "@lsConfirmBody": {
+    "placeholders": {
+      "items": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "lsTypeThis": "Ketik teks ini, persis seperti tertulis:",
+  "lsPhraseLabel": "Teks konfirmasi",
+  "lsRefused": "Teks konfirmasi tidak cocok. Tidak ada yang dihapus.",
+  "lsStartFailed": "Penghapusan tidak dimulai: {reason}",
+  "@lsStartFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "lsErase": "Hapus {items} item",
+  "@lsErase": {
+    "placeholders": {
+      "items": {
+        "type": "String"
+      }
+    }
+  },
+  "lsCountdown": "Penghapusan dimulai dalam {seconds} detik.",
+  "@lsCountdown": {
+    "placeholders": {
+      "seconds": {
+        "type": "String"
+      }
+    }
+  },
+  "lsErasing": "Sedang menghapus",
+  "lsStopping": "Sedang berhenti",
+  "lsProgressLabel": "Kemajuan penghapusan",
+  "lsProgress": "{done} dari {total} item · {bytes}",
+  "@lsProgress": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      },
+      "bytes": {
+        "type": "String"
+      }
+    }
+  },
+  "lsStopNote": "Kalau dihentikan, yang sudah dihapus tidak kembali. File yang sedang ditimpa tetap ada, tetapi isinya rusak.",
+  "lsResultAll": "Penghapusan selesai",
+  "lsResultStopped": "Penghapusan dihentikan",
+  "lsResultSome": "Selesai, tetapi ada yang masih tertinggal",
+  "lsSumOverwritten": "Ditimpa lalu dihapus: {count} file",
+  "@lsSumOverwritten": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumMayRemain": "Ditimpa lalu dihapus, isi lama mungkin tersisa: {count} file",
+  "@lsSumMayRemain": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumDeletedOnly": "Hanya dihapus, tidak ditimpa: {count} file. Isinya mungkin masih bisa dipulihkan.",
+  "@lsSumDeletedOnly": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumFolders": "Folder dihapus: {count}",
+  "@lsSumFolders": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumLinks": "Tautan dihapus: {count}. File yang dituju tidak disentuh.",
+  "@lsSumLinks": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumKept": "Masih ada: {count}",
+  "@lsSumKept": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsSumLost": "Dari yang masih ada, isinya sudah rusak: {count}",
+  "@lsSumLost": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsNoProof": "Ini laporan dari yang Ajian lakukan, bukan bukti bahwa tidak ada yang tersisa. Drive bisa menyembunyikan tempat ia menulis.",
+  "lsEachTitle": "Hasil tiap item",
+  "lsAgain": "Hapus yang lain",
+  "lsKindFile": "File",
+  "lsKindFolder": "Folder",
+  "lsKindLink": "Tautan",
+  "lsKindSkipped": "Dibiarkan",
+  "lsLinkNote": "Hanya tautannya yang dihapus, bukan yang dituju.",
+  "lsOutOverwritten": "Ditimpa lalu dihapus",
+  "lsOutMayRemain": "Ditimpa lalu dihapus, isi lama mungkin tersisa",
+  "lsOutDeletedOnly": "Hanya dihapus, tidak ditimpa",
+  "lsOutFolder": "Folder dihapus",
+  "lsOutLink": "Tautan dihapus",
+  "lsOutKept": "Masih ada",
+  "lsOutKeptLost": "Masih ada, isinya rusak",
+  "lsOutOther": "Hasil tidak dikenal",
+  "lsLeftAs": "Sekarang bernama {path}",
+  "@lsLeftAs": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "lsFailTitle": "Tidak bisa dilanjutkan",
+  "lsFailHome": "Folder rumah Anda tidak diketahui, jadi tidak bisa dilindungi. Tidak ada yang dihapus.",
+  "lsFailUnprotected": "{path} tidak bisa dilindungi: {reason}. Tidak ada yang dihapus.",
+  "@lsFailUnprotected": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      },
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "lsFailPlanning": "Pemeriksaan gagal. Tidak ada yang dihapus.",
+  "lsFailErasing": "Penghapusan terputus dan tidak ada laporannya. Sebagian item mungkin sudah hilang atau rusak. Periksa sendiri foldernya.",
+  "lsCloseTitle": "Penghapusan masih berjalan",
+  "lsCloseBody": "Kalau dihentikan, jendela tetap terbuka supaya hasilnya bisa dilihat. File yang sedang ditimpa akan rusak.",
+  "lsCloseStop": "Hentikan",
+  "lsCloseKeep": "Lanjut menghapus",
+  "lsRunningTag": "Berjalan",
+  "lsWhyFilesystemRoot": "Ini akar sebuah drive.",
+  "lsWhyMountPoint": "Drive lain terpasang di sini.",
+  "lsWhyHomeFolder": "Ini folder rumah seseorang.",
+  "lsWhySystemFolder": "Bagian dari sistem operasi atau program terpasang.",
+  "lsWhyAppData": "Milik Ajian sendiri.",
+  "lsWhyHoldsProtected": "Di dalamnya ada folder rumah atau folder sistem.",
+  "lsWhyChosenLink": "Ini tautan. Pilih file atau folder aslinya.",
+  "lsWhyNotAFile": "Ini bukan file biasa.",
+  "lsWhyMountUnknown": "Sistem tidak memberi tahu apakah drive lain terpasang di sini.",
+  "lsWhySameNumber": "Sistem menganggapnya sama dengan pilihan lain. Periksa sendiri secara terpisah.",
+  "lsWhyTooMany": "Terlalu banyak item untuk sekali jalan. Pilih lebih sedikit.",
+  "lsWhyCloudOnly": "Isinya hanya ada di cloud, tidak di komputer ini.",
+  "lsWhyReadOnly": "Hanya bisa dibaca, atau foldernya tidak boleh diubah.",
+  "lsWhyLocked": "Dikunci.",
+  "lsWhyInUse": "Sedang dipakai program lain.",
+  "lsWhyTooDeep": "Terlalu dalam di dalam folder.",
+  "lsWhyMissing": "Tidak ditemukan.",
+  "lsWhyChanged": "Sudah berubah sejak diperiksa.",
+  "lsWhyFolderNotEmpty": "Masih ada isi di folder ini.",
+  "lsWhyStopped": "Penghapusan dihentikan.",
+  "lsWhyHardLinked": "Isinya punya {count} nama (hard link). Menimpanya juga merusak yang lain.",
+  "@lsWhyHardLinked": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "lsWhyIo": "Ditolak sistem: {detail}",
+  "@lsWhyIo": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "lsWhyOther": "Alasan lain: {detail}",
+  "@lsWhyOther": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "lsRemainDriveMayKeepOldBlocks": "Drive ini SSD atau flash, atau tidak terbukti hard disk. Drive seperti itu bisa menyimpan isi lama di tempat yang tidak terjangkau program.",
+  "lsRemainCopyOnWrite": "Sistem file ini menulis ke tempat baru, jadi isi lama hanya dibebaskan, tidak ditimpa.",
+  "lsRemainSharedBlocks": "Sistem file ini bisa berbagi isi antara salinan file.",
+  "lsRemainSnapshots": "Snapshot mungkin masih menyimpan isi lama.",
+  "lsRemainJournal": "Sistem file ini juga mencatat isi di jurnalnya.",
+  "lsRemainNetworkDrive": "Drive ini ada di komputer lain.",
+  "lsRemainUnknownFilesystem": "Ajian tidak cukup mengenal sistem file ini.",
+  "lsRemainSyncedFolder": "Foldernya tampak disinkronkan. Layanan itu bisa punya salinan dan versi lama.",
+  "lsRemainCompressed": "Disimpan terkompresi, jadi isi baru tidak menimpa yang lama.",
+  "lsRemainSparse": "Disimpan dengan bagian kosong. Bagian yang dulu dibebaskan tidak terjangkau.",
+  "lsRemainExtraData": "Data tambahan di samping isi file dihapus tanpa ditimpa.",
+  "lsRemainBlockTail": "Ujung blok terakhir tidak bisa ditimpa.",
+  "lsRemainNotFlushed": "Sistem tidak memastikan semuanya sudah tertulis ke drive.",
+  "lsRemainOther": "Alasan yang belum dikenal aplikasi ini.",
   "sessionsIntro": "Buka lagi hasil pindai tanpa memindai ulang disknya.",
   "sessionFinished": "selesai {when}",
   "@sessionFinished": {

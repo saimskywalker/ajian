@@ -131,8 +131,8 @@ Version 1 does one thing well: bring files back on Windows and macOS.
 | **Lebur Saketi** | | | Shred, free-space wipe, whole-drive erase, certificate | |
 | **Extras** | Smart collections, verified restore, sessions | | Cek kartu, Lembu Sekilan, condition report | |
 
-Until version 2 the sidebar shows Lebur Saketi as "Segera hadir". Sections
-8 and 9 describe the whole product; this table says when each part arrives.
+Of Lebur Saketi, erasing files and folders is in the app already; free space,
+drives and the certificate come with version 2. Sections 8 and 9 describe the whole product; this table says when each part arrives.
 
 ## 7. Pancasona: recover
 

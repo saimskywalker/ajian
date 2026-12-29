@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../router.dart';
 import '../../theme/tokens.dart';
+import '../lebur_saketi/erase_exit_guard.dart';
 import 'sidebar.dart';
 
 /// Whether the user folded the sidebar. `null` until they choose; then
@@ -38,7 +39,7 @@ class AppShell extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Sidebar(location: location, collapsed: collapsed),
-          Expanded(child: child),
+          Expanded(child: EraseExitGuard(child: child)),
         ],
       ),
     );

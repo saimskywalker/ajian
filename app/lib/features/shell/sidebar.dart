@@ -12,6 +12,7 @@ import '../../widgets/pixel_art.dart';
 import '../../platform/drives.dart';
 import '../home/copy_controller.dart';
 import '../home/home_controller.dart';
+import '../lebur_saketi/erase_controller.dart';
 import '../scan/session_controller.dart';
 import '../shared/source_text.dart';
 import 'app_shell.dart';
@@ -250,6 +251,9 @@ class _Modes extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
     final demo = ref.watch(demoProvider);
+    final erasing = ref.watch(
+      eraseProvider.select((flow) => flow.step == EraseStep.erasing),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -274,7 +278,7 @@ class _Modes extends ConsumerWidget {
           leading: const PixelArt(PixelSprite.flame, height: 22),
           label: 'Lebur Saketi',
           subtitle: l.leburSaketiSub,
-          tag: l.soon,
+          tag: erasing ? l.lsRunningTag : null,
           active: location == Routes.leburSaketi,
           collapsed: collapsed,
           onTap: () => context.go(Routes.leburSaketi),

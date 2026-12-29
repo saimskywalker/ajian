@@ -287,6 +287,11 @@ answer: overwritten, overwritten but old contents may remain (with the
 reasons), only deleted, or still there. Filesystem roots, mount points, home
 and system folders and the app's own data are refused.
 
+The app drives this through `ajian-ffi` (`erase_plan`, `erase_start`,
+`erase_stop`). The plan stays inside the library as a job and is acted on once;
+no path crosses the boundary again, so only what the person was shown can be
+erased.
+
 Not tried yet: files kept by OneDrive or a service like it. By Microsoft's
 description they are ordinary files with a mark, and are treated so; files
 that are only in the cloud are left alone.

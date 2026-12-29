@@ -1,10 +1,11 @@
-//! The scans and restores that are running, by number.
+//! The scans, restores and erases that are running, by number.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::Result;
+use crate::erase::EraseJob;
 use crate::restore::RestoreJob;
 use crate::scan::ScanJob;
 
@@ -12,6 +13,7 @@ use crate::scan::ScanJob;
 pub(crate) enum Job {
     Scan(Arc<ScanJob>),
     Restore(Arc<RestoreJob>),
+    Erase(Arc<EraseJob>),
 }
 
 static JOBS: LazyLock<Mutex<HashMap<u64, Job>>> = LazyLock::new(Mutex::default);
@@ -44,11 +46,19 @@ pub(crate) fn restore(id: u64) -> Result<Arc<RestoreJob>> {
     }
 }
 
+pub(crate) fn erase(id: u64) -> Result<Arc<EraseJob>> {
+    match lock(&JOBS).get(&id) {
+        Some(Job::Erase(job)) => Ok(Arc::clone(job)),
+        _ => Err(format!("no erase has the number {id}")),
+    }
+}
+
 /// Forgets a job and tells it to stop, in case it still runs.
 pub(crate) fn close(id: u64) {
     match lock(&JOBS).remove(&id) {
         Some(Job::Scan(job)) => job.stop(),
         Some(Job::Restore(job)) => job.cancel(),
+        Some(Job::Erase(job)) => job.close(),
         None => {}
     }
 }
