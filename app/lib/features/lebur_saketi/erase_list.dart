@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../engine/eraser.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import 'erase_controller.dart';
 import 'erase_text.dart';
 import 'erase_widgets.dart';
@@ -66,7 +67,7 @@ class _EraseListState extends ConsumerState<EraseList> {
         });
       }
     } on Object catch (error) {
-      debugPrint('Ajian: the list ${widget.part.name}: $error');
+      logError('the list', error);
       if (mounted) setState(() => _failed = true);
     } finally {
       _loading = false;

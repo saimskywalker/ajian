@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../router.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import '../lebur_saketi/erase_controller.dart';
 import 'repair_controller.dart';
 import 'repair_text.dart';
@@ -108,7 +109,7 @@ class _RepairExitGuardState extends ConsumerState<RepairExitGuard> {
       // Comes back to [_exitRequested], which now says yes.
       await WidgetsBinding.instance.exitApplication(AppExitType.cancelable);
     } on Object catch (error) {
-      debugPrint('Ajian: the exit: $error');
+      logError('the exit', error);
     }
   }
 

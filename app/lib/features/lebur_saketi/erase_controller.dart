@@ -1,12 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/eraser.dart';
 import '../../engine/native_bridge.dart';
 import '../../engine/rust_eraser.dart';
 import '../../state/providers.dart';
+import '../../util/log.dart';
 
 /// The engine's eraser. `null` in a demo, which must never touch a real
 /// file, and where the engine's library cannot be loaded.
@@ -116,7 +116,7 @@ class EraseController extends Notifier<EraseFlow> {
     try {
       shown = _eraser.shown(first);
     } on Object catch (error) {
-      debugPrint('Ajian: the choice: $error');
+      logError('the choice', error);
       // Harder to read, and just as open about what is hidden.
       shown = [for (final path in first) Uri.encodeFull(path)];
     }
@@ -140,7 +140,7 @@ class EraseController extends Notifier<EraseFlow> {
       state = EraseFlow(step: EraseStep.planning, chosen: chosen, job: job);
       _watch();
     } on Object catch (error) {
-      debugPrint('Ajian: the check: $error');
+      logError('the check', error);
       if (ref.mounted && state == asked) _choose(chosen, failed: true);
     }
   }
@@ -188,7 +188,7 @@ class EraseController extends Notifier<EraseFlow> {
       await _eraser.erase(job, typed);
       if (ref.mounted) _watch();
     } on Object catch (error) {
-      debugPrint('Ajian: the erase: $error');
+      logError('the erase', error);
       // It may have begun all the same. Only the engine knows.
       if (ref.mounted) _watch(failed: true);
     }
@@ -200,7 +200,7 @@ class EraseController extends Notifier<EraseFlow> {
     try {
       _eraser.stop(job);
     } on Object catch (error) {
-      debugPrint('Ajian: the stop: $error');
+      logError('the stop', error);
     }
   }
 
@@ -227,7 +227,7 @@ class EraseController extends Notifier<EraseFlow> {
     try {
       await eraser?.close(job);
     } on Object catch (error) {
-      debugPrint('Ajian: the job $job: $error');
+      logError('the job', error);
     }
   }
 
@@ -247,7 +247,7 @@ class EraseController extends Notifier<EraseFlow> {
       status = _eraser.poll(state.job!);
       _misses = 0;
     } on Object catch (error) {
-      debugPrint('Ajian: the state: $error');
+      logError('the state', error);
       if (++_misses < _maxMisses) return;
       _giveUp();
       return;
@@ -266,7 +266,7 @@ class EraseController extends Notifier<EraseFlow> {
       _timer?.cancel();
     }
     if (status.failure case final failure?) {
-      debugPrint('Ajian: the engine: ${failure.code}: ${failure.detail}');
+      logError('the erase', failure.detail, code: failure.code);
     }
     _go(step, status: status, failed: failed && step == EraseStep.confirm);
   }

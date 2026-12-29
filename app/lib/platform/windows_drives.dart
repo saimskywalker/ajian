@@ -1,6 +1,5 @@
-import 'package:flutter/foundation.dart';
-
 import '../engine/native_bridge.dart';
+import '../util/log.dart';
 import 'drives.dart';
 
 /// THE SWITCH for reading drives directly on Windows.
@@ -42,7 +41,7 @@ class WindowsDriveService implements DriveService {
     try {
       return parseWindowsDrives(await _call(const {'method': 'drives'}));
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: the drives could not be listed: $error');
+      logError('the drives could not be listed', error);
       return const [];
     }
   }

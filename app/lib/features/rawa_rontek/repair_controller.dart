@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/mock_repairer.dart';
@@ -8,6 +7,7 @@ import '../../engine/native_bridge.dart';
 import '../../engine/repairer.dart';
 import '../../engine/rust_repairer.dart';
 import '../../state/providers.dart';
+import '../../util/log.dart';
 import 'repair_place.dart';
 
 /// The engine's repairer, or one that only plays in a demo. `null` where the
@@ -109,7 +109,7 @@ class RepairController extends Notifier<RepairFlow> {
     try {
       return _repairer.shown(path);
     } on Object catch (error) {
-      debugPrint('Ajian: the path: $error');
+      logError('the path', error);
       return Uri.encodeFull(path);
     }
   }
@@ -123,7 +123,7 @@ class RepairController extends Notifier<RepairFlow> {
       final path = await ask();
       if (path != null && ref.mounted) use(path);
     } on Object catch (error) {
-      debugPrint('Ajian: the file dialog: $error');
+      logError('the file dialog', error);
       if (!ref.mounted || state.step == RepairStep.running) return;
       _go(
         state.step,
@@ -223,7 +223,7 @@ class RepairController extends Notifier<RepairFlow> {
         output: output,
       );
     } on Object catch (error) {
-      debugPrint('Ajian: the repair: $error');
+      logError('the repair', error);
       _prepare(
         reference: reference,
         folder: folder,
@@ -245,7 +245,7 @@ class RepairController extends Notifier<RepairFlow> {
       _repairer.stop(job);
       _poll();
     } on Object catch (error) {
-      debugPrint('Ajian: the stop: $error');
+      logError('the stop', error);
     }
   }
 
@@ -274,7 +274,7 @@ class RepairController extends Notifier<RepairFlow> {
     try {
       repairer?.close(job);
     } on Object catch (error) {
-      debugPrint('Ajian: the job $job: $error');
+      logError('the job', error);
     }
   }
 
@@ -285,7 +285,7 @@ class RepairController extends Notifier<RepairFlow> {
       status = _repairer.poll(job);
       _misses = 0;
     } on Object catch (error) {
-      debugPrint('Ajian: the state: $error');
+      logError('the state', error);
       if (++_misses >= _maxMisses) _giveUp(job);
       return;
     }

@@ -1,9 +1,8 @@
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
-
 import '../../engine/models.dart';
 import '../../platform/drives.dart';
+import '../../util/log.dart';
 import '../home/copy_controller.dart';
 import '../restore/destination_rule.dart';
 
@@ -68,8 +67,7 @@ Future<String> newVideoPath(
       number++;
     }
   } on Object catch (error) {
-    // Without the error's own words, which may hold the path.
-    debugPrint('Ajian: the name of the new file: ${error.runtimeType}');
+    logError('the name of the new file', error);
   }
   return path(number);
 }

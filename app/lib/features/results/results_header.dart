@@ -8,6 +8,7 @@ import '../../router.dart';
 import '../../state/providers.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import '../scan/session_controller.dart';
 import '../shared/source_text.dart';
 
@@ -23,7 +24,7 @@ class ResultsHeader extends ConsumerWidget {
     try {
       await ref.read(engineProvider).releaseDrive(session.id);
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: the drive was not released: ${error.message}');
+      logError('the drive was not released', error);
       if (error.message == driveInUseFailure) {
         messages.showSnackBar(SnackBar(content: Text(l.driveInUse)));
       }

@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../util/log.dart';
 import 'engine.dart';
 import 'native_bridge.dart';
 
@@ -219,7 +220,7 @@ class RustEngine implements Engine {
               ..driveOpen = device is String && info['device_open'] != false;
       } on Object catch (error) {
         // A damaged or foreign file is not a session to show.
-        debugPrint('Ajian: skipped session file ${file.path}: $error');
+        logError('a session file was skipped', error);
       }
     }
   }();
@@ -317,7 +318,7 @@ class RustEngine implements Engine {
     try {
       state = _map(bridge.callSync({'method': 'scan_poll', 'job': job}));
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: scan ${session.id}: $error');
+      logError('the scan', error);
       _endScan(session, ScanStatus.stopped, brokenFailure);
       return;
     }
@@ -329,8 +330,8 @@ class RustEngine implements Engine {
       _ => ScanStatus.stopped,
     };
     final error = state['error'] is String ? state['error'] as String : null;
-    if (error != null) debugPrint('Ajian: scan ${session.id} failed: $error');
     final shown = error == null ? null : _failure(error, brokenFailure);
+    if (error != null) logError('the scan', error, code: shown);
     final stage = switch (state['stage']) {
       'permission' => ScanStage.permission,
       'filesystem' => ScanStage.filesystem,
@@ -422,7 +423,7 @@ class RustEngine implements Engine {
     try {
       bridge.callSync({'method': 'job_close', 'job': job});
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: $error');
+      logError('job_close', error);
     }
   }
 
@@ -432,7 +433,7 @@ class RustEngine implements Engine {
     try {
       bridge.callSync({'method': method, 'job': job});
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: $method: $error');
+      logError('the scan', error, code: method);
     }
     _pollScan(session);
   }
@@ -491,7 +492,7 @@ class RustEngine implements Engine {
     try {
       await bridge.call({'method': 'session_discard', 'session': session.path});
     } on EngineFailure catch (error) {
-      debugPrint('Ajian: session_discard: $error');
+      logError('session_discard', error);
     }
   }
 
@@ -549,7 +550,7 @@ class RustEngine implements Engine {
         if (states[index] == false) session.driveOpen = false;
       }
     } on Object catch (error) {
-      debugPrint('Ajian: device_status: $error');
+      logError('device_status', error);
     }
   }
 
@@ -968,7 +969,7 @@ class RustEngine implements Engine {
         // The engine refused, for one because the destination holds the
         // image or lies on the drive. Nothing was written.
         final failure = _failure(error.message, refusedFailure);
-        _logRestore(failure, error.message);
+        logError('restore', error, code: failure);
         finish(
           RestoreSummary(
             saved: 0,
@@ -1001,7 +1002,7 @@ class RustEngine implements Engine {
         try {
           state = _map(bridge.callSync({'method': 'restore_poll', 'job': job}));
         } on EngineFailure catch (error) {
-          debugPrint('Ajian: restore: $error');
+          logError('restore', error);
           timer?.cancel();
           if (!cancelled) unawaited(out.close());
           return;
@@ -1022,7 +1023,11 @@ class RustEngine implements Engine {
           for (final entry in state['results'] as List) {
             final result = _map(entry);
             if (result['error'] case final String error) {
-              debugPrint('Ajian: not restored, item ${result['id']}: $error');
+              logError(
+                'an item',
+                '${result['id']}: $error',
+                code: 'not_restored',
+              );
             }
           }
         }
@@ -1031,7 +1036,7 @@ class RustEngine implements Engine {
         final failed = _int(state['failed']) - unreadable;
         final error = state['error'];
         final failure = error is String ? _failure(error, brokenFailure) : null;
-        if (failure != null) _logRestore(failure, error as String);
+        if (failure != null) logError('restore', error, code: failure);
         finish(
           RestoreSummary(
             saved: saved,
@@ -1084,18 +1089,13 @@ class RustEngine implements Engine {
         try {
           bridge.callSync({'method': 'device_close', 'session': session.path});
         } on EngineFailure catch (error) {
-          debugPrint('Ajian: device_close: $error');
+          logError('device_close', error);
         }
       }
       unawaited(session.events.close());
     }
     unawaited(_sourceEvents.close());
   }
-
-  /// The engine's words may name a recovered file or a folder of the user:
-  /// they are for whoever develops the app, not for the log of a release.
-  static void _logRestore(String failure, String message) =>
-      debugPrint('Ajian: restore: $failure${kDebugMode ? ': $message' : ''}');
 
   /// Which of the failures the interface has words for [message] is;
   /// [otherwise] for one it has none for. The engine's words are for the log.
