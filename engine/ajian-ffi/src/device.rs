@@ -1191,8 +1191,8 @@ mod tests {
         let folder = Folder::new("card-unsure");
         let reader = Slot::new(vec![7u8; 4 * CACHE_BLOCK]);
         let device = watched(&folder, &reader);
-        // Once through the cache, and once without it.
-        reader.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned()); 2].into());
+        // Once through the cache and once without it, and four times each.
+        reader.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned()); 8].into());
         let mut buf = [0u8; 16];
         assert!(device.read_at(0, &mut buf).is_err());
         assert!(!device.gone());

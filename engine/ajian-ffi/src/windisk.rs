@@ -21,7 +21,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use ajian_broker::disk::{Bus, Description};
 pub(crate) use ajian_broker::disk::{MEDIA_CHANGED, is_disconnect};
 
-use crate::watch::{CHANGED_TRIES, Count, READY_TRIES};
+use crate::watch::{Count, READY_TRIES, UNCLEAR_TRIES};
 use crate::wire::DriveKind;
 
 /// Whether there is a card or disk in the drive.
@@ -153,7 +153,7 @@ fn medium_of(
             Count::NotReady => {}
             Count::Changed => {
                 changed = changed.saturating_add(1);
-                if changed >= CHANGED_TRIES {
+                if changed >= UNCLEAR_TRIES {
                     return Err(Unknown);
                 }
             }
