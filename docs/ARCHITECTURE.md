@@ -71,12 +71,25 @@ How the broker gets its rights, per platform:
 |---|---|---|
 | Linux | udisks2 `OpenForBackup` over D-Bus returns a read-only file descriptor after a polkit prompt; no root process at all. Fallback: `pkexec ajian-broker`. | `pkexec ajian-broker` with a polkit policy shipped in the package. |
 | macOS | `/usr/libexec/authopen` opens the device after an administrator prompt and passes the descriptor back over a socket, as disk imaging tools do. No helper installed. | Privileged helper registered with `SMAppService`, installed on first use of Lebur Saketi. |
-| Windows | Broker started with a UAC prompt (`ShellExecute` with `runas`) for the session; it opens `\\.\PhysicalDriveN` and duplicates the handle into the app process. | Same broker. |
+| Windows | `ajian-broker.exe`, started with a UAC prompt (`ShellExecuteEx` with `runas`) for one drive: it opens `\\.\PhysicalDriveN` read-only, duplicates the handle into the app process and ends. | Same broker. |
 
 On Unix, descriptors are passed with `SCM_RIGHTS`. Where passing a handle is
 not practical, the broker serves read requests over the socket instead; the
 engine does not see the difference, because both sit behind the same
 `ReadAt` trait.
+
+**On Windows** the broker's whole input is its command line: the drive's
+number, and the process number and start time of the app. Its whole output is
+its exit code: the handle's value in the app process, or a refusal. There is
+no pipe, so nothing to squat on, listen to or impersonate through. The broker
+gives a handle only to the `ajian.exe` that lies next to it and started at
+that very moment, and only to an external drive. The app takes the handle
+only once Windows confirms that it is that drive and can only read. The exit
+code alone is of no use to another process: the handle exists in the app only.
+Not covered: a program of the same user that opens the app's process, takes it
+over or copies the handle out of it, since Windows has no border between
+programs of one user; and, until both programs are signed, one that replaced
+them in a folder the user can write to.
 
 ### ajian-core: the engine
 
@@ -120,7 +133,7 @@ engine/
 ├─ ajian-core      API used by the app and the internal tool
 ├─ ajian-ffi       C ABI for the app: JSON requests, jobs, previews
 ├─ ajian-dev       internal command for tests and the benchmark; never shipped
-├─ ajian-broker    privileged helper (binary)
+├─ ajian-broker    privileged helper (binary); so far read access on Windows
 └─ ajian-worker    sandboxed decoder (binary; links the C libraries)
 ```
 
