@@ -177,7 +177,7 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             open: device::are_open(&sessions),
         }),
         Request::DeviceClose { session } => {
-            device::release(&session);
+            device::release(&session)?;
             json(())
         }
         Request::Page {
@@ -235,7 +235,7 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             &session,
             ids,
             &dest,
-            folder.as_deref(),
+            &folder,
         )?),
         Request::RestorePoll { job } => json(jobs::restore(job)?.snapshot()),
         Request::RestoreCancel { job } => {

@@ -15,15 +15,18 @@
 //!
 //! Only the registry is read: no device is opened and nothing prompts.
 //!
-//! The `unsafe` here is `statfs`, `gethostname` and calls into IOKit and
-//! CoreFoundation, wrapped so that every object is released once.
+//! The `unsafe` here is `statfs`, `gethostname` and calls into IOKit,
+//! CoreFoundation and SystemConfiguration, wrapped so that every object is
+//! released once.
 #![allow(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
 use std::io;
 use std::mem;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -71,6 +74,12 @@ unsafe extern "C" {
     fn CFNumberGetValue(number: CfRef, kind: isize, value: *mut c_void) -> u8;
 }
 
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCopyComputerName(store: CfRef, encoding: *mut u32) -> CfRef;
+    fn SCDynamicStoreCopyLocalHostName(store: CfRef) -> CfRef;
+}
+
 /// `kCFStringEncodingUTF8`.
 const UTF8: u32 = 0x0800_0100;
 
@@ -97,25 +106,12 @@ impl Cf {
         let key = Self::string(key)?;
         // SAFETY: both objects are held, and the type is checked before the
         // object is used as a dictionary. The value belongs to the
-        // dictionary, which outlives its use here; its type is checked too.
-        // At most the length of `buffer` is written, with a zero at the end.
+        // dictionary, which outlives its use here.
         unsafe {
             if CFGetTypeID(self.0) != CFDictionaryGetTypeID() {
                 return None;
             }
-            let value = CFDictionaryGetValue(self.0, key.0);
-            if value.is_null() || CFGetTypeID(value) != CFStringGetTypeID() {
-                return None;
-            }
-            let mut buffer: [c_char; 128] = [0; 128];
-            if CFStringGetCString(value, buffer.as_mut_ptr(), 128, UTF8) == 0 {
-                return None;
-            }
-            Some(
-                CStr::from_ptr(buffer.as_ptr())
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+            text_of(CFDictionaryGetValue(self.0, key.0))
         }
     }
 
@@ -130,6 +126,26 @@ impl Cf {
         };
         got.then_some(value)
     }
+}
+
+/// The text `string` is, if it is one of a reasonable length.
+///
+/// # Safety
+///
+/// `string` is null or an object that lives until this returns.
+unsafe fn text_of(string: CfRef) -> Option<String> {
+    let mut buffer: [c_char; 512] = [0; 512];
+    // SAFETY: the caller vouches for the object; its type is checked before
+    // it is used as a string. At most the length of `buffer` is written, with
+    // a zero at the end.
+    let got = unsafe {
+        !string.is_null()
+            && CFGetTypeID(string) == CFStringGetTypeID()
+            && CFStringGetCString(string, buffer.as_mut_ptr(), 512, UTF8) != 0
+    };
+    // SAFETY: the buffer was filled and ends with a zero.
+    got.then(|| unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy())
+        .map(|text| text.into_owned())
 }
 
 impl Drop for Cf {
@@ -189,10 +205,6 @@ impl Held {
         ))
     }
 }
-
-/// The registry did not answer, or changed meanwhile.
-#[derive(Debug)]
-struct Unknown;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Attachment {
@@ -295,15 +307,24 @@ pub(crate) struct Identity {
     pub(crate) chain: Chain,
 }
 
-/// The disk named `name`, such as `disk4`, as the system knows it now.
-pub(crate) fn identify(name: &str) -> Option<Identity> {
-    let entry = find(name)?;
+/// The registry did not answer, or changed meanwhile.
+#[derive(Debug)]
+pub(crate) struct Unknown;
+
+/// The disk named `name`, such as `disk4`, as the system knows it now;
+/// `None` when it knows no such disk.
+pub(crate) fn identify(name: &str) -> std::result::Result<Option<Identity>, Unknown> {
+    let Some(entry) = find(name) else {
+        return Ok(None);
+    };
     let number = |key| entry.property(key)?.number();
-    Some(Identity {
-        id: entry.medium().ok()??,
-        device: (number(c"BSD Major")?, number(c"BSD Minor")?),
-        chain: chain(&entry)?,
-    })
+    Ok(Some(Identity {
+        id: entry.medium()?.ok_or(Unknown)?,
+        device: number(c"BSD Major")
+            .zip(number(c"BSD Minor"))
+            .ok_or(Unknown)?,
+        chain: chain(&entry).ok_or(Unknown)?,
+    }))
 }
 
 impl Identity {
@@ -343,10 +364,21 @@ struct Mount {
 /// The volume that holds `path`.
 fn mount_of(path: &Path) -> io::Result<Mount> {
     let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `path` is a C string, and `info` a `statfs` to be filled.
+    mount(|info| unsafe { libc::statfs(path.as_ptr(), info) })
+}
+
+/// The volume that holds the open `file`, whatever its path leads to now.
+fn mount_of_open(file: &File) -> io::Result<Mount> {
+    // SAFETY: the file is open, and `info` a `statfs` to be filled.
+    mount(|info| unsafe { libc::fstatfs(file.as_raw_fd(), info) })
+}
+
+/// The volume that `ask` describes. It fills the struct or returns non-zero.
+fn mount(ask: impl FnOnce(*mut libc::statfs) -> c_int) -> io::Result<Mount> {
     // SAFETY: `statfs` is a plain C struct for which all zeros is valid.
     let mut info: libc::statfs = unsafe { mem::zeroed() };
-    // SAFETY: `path` is a C string and `info` a `statfs` to be filled.
-    if unsafe { libc::statfs(path.as_ptr(), &raw mut info) } != 0 {
+    if ask(&raw mut info) != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the kernel ends both names with a zero inside their arrays,
@@ -416,37 +448,73 @@ fn bare(name: &str) -> String {
         .collect()
 }
 
-/// Whether `server` is another computer than this one, whose name is `own`.
-/// `false` as well when that is not known. `resolve` gives the addresses of
-/// a server, `is_here` says whether one is this computer's.
+/// The names this computer goes by; `None` when the system does not say all
+/// of them.
+struct OwnNames {
+    /// What it calls itself in a network, such as `rinis-mac.lan`.
+    host: Option<String>,
+    /// What Bonjour calls it: the name before `.local`.
+    local: Option<String>,
+    /// What its owner called it, which is the name of its shares.
+    computer: Option<String>,
+}
+
+impl OwnNames {
+    /// In the form of [`bare`]; `None` when one is not known.
+    fn all(&self) -> Option<[String; 3]> {
+        Some([
+            bare(self.host.as_deref()?.split('.').next()?),
+            bare(self.local.as_deref()?),
+            bare(self.computer.as_deref()?),
+        ])
+    }
+}
+
+/// `name` without the ` (2)` or `-2` the system adds to a name that is
+/// taken already.
+fn without_counter(name: &str) -> &str {
+    let rest = name.strip_suffix(')').unwrap_or(name);
+    let digits = rest.trim_end_matches(|c: char| c.is_ascii_digit());
+    if digits.len() == rest.len() {
+        return name;
+    }
+    digits
+        .strip_suffix(" (")
+        .or_else(|| digits.strip_suffix('-'))
+        .unwrap_or(name)
+}
+
+/// Whether `server` is another computer than this one, whose names are
+/// `own`. `false` as well when that is not known. `resolve` gives the
+/// addresses of a server; `is_here` says whether one is this computer's, or
+/// `None` when it cannot.
 fn is_elsewhere(
     server: &str,
-    own: Option<&str>,
+    own: &OwnNames,
     resolve: &dyn Fn(&str) -> Vec<SocketAddr>,
-    is_here: &dyn Fn(SocketAddr) -> bool,
+    is_here: &dyn Fn(SocketAddr) -> Option<bool>,
 ) -> bool {
-    let Some(own) = own.and_then(|own| own.split('.').next()).map(bare) else {
-        return false;
-    };
-    // Finder mounts a server it found by itself under its service's name,
-    // which has no address of its own to look up.
+    // Finder mounts a server it found by itself under its service's name.
     let service = server
         .split_once("._smb._tcp")
-        .or_else(|| server.split_once("._afpovertcp._tcp"));
-    if let Some((name, _)) = service {
-        let name = bare(name);
-        return !name.is_empty() && name != own;
-    }
-    let is_address = server.parse::<IpAddr>().is_ok() || server.contains(':');
-    if !is_address && server.split('.').next().map(bare) == Some(own) {
-        return false;
-    }
+        .or_else(|| server.split_once("._afpovertcp._tcp"))
+        .map(|(name, _)| name);
     let addresses = resolve(server);
-    !addresses.is_empty()
-        && addresses.iter().all(|address| {
-            let ip = address.ip().to_canonical();
-            !ip.is_loopback() && !ip.is_unspecified() && !is_here(*address)
-        })
+    if addresses.is_empty() {
+        // Such a name often has no address of its own to look up. Then it
+        // has to be unlike every name of this computer.
+        let (Some(name), Some(own)) = (service, own.all()) else {
+            return false;
+        };
+        let names = [bare(name), bare(without_counter(name))];
+        return names
+            .iter()
+            .all(|name| !name.is_empty() && !own.contains(name));
+    }
+    addresses.iter().all(|address| {
+        let ip = address.ip().to_canonical();
+        !ip.is_loopback() && !ip.is_unspecified() && is_here(*address) == Some(false)
+    })
 }
 
 fn resolve(server: &str) -> Vec<SocketAddr> {
@@ -457,13 +525,45 @@ fn resolve(server: &str) -> Vec<SocketAddr> {
 }
 
 /// Whether `address` is one of this computer's: only then can a socket have
-/// it. Nothing is sent.
-fn is_here(address: SocketAddr) -> bool {
-    UdpSocket::bind(address).is_ok()
+/// it. Nothing is sent. `None` when the system gives another reason than
+/// that the address is not here.
+fn is_here(address: SocketAddr) -> Option<bool> {
+    if let SocketAddr::V6(v6) = address
+        && v6.ip().is_unicast_link_local()
+        && v6.scope_id() == 0
+    {
+        // Without the network it belongs to, no socket can have it.
+        return None;
+    }
+    match UdpSocket::bind(address) {
+        Ok(_) => Some(true),
+        Err(error) => (error.raw_os_error() == Some(libc::EADDRNOTAVAIL)).then_some(false),
+    }
 }
 
-/// The name of this computer.
-fn own_name() -> Option<String> {
+/// The names of this computer.
+fn own_names() -> OwnNames {
+    // SAFETY: a null store stands for a temporary one, the encoding is not
+    // asked for, and the strings returned are ours.
+    let (computer, local) = unsafe {
+        (
+            Cf::new(SCDynamicStoreCopyComputerName(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            )),
+            Cf::new(SCDynamicStoreCopyLocalHostName(std::ptr::null())),
+        )
+    };
+    // SAFETY: the object is held by `name`.
+    let text = |name: Option<Cf>| name.and_then(|name| unsafe { text_of(name.0) });
+    OwnNames {
+        host: host_name(),
+        local: text(local),
+        computer: text(computer),
+    }
+}
+
+fn host_name() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: at most the length given is written to `buffer`; the last byte
     // stays zero, so there is an end whatever the system writes.
@@ -486,19 +586,33 @@ fn same_drive(source: &Chain, destination: &Chain) -> Option<bool> {
 /// partitions, or in a container inside one. An error when that cannot be
 /// said; then nothing may be written.
 pub(crate) fn folder_is_on(source: &Chain, folder: &Path) -> Result<bool> {
-    let mount = mount_of(folder).map_err(|e| format!("{UNKNOWN_DRIVE}: {e}"))?;
-    let same = match disk_in(&mount.from) {
-        Some(volume) => chain_of(volume).and_then(|chain| same_drive(source, &chain)),
-        None if !mount.local => server_of(&mount.filesystem, &mount.from)
-            .is_some_and(|server| is_elsewhere(&server, own_name().as_deref(), &resolve, &is_here))
-            .then_some(false),
-        None => None,
+    is_on(source, mount_of(folder))
+}
+
+/// As [`folder_is_on`], for a folder that is open.
+pub(crate) fn open_folder_is_on(source: &Chain, folder: &File) -> Result<bool> {
+    is_on(source, mount_of_open(folder))
+}
+
+fn is_on(source: &Chain, mount: io::Result<Mount>) -> Result<bool> {
+    let mount = mount.map_err(|e| format!("{UNKNOWN_DRIVE}: {e}"))?;
+    let same = if mount.local {
+        // What a share was mounted from may look like a disk as well.
+        disk_in(&mount.from)
+            .and_then(chain_of)
+            .and_then(|chain| same_drive(source, &chain))
+    } else {
+        server_of(&mount.filesystem, &mount.from)
+            .is_some_and(|server| is_elsewhere(&server, &own_names(), &resolve, &is_here))
+            .then_some(false)
     };
-    same.ok_or_else(|| format!("{UNKNOWN_DRIVE}: {}", folder.display()))
+    same.ok_or_else(|| format!("{UNKNOWN_DRIVE}: a {} volume", mount.filesystem))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
 
     #[test]
@@ -524,7 +638,7 @@ mod tests {
     #[test]
     fn an_unknown_disk_is_never_called_another_drive() {
         assert!(chain_of("disk9999").is_none());
-        assert!(identify("disk9999").is_none());
+        assert!(matches!(identify("disk9999"), Ok(None)));
         let source = chain_with(&[1], true);
         assert!(folder_is_on(&source, Path::new("/no/such/folder")).is_err());
         // A folder of the system itself, which is on no medium.
@@ -540,8 +654,28 @@ mod tests {
         assert!(volume.media.len() > 1, "{volume:?}");
         assert_eq!(same_drive(&volume, &volume), Some(true));
         assert_eq!(folder_is_on(&volume, Path::new("/")), Ok(true));
-        let disk = identify("disk0").unwrap();
+        let disk = identify("disk0").unwrap().unwrap();
         assert!(disk.chain.media.contains(&disk.id));
+    }
+
+    /// The disk this Mac runs from is a destination like any other for a
+    /// card that is scanned. Only the registry is read.
+    #[test]
+    fn the_internal_disk_is_accepted_for_another_source() {
+        let mount = mount_of(Path::new("/")).unwrap();
+        let system = chain_of(disk_in(&mount.from).unwrap()).unwrap();
+        if !system.real {
+            // A virtual machine, as some build servers are.
+            eprintln!("skipped: the system runs from no real disk");
+            return;
+        }
+        // No entry has this number: a card on no medium of this Mac.
+        let card = chain_with(&[u64::MAX], true);
+        let folder = std::env::temp_dir();
+        assert_eq!(folder_is_on(&card, &folder), Ok(false));
+        let open = File::open(&folder).unwrap();
+        assert_eq!(open_folder_is_on(&card, &open), Ok(false));
+        assert_eq!(open_folder_is_on(&system, &open), Ok(true));
     }
 
     fn chain_with(media: &[u64], real: bool) -> Chain {
@@ -625,28 +759,38 @@ mod tests {
     #[test]
     fn a_share_of_this_computer_is_not_elsewhere() {
         let here: IpAddr = "192.168.1.7".parse().unwrap();
-        let elsewhere = |server: &str| {
-            is_elsewhere(
-                server,
-                Some("Rinis-Mac.local"),
-                &|server| {
-                    let address = match server {
-                        "nas.local" => "192.168.1.9",
-                        "alias.lan" => "192.168.1.7",
-                        "localhost" => "127.0.0.1",
-                        "gone.lan" => return Vec::new(),
-                        other => other,
-                    };
-                    vec![SocketAddr::new(address.parse().unwrap(), 0)]
+        let resolve = |server: &str| {
+            let address = match server {
+                "nas.local" => "192.168.1.9",
+                "alias.lan" | "rinis-mac.local" | "RINIS-MAC" => "192.168.1.7",
+                "Answers._smb._tcp.local" | "odd.lan" => "192.168.1.8",
+                "Rini's iMac._afpovertcp._tcp.local" => "192.168.1.9",
+                "localhost" => "127.0.0.1",
+                other => match other.parse() {
+                    Ok(address) => return vec![SocketAddr::new(address, 0)],
+                    Err(_) => return Vec::new(),
                 },
-                &|address| address.ip() == here,
-            )
+            };
+            vec![SocketAddr::new(address.parse().unwrap(), 0)]
         };
+        // For one address the system gives no answer.
+        let unsure: IpAddr = "192.168.1.8".parse().unwrap();
+        let is_here = |address: SocketAddr| (address.ip() != unsure).then(|| address.ip() == here);
+        let names = |host: Option<&str>| OwnNames {
+            host: host.map(str::to_owned),
+            local: Some("Rinis-MacBook".to_owned()),
+            computer: Some("Rini's iMac".to_owned()),
+        };
+        let own = names(Some("rinis-mac.lan"));
+        let elsewhere = |server: &str| is_elsewhere(server, &own, &resolve, &is_here);
         for server in [
             "nas.local",
             "10.0.0.5",
             "2001:db8::2",
             "NAS._smb._tcp.local",
+            "NAS (2)._smb._tcp.local",
+            // Its address is known, whatever it is called.
+            "Rini's iMac._afpovertcp._tcp.local",
         ] {
             assert!(elsewhere(server), "{server}");
         }
@@ -660,20 +804,38 @@ mod tests {
             "alias.lan",
             "rinis-mac.local",
             "RINIS-MAC",
+            // Each name of this computer, and the one it takes when its own
+            // is in use.
             "Rini's Mac._smb._tcp.local",
+            "Rinis-MacBook._smb._tcp.local",
+            "Rini's iMac._smb._tcp.local",
+            "Rini's iMac (2)._smb._tcp.local",
+            "Rinis-MacBook-3._smb._tcp.local",
+            // Nobody can say.
+            "Answers._smb._tcp.local",
+            "odd.lan",
             "gone.lan",
+            "\u{96fb}\u{8166}._smb._tcp.local",
+            "._smb._tcp.local",
         ] {
             assert!(!elsewhere(server), "{server}");
         }
-        assert!(!is_elsewhere("nas", None, &|_| Vec::new(), &|_| false));
+        // Without all of its own names, only an address can tell.
+        let own = names(None);
+        let elsewhere = |server: &str| is_elsewhere(server, &own, &resolve, &is_here);
+        assert!(!elsewhere("NAS._smb._tcp.local"));
+        assert!(elsewhere("nas.local"));
     }
 
     #[test]
-    fn this_computers_own_addresses_are_known() {
-        assert!(is_here("127.0.0.1:0".parse().unwrap()));
+    fn this_computers_own_addresses_and_names_are_known() {
+        let here = |address: &str| is_here(address.parse().unwrap());
+        assert_eq!(here("127.0.0.1:0"), Some(true));
         // Reserved for documents; no computer has it.
-        assert!(!is_here("192.0.2.1:0".parse().unwrap()));
-        assert!(own_name().is_some());
+        assert_eq!(here("192.0.2.1:0"), Some(false));
+        assert_eq!(here("[fe80::1]:0"), None);
+        assert!(own_names().host.is_some());
+        assert!(own_names().local.is_some());
     }
 
     /// `AJIAN_TEST_MEDIA` lists media of attached disk images, separated by

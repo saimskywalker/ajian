@@ -103,9 +103,94 @@ impl Ranges {
     }
 }
 
+/// Ranges that failed to read, the smallest ones only: a range that holds
+/// another one of these fails because of that one.
+#[derive(Debug, Default)]
+pub(crate) struct Failures {
+    /// By start. None holds another, so their ends ascend as well.
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl Failures {
+    pub(crate) fn add(&mut self, start: u64, end: u64) {
+        if start >= end || self.within(start, end) {
+            return;
+        }
+        while let Some((&from, &to)) = self.ranges.range(..=start).next_back() {
+            if to < end {
+                break;
+            }
+            self.ranges.remove(&from);
+        }
+        if self.ranges.len() < MAX_RANGES {
+            self.ranges.insert(start, end);
+        }
+    }
+
+    /// Whether something that failed lies completely between `start` and
+    /// `end`: then reading all of that fails, too.
+    pub(crate) fn within(&self, start: u64, end: u64) -> bool {
+        let first = self.ranges.range(start..).next();
+        first.is_some_and(|(_, &to)| to <= end)
+    }
+
+    /// Whether something that failed has a byte between `start` and `end`.
+    /// The rest of it may be what is bad.
+    pub(crate) fn touches(&self, start: u64, end: u64) -> bool {
+        let last = self.ranges.range(..end).next_back();
+        last.is_some_and(|(_, &to)| to > start)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_smallest_failures_are_kept() {
+        let mut failed = Failures::default();
+        failed.add(0, 100);
+        assert!(failed.within(0, 100) && failed.within(0, 200));
+        // A part of it may be fine.
+        assert!(!failed.within(0, 99) && failed.touches(0, 1));
+        failed.add(40, 60);
+        failed.add(50, 70);
+        failed.add(30, 90);
+        assert_eq!(
+            failed.ranges.into_iter().collect::<Vec<_>>(),
+            [(40, 60), (50, 70)]
+        );
+    }
+
+    #[test]
+    fn failures_match_a_plain_list() {
+        let mut failed = Failures::default();
+        let mut list: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 3u64;
+        let mut next = |limit: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(11);
+            (seed >> 33) % limit
+        };
+        for _ in 0..200 {
+            for _ in 0..50 {
+                let start = next(200);
+                let end = start + 1 + next(20);
+                let within = list.iter().any(|&(a, b)| a >= start && b <= end);
+                let touches = list.iter().any(|&(a, b)| a < end && b > start);
+                assert_eq!(failed.within(start, end), within);
+                assert_eq!(failed.touches(start, end), touches);
+            }
+            let start = next(200);
+            let end = start + 1 + next(20);
+            failed.add(start, end);
+            if !list.iter().any(|&(a, b)| a >= start && b <= end) {
+                list.retain(|&(a, b)| a > start || b < end);
+                list.push((start, end));
+            }
+        }
+    }
 
     fn all(ranges: &Ranges) -> Vec<(u64, u64)> {
         ranges.ranges.iter().map(|(&a, &b)| (a, b)).collect()

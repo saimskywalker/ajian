@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,9 +16,9 @@ use ajian_model::{FoundItem, Kind, State};
 use ajian_session::{Health, Session, SourceInfo};
 use serde::Serialize;
 
-use crate::device::{self, DISCONNECTED, Device, Expected, IDENTIFIER_PREFIX};
+use crate::device::{self, DISCONNECTED, Device, Expected, IDENTIFIER_PREFIX, InUse};
 use crate::jobs::{self, Job, lock};
-use crate::ranges::Ranges;
+use crate::ranges::{Failures, Ranges};
 use crate::wire::{DriveKind, KindCounts};
 use crate::{
     DEEP_STAGE, DRIVE_KIND_STAGE, FINISHED_STAGE, Result, UNREADABLE_STAGE, UNSEARCHED_STAGE,
@@ -163,6 +164,15 @@ impl ScanJob {
         !self.stopping()
     }
 
+    /// Counts bytes read to judge files as progress of the filesystem pass,
+    /// which has no other. The deep scan has its own.
+    fn checked(&self, bytes: u64) {
+        let mut state = lock(&self.state);
+        if state.stage == Stage::Filesystem {
+            state.scanned = state.scanned.saturating_add(bytes).min(state.total);
+        }
+    }
+
     fn finish(&self, status: Status, failure: Option<Failure>) {
         let mut state = lock(&self.state);
         state.stage = Stage::Done;
@@ -174,10 +184,110 @@ impl ScanJob {
     }
 }
 
+/// The source as a scan reads it.
+///
+/// Once the scan is told to stop, every read fails: no pass over the source
+/// goes on, wherever it is. A place that could not be read is not read again
+/// by the same scan: a failing drive may take seconds to say so each time,
+/// and searching for the rest of a file asks for the same place over and
+/// over. A smaller piece of it is still tried. Previews and restores read
+/// the source itself, so that they do try again.
+struct ScanSource {
+    inner: Arc<dyn ReadAt>,
+    job: Arc<ScanJob>,
+    /// The source once more, when it is a drive.
+    device: Option<Arc<Device>>,
+    failures: Mutex<Failures>,
+    /// Set once a read failed only because the scan is stopping.
+    refused: AtomicBool,
+}
+
+/// The smallest piece a bad place is narrowed down to: a sector of most
+/// drives.
+const NARROW: u64 = 4096;
+
+impl ScanSource {
+    fn new(job: &Arc<ScanJob>, inner: Arc<dyn ReadAt>, device: Option<Arc<Device>>) -> Self {
+        Self {
+            inner,
+            job: Arc::clone(job),
+            device,
+            failures: Mutex::default(),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// Finds what is bad between `start` and `end`, where a read failed, by
+    /// halves. A range that overlaps an earlier one and fails as well is
+    /// likely to be asked for with yet another start, so this is worth a few
+    /// more reads.
+    fn narrow(&self, mut start: u64, mut end: u64) -> (u64, u64) {
+        let mut buffer = Vec::new();
+        while end.saturating_sub(start) > NARROW && !self.job.stopping() {
+            let half = end.saturating_sub(start).div_ceil(2);
+            let Some(middle) = start
+                .saturating_add(half)
+                .checked_next_multiple_of(NARROW)
+                .filter(|&middle| middle < end)
+            else {
+                break;
+            };
+            let Ok(len) = usize::try_from(middle.saturating_sub(start)) else {
+                break;
+            };
+            buffer.resize(len, 0u8);
+            if self.inner.read_exact_at(start, &mut buffer).is_err() {
+                end = middle;
+            } else {
+                start = middle;
+            }
+        }
+        (start, end)
+    }
+}
+
+impl ReadAt for ScanSource {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        let failed = |why: &str| ajian_io::Error::Read {
+            offset,
+            source: io::Error::other(why.to_owned()),
+        };
+        if !self.job.may_go_on() {
+            self.refused.store(true, Ordering::Relaxed);
+            return Err(failed("the scan was stopped"));
+        }
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let end = offset.saturating_add(len).min(self.size());
+        if lock(&self.failures).within(offset, end) {
+            if let Some(device) = &self.device {
+                device.lost(offset, end);
+            }
+            return Err(failed("this place could not be read before"));
+        }
+        let result = self.inner.read_at(offset, buf);
+        if result.is_err() && !self.device.as_ref().is_some_and(|device| device.gone()) {
+            let near = lock(&self.failures).touches(offset, end);
+            let (from, to) = if near {
+                self.narrow(offset, end)
+            } else {
+                (offset, end)
+            };
+            lock(&self.failures).add(from, to);
+        }
+        result
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
 /// Stores found items in the session, a batch at a time.
 struct Writer<'a> {
     job: &'a ScanJob,
     input: &'a Input,
+    /// How many bytes may still be read only to judge files.
+    health_left: u64,
     session: Session,
     batch: Vec<FoundItem>,
     flushed: Instant,
@@ -212,9 +322,12 @@ impl Writer<'_> {
         match self.session.add_items(&self.batch) {
             Ok(ids) => {
                 for (id, item) in ids.into_iter().zip(&self.batch) {
-                    let health = health(self.job, self.input, item);
-                    if self.input.gone() {
-                        // The drive left, which says nothing about the file.
+                    if self.job.stopping() {
+                        break;
+                    }
+                    let health = health(self.job, self.input, item, &mut self.health_left);
+                    if self.input.gone() || self.job.stopping() {
+                        // Then a failed read says nothing about the file.
                         break;
                     }
                     if let Some(health) = health {
@@ -262,23 +375,29 @@ impl ReadAt for Traced<'_> {
 /// How much is read at a time to see whether it can be.
 const PROBE: usize = 1 << 20;
 
+/// How much of a drive one scan reads only to see whether files can be read
+/// completely. Without a limit, a card full of long videos would take as long
+/// as a deep scan before the first result of one.
+const HEALTH_BUDGET: u64 = 4 << 30;
+
 /// Judges `item` by its structure; `None` when that says nothing.
 ///
 /// Following a structure skips most of a video: its media data has no
 /// structure. On a drive with bad sectors those bytes may be unreadable, so
 /// a file from a drive only counts as intact once all of it was read. That
-/// is done for deleted files. A file that is still there is left unjudged
-/// instead of reading all of the drive's used space.
-fn health(job: &ScanJob, input: &Input, item: &FoundItem) -> Option<Health> {
+/// is done for deleted files, as long as `budget` lasts. A file that is
+/// still there is left unjudged instead of reading all of the drive's used
+/// space.
+fn health(job: &ScanJob, input: &Input, item: &FoundItem, budget: &mut u64) -> Option<Health> {
     if input.device.is_none() {
-        return match ajian_core::structure(input.source.as_ref(), item) {
+        return match ajian_core::structure(&input.source, item) {
             Structure::Whole => Some(Health::Intact),
             Structure::Cut => Some(Health::Partial),
             Structure::Unknown => None,
         };
     }
     let source = Traced {
-        inner: input.source.as_ref(),
+        inner: &input.source,
         seen: Mutex::default(),
     };
     match ajian_core::structure(&source, item) {
@@ -287,27 +406,31 @@ fn health(job: &ScanJob, input: &Input, item: &FoundItem) -> Option<Health> {
         Structure::Whole => {}
     }
     let seen = source.seen.into_inner().unwrap_or_default();
-    let mut buffer = Vec::new();
+    let mut unseen = Vec::new();
     let mut left = item.size;
     for extent in &item.extents {
         let len = extent.len.min(left);
         left = left.saturating_sub(len);
-        for (mut at, end) in seen.missing(extent.offset, extent.offset.saturating_add(len)) {
-            if item.state != State::Deleted {
-                return None;
+        unseen.extend(seen.missing(extent.offset, extent.offset.saturating_add(len)));
+    }
+    let total = unseen.iter().fold(0u64, |sum, (at, end)| {
+        sum.saturating_add(end.saturating_sub(*at))
+    });
+    if total > 0 && (item.state != State::Deleted || total > *budget) {
+        return None;
+    }
+    let mut buffer = vec![0u8; PROBE.min(usize::try_from(total).unwrap_or(PROBE))];
+    for (mut at, end) in unseen {
+        while at < end {
+            let want = usize::try_from(end.saturating_sub(at)).map_or(PROBE, |n| n.min(PROBE));
+            let part = buffer.get_mut(..want)?;
+            let step = u64::try_from(want).ok()?;
+            *budget = budget.saturating_sub(step);
+            if input.source.read_exact_at(at, part).is_err() {
+                return (!job.stopping()).then_some(Health::Partial);
             }
-            buffer.resize(PROBE, 0u8);
-            while at < end {
-                if !job.may_go_on() {
-                    return None;
-                }
-                let want = usize::try_from(end.saturating_sub(at)).map_or(PROBE, |n| n.min(PROBE));
-                let part = buffer.get_mut(..want)?;
-                if input.source.read_exact_at(at, part).is_err() {
-                    return Some(Health::Partial);
-                }
-                at = at.saturating_add(u64::try_from(want).ok()?);
-            }
+            job.checked(step);
+            at = at.saturating_add(step);
         }
     }
     Some(Health::Intact)
@@ -328,12 +451,8 @@ pub(crate) fn start(image: &Path, session_path: &Path, deep: bool, kinds: &[Kind
     let total = source.size();
     let source: Arc<dyn ReadAt> = Arc::new(source);
     let job = Arc::new(ScanJob::new(Stage::Filesystem, total));
-    spawn(job, session_path, deep, kinds, move |_| {
-        let input = Input {
-            source,
-            device: None,
-        };
-        Ok((input, session))
+    spawn(job, session_path, deep, kinds, move |job| {
+        Ok((Input::new(job, source, None), session))
     })
 }
 
@@ -370,7 +489,7 @@ pub(crate) fn start_device(scan: DeviceScan, deep: bool, kinds: &[Kind]) -> Resu
 }
 
 /// Opens the drive of `scan` and makes its session file.
-fn open_device(scan: DeviceScan) -> impl FnOnce(&ScanJob) -> Opened + Send + 'static {
+fn open_device(scan: DeviceScan) -> impl FnOnce(&Arc<ScanJob>) -> Opened + Send + 'static {
     move |job| {
         let not_read = |message: String, code| Failure {
             message,
@@ -405,22 +524,29 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&ScanJob) -> Opened + Send + 'st
             state.stage = Stage::Filesystem;
             state.total = size;
         }
-        let input = Input {
-            source: Arc::clone(&opened) as Arc<dyn ReadAt>,
-            device: Some(opened),
-        };
-        Ok((input, session))
+        let source = Arc::clone(&opened) as Arc<dyn ReadAt>;
+        Ok((Input::new(job, source, Some(opened)), session))
     }
 }
 
 /// What a job reads.
 struct Input {
-    source: Arc<dyn ReadAt>,
+    source: ScanSource,
     /// The source once more, when it is a drive that can be unplugged.
     device: Option<Arc<Device>>,
+    /// Keeps the drive from being let go of.
+    _in_use: Option<InUse>,
 }
 
 impl Input {
+    fn new(job: &Arc<ScanJob>, source: Arc<dyn ReadAt>, device: Option<Arc<Device>>) -> Self {
+        Self {
+            source: ScanSource::new(job, source, device.clone()),
+            _in_use: device.as_ref().map(InUse::new),
+            device,
+        }
+    }
+
     fn gone(&self) -> bool {
         self.device.as_ref().is_some_and(|device| device.gone())
     }
@@ -448,7 +574,7 @@ fn spawn(
     session_path: &Path,
     deep: bool,
     kinds: &[Kind],
-    open: impl FnOnce(&ScanJob) -> Opened + Send + 'static,
+    open: impl FnOnce(&Arc<ScanJob>) -> Opened + Send + 'static,
 ) -> Result<u64> {
     let id = jobs::add(Job::Scan(Arc::clone(&job)));
     let kinds = kinds.to_vec();
@@ -504,6 +630,7 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
     let writer = RefCell::new(Writer {
         job,
         input,
+        health_left: HEALTH_BUDGET,
         session,
         batch: Vec::new(),
         flushed: Instant::now(),
@@ -533,12 +660,18 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         if !kinds.is_empty() && !kinds.contains(&item.kind) {
             return;
         }
-        // The filesystem pass has no other place to wait.
+        // The filesystem pass is told of failed reads only by what is
+        // missing: with its last reads refused, it may misjudge a file.
+        let half_read = input.source.refused.load(Ordering::Relaxed);
+        if half_read && lock(&job.state).stage == Stage::Filesystem {
+            return;
+        }
+        // It has no other place to wait, either.
         job.may_go_on();
         writer.borrow_mut().add(item);
     };
     let outcome = ajian_core::scan(
-        input.source.as_ref(),
+        &input.source,
         ScanOptions { deep },
         &mut progress,
         &mut sink,
@@ -558,19 +691,25 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         // What was found so far is stored; the session is not finished.
         return Err(DISCONNECTED.to_owned());
     }
-    let summary = outcome.map_err(text)?;
-    if input.device.is_none() {
+    let summary = match outcome {
+        // It could not read on because it was told to stop.
+        Err(_) if job.stopping() => return Ok(false),
+        outcome => outcome.map_err(text)?,
+    };
+    if input.device.is_none() && !input.source.refused.load(Ordering::Relaxed) {
         let unreadable = summary.deep.map_or(0, |deep| deep.bytes_unreadable);
         note_unreadable(job, &mut session, unreadable);
     }
-    lock(&job.state).unsearched = summary.unsearched;
     let finished = !job.stopping();
+    // A pass that was cut short does not know what it would have found.
+    let unsearched = if finished { summary.unsearched } else { 0 };
+    lock(&job.state).unsearched = unsearched;
     if deep {
         session.checkpoint(DEEP_STAGE, deep_scanned).map_err(text)?;
     }
-    if summary.unsearched > 0 {
+    if unsearched > 0 {
         session
-            .checkpoint(UNSEARCHED_STAGE, summary.unsearched)
+            .checkpoint(UNSEARCHED_STAGE, unsearched)
             .map_err(text)?;
     }
     if finished {
@@ -678,6 +817,109 @@ mod tests {
         let _ = fs::remove_dir_all(&folder);
     }
 
+    /// A source with one bad block that counts how often it is asked.
+    struct Failing {
+        size: u64,
+        bad: std::ops::Range<u64>,
+        failed: std::sync::atomic::AtomicU32,
+    }
+
+    impl ReadAt for Failing {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+            let end = offset + buf.len() as u64;
+            if offset < self.bad.end && self.bad.start < end {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                return Err(ajian_io::Error::Read {
+                    offset,
+                    source: io::Error::other("bad sector"),
+                });
+            }
+            buf.fill(1);
+            Ok(buf.len())
+        }
+
+        fn size(&self) -> u64 {
+            self.size
+        }
+    }
+
+    #[test]
+    fn a_bad_place_is_not_read_again_and_again() {
+        const KIB: u64 = 1024;
+        let drive = Arc::new(Failing {
+            size: 1024 * KIB,
+            bad: 300 * KIB..304 * KIB,
+            failed: std::sync::atomic::AtomicU32::new(0),
+        });
+        let job = Arc::new(ScanJob::new(Stage::Deep, 0));
+        let source = ScanSource::new(&job, Arc::clone(&drive) as Arc<dyn ReadAt>, None);
+        let read = |at: u64, len: u64| {
+            let mut buf = vec![0u8; usize::try_from(len).unwrap()];
+            source.read_exact_at(at, &mut buf).is_ok()
+        };
+        for _ in 0..100 {
+            assert!(!read(256 * KIB, 64 * KIB));
+        }
+        assert_eq!(drive.failed.load(Ordering::Relaxed), 1);
+        // The same place with every start there is, as a search for the rest
+        // of a file asks for it.
+        for _ in 0..10 {
+            for start in (200 * KIB..340 * KIB).step_by(512) {
+                let bad = start < 304 * KIB && start + 64 * KIB > 300 * KIB;
+                assert_eq!(read(start, 64 * KIB), !bad, "{start}");
+            }
+        }
+        // Of more than 1300 reads that touch it.
+        let failed = drive.failed.load(Ordering::Relaxed);
+        assert!(failed < 64, "{failed}");
+        // Everything around it is still read.
+        assert!(read(256 * KIB, 44 * KIB) && read(304 * KIB, 16 * KIB));
+        // Stopping ends every read, also of what is fine.
+        job.stop();
+        assert!(!read(0, 512));
+        assert!(source.refused.load(Ordering::Relaxed));
+    }
+
+    /// Stopped in the filesystem pass, a scan ends at once, as stopped and
+    /// not as failed, and claims nothing.
+    #[test]
+    fn a_scan_stopped_in_the_filesystem_pass_ends_there() {
+        let folder = std::env::temp_dir().join(format!("ajian-stop-fs-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let image = folder.join("card.img");
+        fs::write(&image, vec![0u8; 4 << 20]).unwrap();
+        for deep in [false, true] {
+            let path = folder.join(format!("{deep}.ajian"));
+            let session = Session::create(
+                &path,
+                &SourceInfo {
+                    name: "x".to_owned(),
+                    size: 4 << 20,
+                    identifier: "x".to_owned(),
+                    started: 0,
+                },
+            )
+            .unwrap();
+            let job = Arc::new(ScanJob::new(Stage::Filesystem, 4 << 20));
+            job.set_paused(true);
+            let source = Arc::new(ImageFile::open(&image).unwrap());
+            spawn(Arc::clone(&job), &path, deep, &[], move |job| {
+                Ok((Input::new(job, source, None), session))
+            })
+            .unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(job.snapshot().stage, Stage::Filesystem);
+            job.stop();
+            let state = wait(&job, |state| state.stage == Stage::Done);
+            assert_eq!(state.status, Status::Stopped);
+            assert_eq!(
+                (state.error, state.unsearched, state.unreadable),
+                (None, 0, 0)
+            );
+        }
+        let _ = fs::remove_dir_all(&folder);
+    }
+
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = u32::try_from(body.len() + 8)
             .unwrap()
@@ -700,14 +942,15 @@ mod tests {
         let path = folder.join("drive");
         fs::write(&path, &video).unwrap();
         let size = video.len() as u64;
+        let job = Arc::new(ScanJob::new(Stage::Filesystem, size));
         let open = || {
             let device = device::open(&path, &Expected::default(), true, &|| false);
             let device = Arc::new(device.ok().unwrap());
-            Input {
-                source: Arc::clone(&device) as Arc<dyn ReadAt>,
-                device: Some(device),
-            }
+            let source = Arc::clone(&device) as Arc<dyn ReadAt>;
+            Input::new(&job, source, Some(device))
         };
+        let judge =
+            |input: &Input, item: &FoundItem| health(&job, input, item, &mut HEALTH_BUDGET.clone());
         let item = |state| {
             FoundItem::new(
                 size,
@@ -717,10 +960,16 @@ mod tests {
             )
         };
         let (deleted, existing) = (item(State::Deleted), item(State::Existing));
-        let job = ScanJob::new(Stage::Filesystem, 0);
-        assert_eq!(health(&job, &open(), &deleted), Some(Health::Intact));
+        assert_eq!(judge(&open(), &deleted), Some(Health::Intact));
+        // The app sees that something is going on.
+        let checked = job.snapshot().scanned;
+        assert!(checked > 2 << 20 && checked <= size, "{checked}");
         // Nobody read all of it, so nothing is claimed.
-        assert_eq!(health(&job, &open(), &existing), None);
+        assert_eq!(judge(&open(), &existing), None);
+        // Nor when that would take too long.
+        let mut budget = 1 << 20;
+        assert_eq!(health(&job, &open(), &deleted, &mut budget), None);
+        assert_eq!(budget, 1 << 20);
 
         let input = open();
         fs::OpenOptions::new()
@@ -729,14 +978,14 @@ mod tests {
             .unwrap()
             .set_len(2 << 20)
             .unwrap();
-        let structure = ajian_core::structure(input.source.as_ref(), &deleted);
+        let structure = ajian_core::structure(&input.source, &deleted);
         assert_eq!(structure, Structure::Whole);
-        assert_eq!(health(&job, &input, &deleted), Some(Health::Partial));
+        assert_eq!(judge(&input, &deleted), Some(Health::Partial));
         assert!(input.device.unwrap().unreadable() > 0);
         // Told to stop, it does not go on reading.
         fs::write(&path, &video).unwrap();
         job.stop();
-        assert_eq!(health(&job, &open(), &deleted), None);
+        assert_eq!(judge(&open(), &deleted), None);
         let _ = fs::remove_dir_all(&folder);
     }
 
@@ -744,9 +993,6 @@ mod tests {
     fn what_could_not_be_read_is_kept_with_the_session() {
         let folder = std::env::temp_dir().join(format!("ajian-lost-{}", std::process::id()));
         let (job, session) = paused(&folder);
-        // The file system pass is done: the scan waits before its first
-        // chunk of the deep scan.
-        wait(&job, |state| state.stage == Stage::Deep);
         fs::OpenOptions::new()
             .write(true)
             .open(folder.join("drive"))
@@ -761,7 +1007,7 @@ mod tests {
         let kept = stored.checkpoint_of(UNREADABLE_STAGE).unwrap();
         assert_eq!(kept, Some(2 << 20));
         drop(stored);
-        device::release(&session);
+        device::release(&session).unwrap();
         let _ = fs::remove_dir_all(&folder);
     }
 }

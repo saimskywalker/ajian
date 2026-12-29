@@ -1,6 +1,7 @@
 //! A restore on a thread of its own.
 
 use std::fs;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use ajian_core::Namer;
-use ajian_core::restore::{dest_holds_source, restore};
+use ajian_core::restore::{Volume, dest_holds_source, restore_on};
 use ajian_io::ReadAt;
 use ajian_session::{ItemId, Session};
 use serde::Serialize;
 
-use crate::device::{self, DISCONNECTED, Device, Source};
+use crate::device::{self, DISCONNECTED, Device, InUse, Source};
 use crate::jobs::{self, Job, lock};
 use crate::{Result, text};
 
@@ -114,24 +115,28 @@ fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
 
-/// A folder inside `dest` that does not exist yet: `name`, or `name (2)`
+/// Makes a folder inside `dest` that did not exist: `name`, or `name (2)`
 /// and so on. A restore never writes into a folder of an earlier one.
 fn new_folder(dest: &Path, name: &str) -> Result<PathBuf> {
+    let failed = |path: &Path, error| format!("{}: {error}", path.display());
+    fs::create_dir_all(dest).map_err(|error| failed(dest, error))?;
     for number in 1u32..1000 {
         let candidate = if number == 1 {
             dest.join(name)
         } else {
             dest.join(format!("{name} ({number})"))
         };
-        if !candidate.exists() {
-            return Ok(candidate);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(failed(&candidate, error)),
         }
     }
     Err("the destination already holds too many restores of this name".to_owned())
 }
 
-/// Starts restoring the items `ids` of the session into `dest`, or into a
-/// new folder `folder` inside it when one is named.
+/// Starts restoring the items `ids` of the session into a new folder
+/// `folder` inside `dest`.
 ///
 /// The session reads its open drive, or the image file `image`. Refuses a
 /// destination on that drive, or one that holds the image: writing there
@@ -141,12 +146,13 @@ pub(crate) fn start(
     session_path: &Path,
     ids: Vec<i64>,
     dest: &Path,
-    folder: Option<&str>,
+    folder: &str,
 ) -> Result<Started> {
     let session = Session::open(session_path).map_err(text)?;
     // One lookup for the reading and the check: a drive released meanwhile
     // must not leave the reading without the check.
     let Source { reader, device } = device::source_of(session_path, &session, image)?;
+    let in_use = device.as_ref().map(InUse::new);
     if let Some(drive) = &device {
         // First whether it is there: without it no destination can be judged.
         device::require(drive)?;
@@ -157,12 +163,17 @@ pub(crate) fn start(
     {
         return Err("the destination holds the image; choose another folder".to_owned());
     }
-    let target = match folder {
-        Some(name) if is_plain_name(name) => new_folder(dest, name)?,
-        Some(_) => return Err("the folder name is not valid".to_owned()),
-        None => dest.to_path_buf(),
+    if !is_plain_name(folder) {
+        return Err("the folder name is not valid".to_owned());
+    }
+    let target = new_folder(dest, folder)?;
+    let volume = match &device {
+        Some(drive) => Some(device::checked_volume(drive, &target).inspect_err(|_| {
+            // Empty, and only then removed.
+            let _ = fs::remove_dir(&target);
+        })?),
+        None => None,
     };
-    fs::create_dir_all(&target).map_err(|error| format!("{}: {error}", target.display()))?;
 
     let job = Arc::new(RestoreJob {
         cancel: AtomicBool::new(false),
@@ -184,9 +195,12 @@ pub(crate) fn start(
                     device.as_deref(),
                     &session,
                     &ids,
-                    &target,
+                    (&target, volume.as_ref()),
                 )
             }));
+            // Before the job says it is done: the app may let go of the drive
+            // right after that.
+            drop(in_use);
             let mut state = lock(&job.state);
             state.error = match outcome {
                 Ok(Ok(())) => None,
@@ -204,13 +218,14 @@ pub(crate) fn start(
     Ok(Started { job: id, folder })
 }
 
+/// Restores into the folder of `target`, as long as that is on its volume.
 fn run(
     job: &RestoreJob,
     source: &dyn ReadAt,
     device: Option<&Device>,
     session: &Session,
     ids: &[i64],
-    target: &Path,
+    (target, volume): (&Path, Option<&Volume>),
 ) -> Result<()> {
     // The whole size first, so the progress has an end from the start.
     let mut total = 0u64;
@@ -257,7 +272,7 @@ fn run(
         lock(&job.state).current = Some(relative.to_string_lossy().into_owned());
         // `restore` never overwrites, and reads the file back to compare it
         // with the source before it reports success.
-        match restore(source, &item, &path) {
+        match restore_on(volume, source, &item, &path) {
             Ok(bytes) => job.record(
                 item.size,
                 FileResult {
@@ -273,7 +288,14 @@ fn run(
                     error,
                     ajian_core::Error::Io(_) | ajian_core::Error::BadExtents
                 );
-                job.record(item.size, failed(text(error), unreadable), None);
+                let elsewhere = matches!(error, ajian_core::Error::OtherVolume { .. });
+                let error = text(error);
+                job.record(item.size, failed(error.clone(), unreadable), None);
+                if elsewhere {
+                    // What is there now was never checked, and may be the
+                    // drive being read.
+                    return Err(error);
+                }
             }
         }
     }
@@ -360,29 +382,71 @@ mod tests {
         // Even for a destination that would be refused as well.
         for dest in [&folder.0.join("card"), &new] {
             device::pull_out(&path);
-            let refused = start(None, &path, ids.clone(), dest, Some("Ajian")).err();
+            let refused = start(None, &path, ids.clone(), dest, "Ajian").err();
             assert_eq!(refused.as_deref(), Some(device::NOT_OPEN));
             assert!(!new.exists());
             open_drive(&path, &folder.0.join("card").join("drive"));
         }
-        device::release(&path);
+        device::release(&path).unwrap();
     }
 
-    /// The reader and the check come from one lookup.
+    /// Whenever the drive is let go of, a restore onto it is refused: the
+    /// reader and the check come from one lookup.
     #[test]
     fn a_drive_released_during_the_start_is_still_protected() {
-        let (folder, path, _) = session("released");
+        let (folder, path, ids) = session("released");
+        let card = folder.0.join("card");
+        let over = AtomicBool::new(false);
+        let mut protected = 0;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    let _ = device::release(&path);
+                    open_drive(&path, &card.join("drive"));
+                }
+            });
+            for _ in 0..300 {
+                let refused = start(None, &path, ids.clone(), &card, "Ajian").err();
+                match refused.as_deref() {
+                    Some(device::SAME_DRIVE) => protected += 1,
+                    other => assert_eq!(other, Some(device::NOT_OPEN)),
+                }
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        assert!(protected > 0);
+        let left: Vec<_> = fs::read_dir(&card).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        device::release(&path).unwrap();
+    }
+
+    /// The destination turns out to be on a volume nobody checked: nothing
+    /// more is tried.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_that_was_replaced_ends_the_restore() {
+        let (folder, path, ids) = session("replaced");
         let opened = Session::open(&path).unwrap();
         let source = device::source_of(&path, &opened, None).unwrap();
-        device::release(&path);
-        let drive = source.device.unwrap();
-        assert!(device::require(&drive).is_ok());
-        assert_eq!(
-            device::refuse_same_drive(&drive, &folder.0.join("card")),
-            Err(device::SAME_DRIVE.to_owned())
+        let job = RestoreJob {
+            cancel: AtomicBool::new(false),
+            state: Mutex::default(),
+        };
+        let checked = Volume::of(Path::new("/dev")).unwrap();
+        let out = folder.0.join("out");
+        let ended = run(
+            &job,
+            source.reader.as_ref(),
+            source.device.as_deref(),
+            &opened,
+            &ids,
+            (&out, Some(&checked)),
         );
-        // From here on, the session has no drive.
-        assert!(device::source_of(&path, &opened, None).is_err());
+        assert!(ended.unwrap_err().contains("another volume"));
+        let state = job.snapshot();
+        assert_eq!((state.saved, state.failed, state.unreadable), (0, 1, 0));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        device::release(&path).unwrap();
     }
 
     #[test]
@@ -395,11 +459,11 @@ mod tests {
             .unwrap()
             .set_len(2048)
             .unwrap();
-        let started = start(None, &path, ids, &folder.0.join("out"), None).unwrap();
+        let started = start(None, &path, ids, &folder.0.join("out"), "Ajian").unwrap();
         let state = wait(started.job);
         assert_eq!((state.saved, state.failed, state.unreadable), (2, 2, 2));
         assert_eq!(state.error, None);
-        device::release(&path);
+        device::release(&path).unwrap();
     }
 
     #[test]
@@ -419,12 +483,12 @@ mod tests {
             source.device.as_deref(),
             &opened,
             &ids,
-            &out,
+            (&out, None),
         );
         assert_eq!(ended, Err(DISCONNECTED.to_owned()));
         let state = job.snapshot();
         assert_eq!((state.saved, state.failed, state.unreadable), (0, 4, 4));
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
-        device::release(&path);
+        device::release(&path).unwrap();
     }
 }

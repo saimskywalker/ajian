@@ -861,8 +861,15 @@ fn scans_previews_and_restores_a_drive_read_directly() {
     // A folder that holds the drive is no place to restore to.
     let request = json!({
         "method": "restore_start", "session": session, "ids": [pic], "dest": dir.0,
+        "folder": "Ajian",
     });
     assert!(error(&request.to_string()).contains("on the drive being recovered"));
+    assert!(!dir.path("Ajian").exists());
+    // Files never go into the destination itself, only into a new folder.
+    let request = json!({
+        "method": "restore_start", "session": session, "ids": [pic], "dest": out,
+    });
+    assert!(error(&request.to_string()).contains("folder"));
     // The drive was only read.
     assert_eq!(fs::read(&device).unwrap(), fixture.image);
 
@@ -877,12 +884,13 @@ fn scans_previews_and_restores_a_drive_read_directly() {
     assert_eq!(ajian_ffi::preview(&request.to_string()), None);
     let request = json!({
         "method": "restore_start", "session": moved, "ids": [pic], "dest": out,
+        "folder": "Ajian",
     });
     assert!(error(&request.to_string()).contains("not open"));
     // Naming an image does not make a session of a drive read a file.
     let request = json!({
         "method": "restore_start", "session": moved, "ids": [pic], "dest": out,
-        "image": device,
+        "image": device, "folder": "Ajian",
     });
     assert!(error(&request.to_string()).contains("not open"));
     let status = ok(json!({"method": "device_status", "sessions": [moved]}));

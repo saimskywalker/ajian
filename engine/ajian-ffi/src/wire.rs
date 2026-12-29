@@ -127,8 +127,7 @@ pub(crate) enum Request {
         ids: Vec<i64>,
         dest: PathBuf,
         /// A new folder to make inside `dest` for this restore.
-        #[serde(default)]
-        folder: Option<String>,
+        folder: String,
     },
     RestorePoll {
         job: u64,

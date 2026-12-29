@@ -21,7 +21,7 @@ use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ajian_core::restore::dest_holds_source;
+use ajian_core::restore::{Volume, dest_holds_source};
 use ajian_io::{Aligned, Cached, DeviceFile, ImageFile, ReadAt};
 use ajian_session::Session;
 
@@ -54,6 +54,10 @@ pub(crate) const SAME_DRIVE: &str =
 /// such as a mounted disk image. The app looks for it.
 pub(crate) const UNKNOWN_DRIVE: &str = "cannot tell which drive the destination is on";
 
+/// The error of letting go of a drive that a scan or restore still reads.
+/// The app looks for it.
+pub(crate) const BUSY: &str = "a scan or restore is still reading this drive";
+
 /// What a system other than macOS answers: Windows and Linux need the
 /// broker, which does not exist yet.
 const NOT_SUPPORTED: &str =
@@ -67,7 +71,14 @@ const CACHE_BLOCKS: usize = 64;
 const DEFAULT_BLOCK: usize = 512;
 
 /// How long a drive may take to say that it is still there.
-const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// How often the registry is asked which drive this is,
+#[cfg(target_os = "macos")]
+const TRIES: u32 = 3;
+/// and how long to wait in between: it changes while drives come and go.
+#[cfg(target_os = "macos")]
+const BETWEEN_TRIES: Duration = Duration::from_millis(50);
 
 /// Which drive this is, whatever its node is called.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,30 +124,71 @@ fn file_identity(path: &Path, _meta: &fs::Metadata) -> Identity {
     Identity::Unnamed(path.to_path_buf())
 }
 
+/// Why nobody can say which drive is under a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// Nothing is there any more, or another drive is.
+    Gone,
+    /// The system did not answer. The drive may well be there.
+    Unknown,
+}
+
 /// What is at `path` now; with `file`, only if that is what the open file
-/// reads. `None` when it is not, or nothing is there.
-fn identity_at(path: &Path, file: Option<&File>) -> Option<Identity> {
+/// reads.
+fn identity_at(path: &Path, file: Option<&File>) -> std::result::Result<Identity, Missing> {
     #[cfg(target_os = "macos")]
     if let Some(name) = disk_name(path) {
-        use std::os::unix::fs::MetadataExt;
-
-        // The registry may change while it is read: then it is asked again.
-        let medium = (0..3).find_map(|_| media::identify(&name))?;
-        if let Some(file) = file {
-            let node = file.metadata().ok()?.rdev();
-            if !medium.has_node(libc::dev_t::try_from(node).ok()?) {
-                return None;
-            }
-        }
-        return Some(Identity::Disk(medium));
+        return disk_at(&|| media::identify(&name), file);
     }
-    let there = file_identity(path, &fs::metadata(path).ok()?);
+    let not_there = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => Missing::Gone,
+        _ => Missing::Unknown,
+    };
+    let there = file_identity(path, &fs::metadata(path).map_err(not_there)?);
     if let Some(file) = file
-        && file_identity(path, &file.metadata().ok()?) != there
+        && file_identity(path, &file.metadata().map_err(|_| Missing::Unknown)?) != there
     {
-        return None;
+        return Err(Missing::Gone);
     }
-    Some(there)
+    Ok(there)
+}
+
+/// As [`identity_at`], for a disk that `identify` asks the registry for. It
+/// only counts as gone when every try says so.
+#[cfg(target_os = "macos")]
+fn disk_at(
+    identify: &dyn Fn() -> std::result::Result<Option<media::Identity>, media::Unknown>,
+    file: Option<&File>,
+) -> std::result::Result<Identity, Missing> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut absent = 0u32;
+    for number in 0..TRIES {
+        if number > 0 {
+            thread::sleep(BETWEEN_TRIES);
+        }
+        match identify() {
+            Ok(Some(medium)) => {
+                let Some(file) = file else {
+                    return Ok(Identity::Disk(medium));
+                };
+                let node = file.metadata().map_err(|_| Missing::Unknown)?.rdev();
+                let node = libc::dev_t::try_from(node).map_err(|_| Missing::Unknown)?;
+                return if medium.has_node(node) {
+                    Ok(Identity::Disk(medium))
+                } else {
+                    Err(Missing::Gone)
+                };
+            }
+            Ok(None) => absent = absent.saturating_add(1),
+            Err(media::Unknown) => {}
+        }
+    }
+    Err(if absent == TRIES {
+        Missing::Gone
+    } else {
+        Missing::Unknown
+    })
 }
 
 /// What the drive could not read.
@@ -171,8 +223,8 @@ pub(crate) struct Device {
     losses: Mutex<Losses>,
     /// Set while a thread waits for the drive to say it is there.
     checking: AtomicBool,
-    /// Set once the system says the device is no longer there. It does not
-    /// come back: a card put in again is a new device.
+    /// Set once it is certain that the device is no longer there. It does
+    /// not come back: a card put in again is a new device.
     gone: AtomicBool,
 }
 
@@ -181,7 +233,12 @@ impl Device {
     /// of the size the device states, through a cache. `expected` is the
     /// drive the user chose.
     fn new(path: PathBuf, file: File, expected: &Expected) -> std::result::Result<Self, OpenError> {
-        let identity = identity_at(&path, Some(&file)).ok_or_else(OpenError::replaced)?;
+        let identity = identity_at(&path, Some(&file)).map_err(|missing| match missing {
+            Missing::Gone => OpenError::replaced(),
+            Missing::Unknown => "the system does not say which drive this is"
+                .to_owned()
+                .into(),
+        })?;
         if expected.id.is_some() && identity.id().is_some() && identity.id() != expected.id {
             return Err(OpenError::replaced());
         }
@@ -240,6 +297,11 @@ impl Device {
         lock(&self.losses).bad.total()
     }
 
+    /// Counts a place that failed before and was not tried again.
+    pub(crate) fn lost(&self, start: u64, end: u64) {
+        lock(&self.losses).failed(start, end);
+    }
+
     /// The same drive opened once more, to be read from the start with
     /// nothing remembered.
     fn again(&self, expected: &Expected) -> std::result::Result<Self, OpenError> {
@@ -249,36 +311,49 @@ impl Device {
 
     /// Whether the drive is still there: it is the one under its name, and
     /// its first block is read again, past the cache. A block that is only
-    /// unreadable does not count.
-    fn answers(&self) -> bool {
-        if self.gone() {
-            return false;
-        }
-        if identity_at(&self.path, Some(self.file())).as_ref() != Some(&self.identity) {
-            self.gone.store(true, Ordering::Relaxed);
-            return false;
+    /// unreadable does not count. `None` when nobody can say.
+    fn answers(&self) -> Option<bool> {
+        if self.gone() || self.replaced() == Some(true) {
+            return Some(false);
         }
         let mut first = [0u8; 1];
         match self.reader.inner().read_at(0, &mut first) {
-            Ok(n) => n == 1,
-            Err(error) => !self.left(&error),
+            Ok(n) => Some(n == 1),
+            Err(error) if self.left(&error) => Some(false),
+            // Which drive answers here is known, so it is a bad block.
+            Err(_) => (self.replaced() == Some(false)).then_some(true),
         }
+    }
+
+    /// Whether the drive is certainly not the one under its name any more;
+    /// remembers it if so. `None` when the system does not say.
+    fn replaced(&self) -> Option<bool> {
+        let replaced = match identity_at(&self.path, Some(self.file())) {
+            Ok(there) => there != self.identity,
+            Err(Missing::Gone) => true,
+            Err(Missing::Unknown) => return None,
+        };
+        if replaced {
+            self.gone.store(true, Ordering::Relaxed);
+        }
+        Some(replaced)
     }
 
     /// Whether `error` means the device is gone and not that an area of it
     /// is bad; remembers it if so. Some readers answer a pulled card with a
-    /// plain I/O error, so a disk that no longer knows its own size is gone
-    /// as well.
+    /// plain I/O error: when the disk no longer knows its own size either,
+    /// the system is asked whether it is still there.
     fn left(&self, error: &ajian_io::Error) -> bool {
         let ajian_io::Error::Read { source, .. } = error else {
             return false;
         };
-        let left = is_disconnect(source)
-            || (disk_name(&self.path).is_some() && geometry(self.file()).is_none());
-        if left {
+        if is_disconnect(source) {
             self.gone.store(true, Ordering::Relaxed);
+            return true;
         }
-        left
+        disk_name(&self.path).is_some()
+            && geometry(self.file()).is_none()
+            && self.replaced() == Some(true)
     }
 }
 
@@ -438,9 +513,14 @@ pub(crate) fn open(
                 .into());
         }
         match identity_at(raw, None) {
-            Some(there) if there.id() == expected.id => {}
-            Some(_) => return Err(OpenError::replaced()),
-            None => return Err(format!("{} is not there any more", raw.display()).into()),
+            Ok(there) if there.id() == expected.id => {}
+            Ok(_) => return Err(OpenError::replaced()),
+            Err(Missing::Gone) => {
+                return Err(format!("{} is not there any more", raw.display()).into());
+            }
+            Err(Missing::Unknown) => {
+                return Err(format!("the system does not say what {} is", raw.display()).into());
+            }
         }
     }
     let file = open_with_prompt(raw, cancelled)?;
@@ -498,12 +578,39 @@ pub(crate) fn forget(session: &Path) {
     lock(&OPEN).remove(session);
 }
 
-/// Lets go of the drive of `session`, for every session that reads it. A
-/// scan or restore that still reads it keeps it open until it ends.
-pub(crate) fn release(session: &Path) {
+/// The drives a scan or restore is reading, once per reader.
+static IN_USE: Mutex<Vec<Arc<Device>>> = Mutex::new(Vec::new());
+
+/// Says that a drive is being read, as long as it exists.
+pub(crate) struct InUse(Arc<Device>);
+
+impl InUse {
+    pub(crate) fn new(device: &Arc<Device>) -> Self {
+        lock(&IN_USE).push(Arc::clone(device));
+        Self(Arc::clone(device))
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut used = lock(&IN_USE);
+        if let Some(at) = used.iter().position(|device| Arc::ptr_eq(device, &self.0)) {
+            used.swap_remove(at);
+        }
+    }
+}
+
+/// Lets go of the drive of `session`, for every session that reads it. An
+/// error while a scan or restore reads it, of whichever session.
+pub(crate) fn release(session: &Path) -> Result<()> {
     if let Some(device) = kept(session) {
+        let used = lock(&IN_USE);
+        if used.iter().any(|used| used.identity == device.identity) {
+            return Err(BUSY.to_owned());
+        }
         drop_all(&device);
     }
+    Ok(())
 }
 
 fn drop_all(device: &Device) {
@@ -514,25 +621,29 @@ fn kept(session: &Path) -> Option<Arc<Device>> {
     lock(&OPEN).get(session).cloned()
 }
 
-/// The open drive at `path`, if it is still the one there and answers.
+/// The open drive at `path`, unless it is certain that it is not the one
+/// there any more. One that is only slow is not asked for a password again.
 fn open_already(path: &Path) -> Option<Arc<Device>> {
     let device = lock(&OPEN)
         .values()
         .find(|device| device.path == path)
         .cloned()?;
-    answers_now(&device).then_some(device)
+    (answers_now(&device) != Some(false)).then_some(device)
 }
 
-/// Whether `device` says in time that it is still there.
-fn answers_now(device: &Arc<Device>) -> bool {
+/// Whether `device` is still there; `None` when it does not say in time.
+fn answers_now(device: &Arc<Device>) -> Option<bool> {
     let started = Instant::now();
     loop {
-        if let Some(Some(answer)) = answers_soon(std::slice::from_ref(device)).first() {
-            return *answer;
+        if let Some(answer) = answers_soon(std::slice::from_ref(device))
+            .into_iter()
+            .next()?
+        {
+            return Some(answer);
         }
         // Somebody else is asking it: that takes a moment.
         if started.elapsed() >= ANSWER_LIMIT {
-            return false;
+            return None;
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -543,7 +654,7 @@ fn answers_now(device: &Arc<Device>) -> bool {
 /// that is failing may take long.
 fn answers_soon(devices: &[Arc<Device>]) -> Vec<Option<bool>> {
     let started = Instant::now();
-    let waiting: Vec<Option<mpsc::Receiver<bool>>> = devices
+    let waiting: Vec<Option<mpsc::Receiver<Option<bool>>>> = devices
         .iter()
         .map(|device| {
             // One that still has not answered an earlier question is not
@@ -575,7 +686,7 @@ fn answers_soon(devices: &[Arc<Device>]) -> Vec<Option<bool>> {
                 return Some(false);
             }
             let left = ANSWER_LIMIT.saturating_sub(started.elapsed());
-            hear?.recv_timeout(left).ok()
+            hear?.recv_timeout(left).ok()?
         })
         .collect()
 }
@@ -657,12 +768,13 @@ pub(crate) fn source_of(
     })
 }
 
-/// An error unless `device` answers now.
+/// An error when `device` is certainly gone. One that is slow to answer, as
+/// failing drives are, is still worth reading.
 pub(crate) fn require(device: &Arc<Device>) -> Result<()> {
-    if answers_now(device) {
-        Ok(())
-    } else {
+    if answers_now(device) == Some(false) {
         Err(NOT_OPEN.to_owned())
+    } else {
+        Ok(())
     }
 }
 
@@ -709,6 +821,22 @@ pub(crate) fn refuse_same_drive(device: &Device, dest: &Path) -> Result<()> {
         return Err(SAME_DRIVE.to_owned());
     }
     Ok(())
+}
+
+/// Opens the new folder `folder` and refuses as [`refuse_same_drive`] does,
+/// now for the folder that is open: a path may lead elsewhere a moment
+/// later. Every file has to be on the volume this returns.
+pub(crate) fn checked_volume(device: &Device, folder: &Path) -> Result<Volume> {
+    let volume = Volume::of(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let same = match &device.identity {
+        #[cfg(target_os = "macos")]
+        Identity::Disk(medium) => media::open_folder_is_on(&medium.chain, volume.folder())?,
+        _ => dest_holds_source(device.path(), folder),
+    };
+    if same {
+        return Err(SAME_DRIVE.to_owned());
+    }
+    Ok(volume)
 }
 
 #[cfg(test)]
@@ -869,7 +997,7 @@ mod tests {
             id: device.identity.id(),
         };
         assert!(open(&path, &chosen, true, &|| false).is_ok());
-        assert!(device.answers());
+        assert_eq!(device.answers(), Some(true));
 
         let other = folder.0.join("other");
         fs::write(&other, vec![9u8; 4096]).unwrap();
@@ -898,7 +1026,14 @@ mod tests {
         forget(&two);
         assert_eq!(is_open(&one), Some(true));
         keep(&two, &again);
-        release(&one);
+        // Not while something reads it, for whichever session.
+        let (scan, restore) = (InUse::new(&again), InUse::new(&device));
+        assert_eq!(release(&two), Err(BUSY.to_owned()));
+        drop(scan);
+        assert_eq!(release(&one), Err(BUSY.to_owned()));
+        assert_eq!(is_open(&one), Some(true));
+        drop(restore);
+        assert_eq!(release(&one), Ok(()));
         assert_eq!(are_open(&[one, two]), [Some(false); 2]);
         assert!(open(device.path(), &ANY, false, &|| false).is_err());
     }
@@ -911,10 +1046,44 @@ mod tests {
         keep(&session, &device);
         device.checking.store(true, Ordering::Release);
         assert_eq!(is_open(&session), None);
-        // Not knowing does not let go of it.
+        // Not knowing neither lets go of it nor refuses to read it, and
+        // nobody is asked for a password again.
+        assert_eq!(require(&device), Ok(()));
+        assert!(open_already(device.path()).is_some());
         device.checking.store(false, Ordering::Release);
         assert_eq!(is_open(&session), Some(true));
-        release(&session);
+        release(&session).unwrap();
+    }
+
+    /// Only certainty lets go of a drive for good.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_registry_that_does_not_answer_is_no_drive_that_left() {
+        use std::cell::Cell;
+
+        let asked = Cell::new(0u32);
+        let there = || media::identify("disk0");
+        let after = |answers: [Option<()>; 2]| {
+            asked.set(0);
+            disk_at(
+                &|| {
+                    let number = usize::try_from(asked.replace(asked.get() + 1)).unwrap();
+                    match answers.get(number) {
+                        Some(Some(())) => Ok(None),
+                        Some(None) => Err(media::Unknown),
+                        None => there(),
+                    }
+                },
+                None,
+            )
+        };
+        let disk = there().unwrap().unwrap();
+        for answers in [[None, None], [Some(()), None], [Some(()), Some(())]] {
+            assert_eq!(after(answers), Ok(Identity::Disk(disk.clone())));
+        }
+        let unknown = disk_at(&|| Err(media::Unknown), None);
+        assert_eq!(unknown, Err(Missing::Unknown));
+        assert_eq!(disk_at(&|| Ok(None), None), Err(Missing::Gone));
     }
 
     /// The drive says it is larger than what can be read, by a real failed
