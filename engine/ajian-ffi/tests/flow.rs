@@ -778,3 +778,248 @@ fn the_c_functions_pass_buffers_both_ways() {
         ajian_free(std::ptr::null_mut(), 0);
     }
 }
+
+/// Scans the drive at `device` into `session` and waits for the end.
+/// `direct` opens it as this user, without the system's prompt.
+fn scan_device(device: &Path, session: &Path, direct: bool) -> Value {
+    let job = ok(json!({
+        "method": "scan_device", "device": device, "name": "Kartu uji",
+        "session": session, "direct": direct, "kinds": [],
+    }))["job"]
+        .clone();
+    let state = wait("scan_poll", &job, scan_over);
+    ok(json!({"method": "job_close", "job": job}));
+    state
+}
+
+/// Restores `ids` of `session` into `dest` and returns the last state.
+fn restore_all(session: &Path, ids: &[i64], dest: &Path) -> Value {
+    let started = ok(json!({
+        "method": "restore_start", "session": session, "ids": ids, "dest": dest,
+        "folder": "Ajian",
+    }));
+    let job = started["job"].clone();
+    let state = wait("restore_poll", &job, |state| state["done"] == true);
+    ok(json!({"method": "job_close", "job": job}));
+    state
+}
+
+fn id_of(items: &[Value], name: &str) -> i64 {
+    items
+        .iter()
+        .find(|item| item["name"]["value"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {items:?}"))["id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn scans_previews_and_restores_a_drive_read_directly() {
+    let dir = TempDir::new("device");
+    let fixture = fixture();
+    // An ordinary file stands in for the device node.
+    let device = dir.path("rdisk-stand-in");
+    fs::write(&device, &fixture.image).unwrap();
+    let session = dir.path("drive.ajian");
+
+    let state = scan_device(&device, &session, true);
+    assert_eq!(state["status"], "finished", "{state}");
+    assert!(state["access"].is_null(), "{state}");
+
+    let info = ok(json!({"method": "session_info", "session": session}));
+    assert_eq!(info["name"], "Kartu uji");
+    assert_eq!(info["size"], fixture.image.len());
+    assert_eq!(info["device"], device.to_str().unwrap());
+    assert_eq!(info["device_open"], true);
+    let status = ok(json!({"method": "device_status", "session": session}));
+    assert_eq!(status["open"], true);
+
+    // Previews and restores read the drive the session keeps open: no
+    // image is named.
+    let items = page(&session, json!({}));
+    let shot = id_of(&items, "SHOT.PNG");
+    let request = json!({"session": session, "id": shot, "max_bytes": 1 << 20});
+    assert_eq!(
+        ajian_ffi::preview(&request.to_string()),
+        Some(fixture.shot.clone())
+    );
+    let out = dir.path("out");
+    fs::create_dir_all(&out).unwrap();
+    let pic = id_of(&items, "PIC.JPG");
+    let state = restore_all(&session, &[pic, shot], &out);
+    assert_eq!(state["saved"], 2, "{state}");
+    let written: Vec<Vec<u8>> = state["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| fs::read(result["path"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(written, vec![fixture.jpeg.clone(), fixture.shot.clone()]);
+    // A folder that holds the drive is no place to restore to.
+    let request = json!({
+        "method": "restore_start", "session": session, "ids": [pic], "dest": dir.0,
+    });
+    assert!(error(&request.to_string()).contains("on the drive being recovered"));
+    // The drive was only read.
+    assert_eq!(fs::read(&device).unwrap(), fixture.image);
+
+    // The same session file elsewhere has no open drive, as after a
+    // restart: it still pages, and previews and restores say why not.
+    let moved = dir.path("moved.ajian");
+    fs::copy(&session, &moved).unwrap();
+    let info = ok(json!({"method": "session_info", "session": moved}));
+    assert_eq!(info["device_open"], false);
+    assert_eq!(page(&moved, json!({})).len(), items.len());
+    let request = json!({"session": moved, "id": shot, "max_bytes": 1 << 20});
+    assert_eq!(ajian_ffi::preview(&request.to_string()), None);
+    let request = json!({
+        "method": "restore_start", "session": moved, "ids": [pic], "dest": out,
+    });
+    assert!(error(&request.to_string()).contains("not open"));
+    // Naming an image does not make a session of a drive read a file.
+    let request = json!({
+        "method": "restore_start", "session": moved, "ids": [pic], "dest": out,
+        "image": device,
+    });
+    assert!(error(&request.to_string()).contains("not open"));
+    let status = ok(json!({"method": "device_status", "session": moved}));
+    assert_eq!(status["open"], false);
+
+    // Once let go of, the drive is not read again for that session.
+    ok(json!({"method": "device_close", "session": session}));
+    let status = ok(json!({"method": "device_status", "session": session}));
+    assert_eq!(status["open"], false);
+    let request = json!({"session": session, "id": shot, "max_bytes": 1 << 20});
+    assert_eq!(ajian_ffi::preview(&request.to_string()), None);
+}
+
+#[test]
+fn a_drive_that_does_not_open_ends_the_job_with_the_reason() {
+    let dir = TempDir::new("no-device");
+    let session = dir.path("none.ajian");
+
+    let state = scan_device(&dir.path("missing"), &session, true);
+    assert_eq!(state["status"], "failed", "{state}");
+    assert_eq!(state["access"], "failed");
+    assert!(state["error"].as_str().unwrap().contains("missing"));
+    assert!(!session.exists(), "no session without a drive");
+
+    // Only a whole disk is ever handed to the system's prompt.
+    let state = scan_device(Path::new("/etc/hosts"), &session, false);
+    assert_eq!(state["status"], "failed", "{state}");
+    assert_eq!(state["access"], "failed");
+    assert!(
+        state["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a whole disk")
+    );
+    assert!(!session.exists());
+
+    // An empty "drive" is a card reader without a card.
+    let empty = dir.path("empty");
+    fs::write(&empty, b"").unwrap();
+    let state = scan_device(&empty, &session, true);
+    assert!(state["error"].as_str().unwrap().contains("no data"));
+
+    // Another drive took the place of the one the user chose.
+    let other = dir.path("other");
+    fs::write(&other, vec![0u8; 4096]).unwrap();
+    let job = ok(json!({
+        "method": "scan_device", "device": other, "name": "x", "size": 8192,
+        "session": session, "direct": true,
+    }))["job"]
+        .clone();
+    let state = wait("scan_poll", &job, scan_over);
+    assert_eq!(state["access"], "failed", "{state}");
+    assert!(state["error"].as_str().unwrap().contains("another drive"));
+    assert!(!session.exists());
+
+    // A session file is never overwritten.
+    fs::write(&session, b"keep").unwrap();
+    let request = json!({
+        "method": "scan_device", "device": empty, "name": "x", "session": session,
+        "direct": true,
+    });
+    assert!(error(&request.to_string()).contains("already exists"));
+    assert_eq!(fs::read(&session).unwrap(), b"keep");
+}
+
+/// A real device node, read directly: a disk image attached without
+/// mounting (`hdiutil attach -nomount card.img` gives `/dev/disk4`; its
+/// owner may read `/dev/rdisk4`). Runs only where it is named:
+///
+/// - `AJIAN_TEST_DEVICE`: the raw node, such as `/dev/rdisk4`
+/// - `AJIAN_TEST_FILES` (optional): a folder with the files that were on
+///   the volume; every one of them must come back byte for byte
+/// - `AJIAN_TEST_DEVICE_VOLUME` (optional): a folder on a mounted volume of
+///   the same disk, which a restore must refuse
+#[test]
+fn a_device_node_scans_and_restores_byte_for_byte() {
+    let Ok(device) = std::env::var("AJIAN_TEST_DEVICE") else {
+        eprintln!("skipped: needs AJIAN_TEST_DEVICE");
+        return;
+    };
+    let dir = TempDir::new("real-device");
+    let session = dir.path("device.ajian");
+    let state = scan_device(Path::new(&device), &session, true);
+    assert_eq!(state["status"], "finished", "{state}");
+    let info = ok(json!({"method": "session_info", "session": session}));
+    assert_eq!(info["device"], device.as_str());
+    eprintln!(
+        "{device}: {} bytes, {} items, {} bytes unreadable",
+        info["size"], info["items"], state["unreadable"]
+    );
+
+    let mut ids = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = ok(json!({
+            "method": "page", "session": session, "offset": offset, "limit": 500,
+        }));
+        let items = page["items"].as_array().unwrap();
+        ids.extend(items.iter().map(|item| item["id"].as_i64().unwrap()));
+        offset += items.len();
+        if items.len() < 500 {
+            break;
+        }
+    }
+
+    if let Ok(volume) = std::env::var("AJIAN_TEST_DEVICE_VOLUME") {
+        let request = json!({
+            "method": "restore_start", "session": session, "ids": ids, "dest": volume,
+            "folder": "Ajian",
+        });
+        assert!(error(&request.to_string()).contains("on the drive being recovered"));
+        assert!(!Path::new(&volume).join("Ajian").exists());
+        eprintln!("a restore onto {volume} was refused");
+    }
+
+    let Ok(originals) = std::env::var("AJIAN_TEST_FILES") else {
+        return;
+    };
+    let out = dir.path("out");
+    fs::create_dir_all(&out).unwrap();
+    let state = restore_all(&session, &ids, &out);
+    let restored: Vec<Vec<u8>> = state["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|result| result["path"].as_str())
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    eprintln!("restored {} of {} items", restored.len(), ids.len());
+    let mut found = 0;
+    for entry in fs::read_dir(&originals).unwrap() {
+        let path = entry.unwrap().path();
+        let original = fs::read(&path).unwrap();
+        assert!(
+            restored.contains(&original),
+            "{} did not come back byte for byte",
+            path.display()
+        );
+        found += 1;
+    }
+    assert!(found > 0, "no originals in {originals}");
+    eprintln!("all {found} originals came back byte for byte");
+}

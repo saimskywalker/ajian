@@ -55,11 +55,11 @@ impl ReadAt for ImageFile {
 }
 
 #[cfg(unix)]
-fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     std::os::unix::fs::FileExt::read_at(file, buf, offset)
 }
 
 #[cfg(windows)]
-fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buf, offset)
 }

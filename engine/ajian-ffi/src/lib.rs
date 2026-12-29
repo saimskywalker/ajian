@@ -6,8 +6,9 @@
 //! are. Everything else in this crate is safe Rust: [`call`] and [`preview`]
 //! do the work and are what the tests use.
 //!
-//! Only disk image files are supported. Reading a drive needs the privileged
-//! broker, which does not exist yet.
+//! A source is a disk image file, or on macOS a drive, read directly after
+//! the system's administrator prompt (see `authopen.rs`). The open drive is
+//! kept for the session that scanned it.
 //!
 //! A scan, a restore or an erase runs on a thread of its own. The request that starts
 //! it returns a job number; the app asks for the job's state with a poll
@@ -16,9 +17,14 @@
 //! through them before the scan ends.
 
 mod abi;
+#[cfg(unix)]
+mod authopen;
+mod device;
 mod erase;
 mod erase_wire;
 mod jobs;
+#[cfg(target_os = "macos")]
+mod media;
 mod query;
 mod restore;
 mod scan;
@@ -31,6 +37,7 @@ use ajian_carve::ExtentReader;
 use ajian_io::{ImageFile, ReadAt};
 use ajian_model::Kind;
 use ajian_session::{Filter, ItemId, KINDS, Session, Sort};
+use scan::DeviceScan;
 use serde::Serialize;
 
 pub use abi::{ajian_call, ajian_free, ajian_preview};
@@ -110,6 +117,27 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
                 job: scan::start(&image, &session, deep, &kinds)?,
             })
         }
+        Request::ScanDevice {
+            device,
+            name,
+            size,
+            session,
+            deep,
+            kinds,
+            direct,
+        } => {
+            let kinds: Vec<Kind> = kinds.into_iter().map(Kind::from).collect();
+            let scan = DeviceScan {
+                device,
+                name,
+                size,
+                session,
+                direct,
+            };
+            json(wire::Started {
+                job: scan::start_device(scan, deep, &kinds)?,
+            })
+        }
         Request::ScanPoll { job } => json(jobs::scan(job)?.snapshot()),
         Request::ScanPause { job } => {
             jobs::scan(job)?.set_paused(true);
@@ -124,6 +152,13 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             json(())
         }
         Request::SessionInfo { session } => json(session_info(&session)?),
+        Request::DeviceStatus { session } => json(wire::DeviceStatus {
+            open: device::is_open(&session),
+        }),
+        Request::DeviceClose { session } => {
+            device::close(&session);
+            json(())
+        }
         Request::Page {
             session,
             query,
@@ -175,7 +210,7 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             dest,
             folder,
         } => json(restore::start(
-            &image,
+            image.as_deref(),
             &session,
             ids,
             &dest,
@@ -251,7 +286,10 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
     let session = open(path)?;
     let source = session.source().map_err(text)?;
     let totals = session.totals().map_err(text)?;
+    let device = device::node_of(&source.identifier).map(str::to_owned);
     Ok(wire::SessionInfo {
+        device_open: device.is_some() && device::is_open(path),
+        device,
         name: source.name,
         size: source.size,
         image: source.identifier,
@@ -311,7 +349,8 @@ fn days(session: &Session) -> Result<Vec<wire::Day>> {
 
 /// The bytes of a found picture, for the app to show.
 ///
-/// `request` is a JSON object with `image`, `session`, `id` and `max_bytes`.
+/// `request` is a JSON object with `session`, `id`, `max_bytes` and, for a
+/// session of an image file, `image`.
 /// The answer is `None` unless the item is a photo of at most `max_bytes`
 /// (and never more than [`MAX_PREVIEW_BYTES`]) whose data starts like a JPEG
 /// or a PNG. Whether the picture decodes is for the app to find out.
@@ -341,8 +380,8 @@ fn preview_bytes(request: &PreviewRequest) -> Result<Option<Vec<u8>>> {
     let Ok(len) = usize::try_from(item.size) else {
         return Ok(None);
     };
-    let source = ImageFile::open(&request.image).map_err(text)?;
-    let reader = ExtentReader::new(&source, &item.extents, item.size);
+    let source = device::source_of(&request.session, &session, request.image.as_deref())?;
+    let reader = ExtentReader::new(source.as_ref(), &item.extents, item.size);
     // The size is at most the cap, so this allocation is bounded.
     let mut bytes = vec![0u8; len];
     reader.read_exact_at(0, &mut bytes).map_err(text)?;

@@ -21,6 +21,11 @@ ajian-session = { path = "../ajian-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# Receiving a drive's descriptor from the system's `authopen` needs
+# `recvmsg` with `SCM_RIGHTS`, which the standard library does not offer.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The workspace lints, except that `unsafe` is denied instead of forbidden:
 # the C boundary in `src/abi.rs` needs it and allows it for that module only.
 [lints.rust]

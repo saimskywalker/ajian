@@ -9,10 +9,11 @@ use std::thread;
 
 use ajian_core::Namer;
 use ajian_core::restore::{dest_holds_source, restore};
-use ajian_io::ImageFile;
+use ajian_io::ReadAt;
 use ajian_session::{ItemId, Session};
 use serde::Serialize;
 
+use crate::device::{self, DISCONNECTED};
 use crate::jobs::{self, Job, lock};
 use crate::{Result, text};
 
@@ -122,16 +123,25 @@ fn new_folder(dest: &Path, name: &str) -> Result<PathBuf> {
 /// Starts restoring the items `ids` of the session into `dest`, or into a
 /// new folder `folder` inside it when one is named.
 ///
-/// Refuses a destination that holds the image: writing there could change
-/// the very file being recovered from.
+/// The session reads its open drive, or the image file `image`. Refuses a
+/// destination on that drive, or one that holds the image: writing there
+/// could change the very data being recovered from.
 pub(crate) fn start(
-    image: &Path,
-    session: &Path,
+    image: Option<&Path>,
+    session_path: &Path,
     ids: Vec<i64>,
     dest: &Path,
     folder: Option<&str>,
 ) -> Result<Started> {
-    if dest_holds_source(image, dest) {
+    let session = Session::open(session_path).map_err(text)?;
+    let source = device::source_of(session_path, &session, image)?;
+    let drive = device::of_session(session_path);
+    if let Some(drive) = &drive {
+        device::refuse_same_drive(drive, dest)?;
+    }
+    if let Some(image) = image
+        && dest_holds_source(image, dest)
+    {
         return Err("the destination holds the image; choose another folder".to_owned());
     }
     let target = match folder {
@@ -139,8 +149,6 @@ pub(crate) fn start(
         Some(_) => return Err("the folder name is not valid".to_owned()),
         None => dest.to_path_buf(),
     };
-    let source = ImageFile::open(image).map_err(text)?;
-    let session = Session::open(session).map_err(text)?;
     fs::create_dir_all(&target).map_err(|error| format!("{}: {error}", target.display()))?;
 
     let job = Arc::new(RestoreJob {
@@ -157,7 +165,11 @@ pub(crate) fn start(
         .spawn(move || {
             // A panic must end the job, not leave it running for ever.
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                run(&job, &source, &session, &ids, &target)
+                run(&job, source.as_ref(), &session, &ids, &target)?;
+                match drive {
+                    Some(drive) if drive.gone() => Err(DISCONNECTED.to_owned()),
+                    _ => Ok(()),
+                }
             }));
             let mut state = lock(&job.state);
             state.error = match outcome {
@@ -178,7 +190,7 @@ pub(crate) fn start(
 
 fn run(
     job: &RestoreJob,
-    source: &ImageFile,
+    source: &dyn ReadAt,
     session: &Session,
     ids: &[i64],
     target: &Path,

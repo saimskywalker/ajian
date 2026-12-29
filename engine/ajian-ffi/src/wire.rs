@@ -27,6 +27,28 @@ pub(crate) enum Request {
         #[serde(default)]
         kinds: Vec<KindName>,
     },
+    /// Starts a scan of the drive `device` (such as `/dev/rdisk4`) into the
+    /// new session file `session`. The drive is opened on the job's thread,
+    /// after the system's administrator prompt.
+    ScanDevice {
+        device: PathBuf,
+        /// The drive's name for people, kept in the session.
+        name: String,
+        /// The size the user was shown. A drive of another size is not the
+        /// one they chose, and is refused.
+        #[serde(default)]
+        size: Option<u64>,
+        session: PathBuf,
+        #[serde(default = "yes")]
+        deep: bool,
+        #[serde(default)]
+        kinds: Vec<KindName>,
+        /// Opens the device as this user, without the prompt. Only for
+        /// tests, with a device the user may read anyway (an attached disk
+        /// image).
+        #[serde(default)]
+        direct: bool,
+    },
     ScanPoll {
         job: u64,
     },
@@ -41,6 +63,15 @@ pub(crate) enum Request {
     },
     /// What a session file scanned and how much it holds.
     SessionInfo {
+        session: PathBuf,
+    },
+    /// Whether the drive of a session is open and still gives data.
+    DeviceStatus {
+        session: PathBuf,
+    },
+    /// Lets go of the drive of a session. Its previews and restores then
+    /// need the drive scanned again.
+    DeviceClose {
         session: PathBuf,
     },
     Page {
@@ -75,8 +106,11 @@ pub(crate) enum Request {
         ids: Vec<i64>,
     },
     /// Starts restoring the items `ids` of `session` into the folder `dest`.
+    /// A session of an image file names the image; one of a drive reads
+    /// the drive it keeps open.
     RestoreStart {
-        image: PathBuf,
+        #[serde(default)]
+        image: Option<PathBuf>,
         session: PathBuf,
         ids: Vec<i64>,
         dest: PathBuf,
@@ -133,7 +167,10 @@ const fn yes() -> bool {
 /// The request for the bytes of a picture.
 #[derive(Debug, Deserialize)]
 pub(crate) struct PreviewRequest {
-    pub(crate) image: PathBuf,
+    /// The image file of a session of one; a session of a drive reads the
+    /// drive it keeps open.
+    #[serde(default)]
+    pub(crate) image: Option<PathBuf>,
     pub(crate) session: PathBuf,
     pub(crate) id: i64,
     pub(crate) max_bytes: u64,
@@ -218,6 +255,11 @@ pub(crate) struct Started {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct DeviceStatus {
+    pub(crate) open: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct Image {
     pub(crate) name: String,
     pub(crate) size: u64,
@@ -252,8 +294,14 @@ impl KindCounts {
 pub(crate) struct SessionInfo {
     pub(crate) name: String,
     pub(crate) size: u64,
-    /// The path of the image the session scanned.
+    /// The path of the image the session scanned; for a drive, its source
+    /// identifier.
     pub(crate) image: String,
+    /// The device node of the drive the session scanned, if it scanned one.
+    pub(crate) device: Option<String>,
+    /// Whether that drive is open in this run of the app and still gives
+    /// data; previews and restores need it.
+    pub(crate) device_open: bool,
     pub(crate) started: i64,
     pub(crate) items: u64,
     pub(crate) found: KindCounts,
