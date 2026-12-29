@@ -300,7 +300,10 @@ class _Drives extends ConsumerWidget {
             label: l.drivesRefresh,
             size: 36,
             outlined: false,
-            onPressed: () => ref.invalidate(drivesProvider),
+            onPressed: () {
+              ref.read(directProvider.notifier).forgetEmptyReader();
+              ref.invalidate(drivesProvider);
+            },
           ),
       ],
     );
@@ -323,13 +326,27 @@ class _DriveList extends ConsumerWidget {
         child: Text(l.drivesLater, style: AjianText.muted),
       );
     }
-    final drives = ref.watch(drivesProvider).value;
-    if (drives == null) return const SizedBox(height: 28);
+    final listed = ref.watch(drivesProvider).value;
+    if (listed == null) return const SizedBox(height: 28);
+    // An empty reader is not listed on Windows. The one that was just tried
+    // stays, with the reason, until the person asks for the list again.
+    final direct = ref.watch(directProvider);
+    final drives = [
+      ...listed,
+      if (direct != null &&
+          direct.phase == DirectPhase.noCard &&
+          !listed.any((drive) => drive.id == direct.drive.id))
+        direct.drive,
+    ];
     if (drives.isEmpty) {
       return Padding(
         padding: const EdgeInsets.only(top: 6),
         child: Text(
-          '${l.drivesEmpty} ${l.drivesInternalLater}',
+          [
+            l.drivesEmpty,
+            if (service.prompt == AdminPrompt.windows) l.drivesEmptyWindows,
+            l.drivesInternalLater,
+          ].join(' '),
           style: AjianText.muted.copyWith(height: 1.5),
         ),
       );

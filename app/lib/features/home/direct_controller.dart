@@ -179,6 +179,12 @@ class DirectScanController extends Notifier<DirectScan?> {
     }
   }
 
+  /// Takes the "no card" of the last try off the screen: the person asked
+  /// for a new list, which says what is there.
+  void forgetEmptyReader() {
+    if (state?.phase == DirectPhase.noCard) state = null;
+  }
+
   /// The drive that [drive], whose last try ended as [before], is now. `null`
   /// when it is not there, or when another one is: then the state says so.
   Future<ExternalDrive?> _lookAgain(
@@ -217,6 +223,8 @@ class DirectScanController extends Notifier<DirectScan?> {
         .where((other) => !known.contains(other.registryId) && same(other))
         .toList();
     if (moved.length == 1) return moved.single;
+    // The reader is still empty: the row goes on saying so.
+    if (here == null && before.phase == DirectPhase.noCard) return null;
     state = here == null
         ? null
         : DirectScan(drive: here, phase: DirectPhase.replaced);
