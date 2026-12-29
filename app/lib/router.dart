@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import 'features/guide/guide_screen.dart';
 import 'features/home/home_screen.dart';
+import 'features/lebur_saketi/interruptions.dart';
 import 'features/lebur_saketi/lebur_saketi_screen.dart';
 import 'features/rawa_rontek/rawa_rontek_screen.dart';
 import 'features/restore/restore_screen.dart';
@@ -35,6 +36,7 @@ GoRoute _page(String path, Widget Function() build) => GoRoute(
 final routerProvider = Provider<GoRouter>((ref) {
   final router = GoRouter(
     initialLocation: Routes.home,
+    observers: [ref.watch(interruptionsProvider)],
     routes: [
       ShellRoute(
         builder: (context, state, child) =>

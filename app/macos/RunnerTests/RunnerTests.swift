@@ -92,6 +92,45 @@ class ExitGateTests: XCTestCase {
     XCTAssertEqual(answers.count, 2)
   }
 
+  func testALateYesIsAskedForAgain() {
+    let gate = gate(patience: 0.05)
+    XCTAssertFalse(gate.request())
+    wait(0.3)
+    answers[0](.exit)
+    XCTAssertEqual(withdrawn, 1)
+    XCTAssertEqual(quits, 0)
+    XCTAssertEqual(answers.count, 2)
+    answers[1](.exit)
+    XCTAssertEqual(quits, 1)
+  }
+
+  func testALateYesDoesNotOverruleThePersonWhoWaits() {
+    let gate = gate(patience: 0.05)
+    XCTAssertFalse(gate.request())
+    wait(0.3)
+    offers[0](false)
+    answers[0](.exit)
+    XCTAssertEqual(quits, 0)
+    XCTAssertEqual(answers.count, 1)
+    XCTAssertFalse(gate.request())
+    answers[1](.exit)
+    XCTAssertEqual(quits, 1)
+  }
+
+  func testAPressOnAnOldQuestionIsNoAnswerToTheNext() {
+    let gate = gate()
+    XCTAssertFalse(gate.request())
+    answers[0](.unclear)
+    // The person answers, and a second press comes in after the next question.
+    offers[0](false)
+    XCTAssertFalse(gate.request())
+    answers[1](.unclear)
+    offers[0](true)
+    XCTAssertEqual(quits, 0)
+    offers[1](true)
+    XCTAssertEqual(quits, 1)
+  }
+
   func testAnErrorIsNoYes() {
     let gate = gate()
     XCTAssertFalse(gate.request())

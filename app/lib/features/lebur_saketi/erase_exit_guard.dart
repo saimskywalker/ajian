@@ -9,6 +9,7 @@ import '../../router.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
 import 'erase_controller.dart';
+import 'interruptions.dart';
 
 /// Keeps the app open while an erase runs: closing it then would leave a
 /// half overwritten file and no report. Asks whether to stop instead. When
@@ -78,6 +79,9 @@ class _EraseExitGuardState extends ConsumerState<EraseExitGuard> {
   }
 
   Future<AppExitResponse> _exitRequested() async {
+    // First of all: when the answer does not reach macOS, it asks with a
+    // question of its own, which this app does not see.
+    ref.read(interruptionsProvider).exitRequested();
     final erasing = ref.read(eraseProvider).step == EraseStep.erasing;
     final unattended = ref.read(eraseProvider.notifier).unattended;
     if (unattended == null ? !erasing : unattended == _leaving) {

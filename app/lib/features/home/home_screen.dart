@@ -1,9 +1,9 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../engine/models.dart';
-import '../../engine/native_bridge.dart';
 import '../../platform/pickers.dart';
 import '../../router.dart';
 import '../../state/providers.dart';
@@ -191,11 +191,14 @@ class _Actions extends ConsumerWidget {
               deep: home.deep,
             ),
           );
-    } on EngineFailure catch (error) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(context.l10n.scanStartFailed(error.message))),
+    } on Object catch (error) {
+      // The error's own words may hold a path.
+      debugPrint(
+        'Ajian: the start of the scan: ${kDebugMode ? error : error.runtimeType}',
       );
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(context.l10n.scanStartFailed)));
       return;
     }
     if (context.mounted) context.go(Routes.scan);

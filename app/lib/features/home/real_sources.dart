@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../engine/empty_engine.dart';
 import '../../engine/models.dart';
-import '../../engine/native_bridge.dart';
 import '../../platform/drives.dart';
 import '../../platform/pickers.dart';
 import '../../router.dart';
@@ -63,11 +63,6 @@ class _RealSourcesState extends ConsumerState<RealSources>
     if (state == AppLifecycleState.resumed) ref.invalidate(drivesProvider);
   }
 
-  static String _reason(Object error) => switch (error) {
-    EngineFailure(:final message) => message,
-    _ => '$error',
-  };
-
   /// Adds [path] as a source and selects it. Returns it, or `null` after
   /// showing why it could not be opened.
   Future<Source?> _open(String path) async {
@@ -83,7 +78,11 @@ class _RealSourcesState extends ConsumerState<RealSources>
       setState(() => _error = null);
       return source;
     } on Object catch (error) {
-      if (mounted) setState(() => _error = l.imageOpenFailed(_reason(error)));
+      // The error's own words may hold a path.
+      debugPrint(
+        'Ajian: the image file: ${kDebugMode ? error : error.runtimeType}',
+      );
+      if (mounted) setState(() => _error = l.imageOpenFailed);
       return null;
     }
   }
@@ -108,7 +107,11 @@ class _RealSourcesState extends ConsumerState<RealSources>
           );
       if (mounted) context.go(Routes.scan);
     } on Object catch (error) {
-      if (mounted) setState(() => _error = l.scanStartFailed(_reason(error)));
+      // The error's own words may hold a path.
+      debugPrint(
+        'Ajian: the start of the scan: ${kDebugMode ? error : error.runtimeType}',
+      );
+      if (mounted) setState(() => _error = l.scanStartFailed);
     }
   }
 

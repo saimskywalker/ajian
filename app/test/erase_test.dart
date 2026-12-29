@@ -86,6 +86,11 @@ class _ExitBinding extends AutomatedTestWidgetsFlutterBinding {
 
 final _exit = _ExitBinding();
 
+typedef _Happening = Future<void> Function(WidgetTester tester);
+
+void _lifecycle(WidgetTester tester, AppLifecycleState state) =>
+    tester.binding.handleAppLifecycleStateChanged(state);
+
 void main() {
   // Before anything else sets up another one.
   _exit;
@@ -368,6 +373,119 @@ void main() {
     await press(tester, id.lsClear);
     expect(find.text(id.lsNothingChosen), findsOneWidget);
     await _expectWarning(tester, id);
+  });
+
+  for (final (what, ends, happen) in <(String, bool, _Happening)>[
+    (
+      'a dialog that opens and closes between two ticks',
+      true,
+      (tester) async {
+        final context = tester.element(find.byType(TextField));
+        unawaited(
+          showDialog<void>(
+            context: context,
+            builder: (_) => const Text('dialog'),
+          ),
+        );
+        await tester.pump();
+        Navigator.of(context, rootNavigator: true).pop();
+        await tester.pump();
+      },
+    ),
+    (
+      'a hidden window',
+      true,
+      (tester) async {
+        // In the order in which the systems tell it.
+        for (final state in const [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          _lifecycle(tester, state);
+        }
+        await tester.pump();
+      },
+    ),
+    (
+      'a request to close',
+      true,
+      (tester) async {
+        final answer = await tester.binding.handleRequestAppExit();
+        expect(answer, AppExitResponse.exit);
+        await tester.pump();
+      },
+    ),
+    (
+      'a window without the focus',
+      false,
+      (tester) async {
+        _lifecycle(tester, AppLifecycleState.inactive);
+        await tester.pump();
+        _lifecycle(tester, AppLifecycleState.resumed);
+      },
+    ),
+  ]) {
+    testWidgets('$what ${ends ? 'ends' : 'does not end'} the countdown', (
+      tester,
+    ) async {
+      final eraser = FakeEraser();
+      await pumpErase(tester, eraser);
+      await _toConfirm(tester, eraser, id);
+      await tester.enterText(find.byType(TextField), phrase);
+      await settle(tester);
+      await press(tester, id.lsErase('2'));
+      expect(find.text(id.lsCountdownEnded), findsNothing);
+      await happen(tester);
+      expect(
+        find.text(id.lsCountdownEnded),
+        ends ? findsOneWidget : findsNothing,
+      );
+      await tester.pump(_countdown);
+      await settle(tester);
+      expect(eraser.confirmations, hasLength(ends ? 0 : 1));
+      if (!ends) return;
+      await press(tester, id.lsErase('2'));
+      expect(find.text(id.lsCountdownEnded), findsNothing);
+      await tester.pump(_countdown);
+      await nextPoll(tester);
+      expect(eraser.confirmations, hasLength(1));
+    });
+  }
+
+  testWidgets('no countdown runs on behind the warning', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.pollError = StateError('gone');
+    await tester.pump(const Duration(seconds: 2));
+    await settle(tester);
+    eraser.pollError = null;
+    await press(tester, id.lsChangeChoice);
+    await press(tester, id.lsClear);
+    await _toConfirm(tester, eraser, id);
+    await tester.enterText(find.byType(TextField), phrase);
+    await settle(tester);
+    final asked = eraser.confirmations.length;
+    await press(tester, id.lsErase('2'));
+    await tester.binding.handleRequestAppExit();
+    await settle(tester);
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    await tester.pump(_countdown);
+    await tester.pump(_countdown);
+    expect(eraser.confirmations, hasLength(asked));
+    await tester.tap(find.text(id.lsLeaveWait));
+    await tester.pumpAndSettle();
+    // It stays ended until the person starts it again.
+    await tester.pump(_countdown);
+    await settle(tester);
+    expect(eraser.confirmations, hasLength(asked));
+    expect(_step(tester), EraseStep.confirm);
+    await press(tester, id.lsErase('2'));
+    await tester.pump(_countdown);
+    await nextPoll(tester);
+    expect(eraser.confirmations, hasLength(asked + 1));
   });
 
   testWidgets('an erase that does not stop can be left', (tester) async {

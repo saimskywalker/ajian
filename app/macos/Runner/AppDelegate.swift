@@ -79,6 +79,8 @@ final class ExitGate {
   private var asking = false
   private var late = false
   private var offering = false
+  /// Counts the questions to the person. Only an answer to the last one counts.
+  private var offers = 0
   private var round = 0
 
   /// `ask` asks the app. `offer` asks the person whether to quit without its
@@ -124,19 +126,29 @@ final class ExitGate {
       offerToQuit()
       return
     }
-    if offering {
+    let open = offering
+    if open {
       offering = false
       withdraw()
     }
-    if answer == .exit { leave() }
+    guard answer == .exit else { return }
+    if !late {
+      leave()
+    } else if open {
+      // An erase may have begun since that yes, so the app is asked once more.
+      _ = request()
+    }
+    // Otherwise the person chose to wait in the meantime.
   }
 
   private func offerToQuit() {
     if offering { return }
     offering = true
+    offers += 1
+    let current = offers
     offer { [weak self] yes in
       // Taken back in the meantime.
-      guard let self = self, self.offering else { return }
+      guard let self = self, self.offering, self.offers == current else { return }
       self.offering = false
       if yes { self.leave() }
     }
@@ -171,7 +183,8 @@ private final class ExitQuestion {
     alert.addButton(withTitle: words["quit"] ?? "").hasDestructiveAction = true
     self.alert = alert
     let done = { [weak self] (response: NSApplication.ModalResponse) in
-      self?.alert = nil
+      // A newer question may have taken its place.
+      if self?.alert === alert { self?.alert = nil }
       answer(response == .alertSecondButtonReturn)
     }
     NSApp.activate(ignoringOtherApps: true)

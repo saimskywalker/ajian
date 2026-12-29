@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import '../../engine/models.dart';
 import '../../platform/drives.dart';
 import '../home/copy_controller.dart';
@@ -25,14 +27,9 @@ bool isVideoFile(String path) {
 }
 
 /// Whether something has the name [path], even a link that leads nowhere.
-Future<bool> nameTaken(String path) async {
-  try {
-    return await FileSystemEntity.type(path, followLinks: false) !=
-        FileSystemEntityType.notFound;
-  } on FileSystemException {
-    return false;
-  }
-}
+Future<bool> nameTaken(String path) async =>
+    await FileSystemEntity.type(path, followLinks: false) !=
+    FileSystemEntityType.notFound;
 
 /// A path in [folder] for the repaired [video] that is not [taken], named
 /// after it. The name only says where it comes from, not that it plays.
@@ -66,8 +63,13 @@ Future<String> newVideoPath(
       '$start$stem-ajian${number == 1 ? '' : '-$number'}${name.substring(dot)}';
   var number = 1;
   // The engine refuses a name that is taken, so this may give up.
-  while (number < 1000 && await taken(path(number))) {
-    number++;
+  try {
+    while (number < 1000 && await taken(path(number))) {
+      number++;
+    }
+  } on Object catch (error) {
+    // Without the error's own words, which may hold the path.
+    debugPrint('Ajian: the name of the new file: ${error.runtimeType}');
   }
   return path(number);
 }
