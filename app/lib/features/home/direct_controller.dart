@@ -1,12 +1,12 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/engine.dart';
 import '../../engine/native_bridge.dart';
 import '../../platform/drives.dart';
 import '../../state/providers.dart';
+import '../../util/log.dart';
 import '../scan/session_controller.dart';
 import 'copy_controller.dart';
 
@@ -151,7 +151,11 @@ class DirectScanController extends Notifier<DirectScan?> {
       }
       final access = answered.access;
       if (access != null) {
-        debugPrint('Ajian: ${drive.id} was not opened: ${answered.error}');
+        logError(
+          'the drive was not opened',
+          '${drive.id}: ${answered.error}',
+          code: access.name,
+        );
         end(switch (access) {
           AccessFailure.cancelled => DirectPhase.cancelled,
           AccessFailure.refused => DirectPhase.refused,
@@ -171,7 +175,7 @@ class DirectScanController extends Notifier<DirectScan?> {
       if (ref.mounted && !shown) ref.invalidate(sessionsProvider);
       return shown;
     } on Object catch (error) {
-      debugPrint('Ajian: ${drive.id} was not scanned: $error');
+      logError('the drive was not scanned', error);
       if (ref.mounted) {
         end(attempt.givenUp ? DirectPhase.cancelled : DirectPhase.failed);
       }
@@ -204,7 +208,7 @@ class DirectScanController extends Notifier<DirectScan?> {
           .refresh(drivesProvider.future)
           .timeout(const Duration(seconds: 10));
     } on Object catch (error) {
-      debugPrint('Ajian: the drives could not be listed: $error');
+      logError('the drives could not be listed', error);
       return ref.mounted ? drive : null;
     }
     if (!ref.mounted) return null;

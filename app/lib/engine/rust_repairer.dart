@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../util/log.dart';
 import 'native_bridge.dart';
 import 'repairer.dart';
 
@@ -61,8 +62,10 @@ Duration _length(Object? value) => Duration(milliseconds: _int(value));
 RepairStatus repairStatus(Map<String, Object?> state) {
   final failure = state['failure'];
   final report = state['report'];
-  if (failure != null) debugPrint('Ajian: the repair: $failure');
-  if (report != null) debugPrint('Ajian: the repair: $report');
+  if (failure != null) {
+    logError('the repair', failure, code: _map(failure)['code'] as String);
+  }
+  if (report != null) logError('the repair', report, code: 'done');
   return RepairStatus(
     phase: RepairPhase.values.byName(state['phase'] as String),
     stage: RepairStage.values.byName(state['stage'] as String),

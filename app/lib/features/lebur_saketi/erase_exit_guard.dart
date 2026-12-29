@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../router.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import 'erase_controller.dart';
 import 'interruptions.dart';
 
@@ -68,7 +69,7 @@ class _EraseExitGuardState extends ConsumerState<EraseExitGuard> {
         'quit': l.quitAnyway,
       });
     } on Object catch (error) {
-      debugPrint('Ajian: the exit: $error');
+      logError('the exit', error);
     }
   }
 
@@ -124,7 +125,7 @@ class _EraseExitGuardState extends ConsumerState<EraseExitGuard> {
         AppExitType.cancelable,
       );
     } on Object catch (error) {
-      debugPrint('Ajian: the exit: $error');
+      logError('the exit', error);
     }
     // It did not come to that, so the next request asks again.
     if (answer == AppExitResponse.cancel) _leaving = null;

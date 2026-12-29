@@ -983,7 +983,7 @@
   "lsTypeThis": "Ketik teks ini, persis seperti tertulis:",
   "lsPhraseLabel": "Teks konfirmasi",
   "lsRefused": "Teks konfirmasi tidak cocok. Tidak ada yang dihapus.",
-  "lsCountdownEnded": "Hitungan mundur dihentikan karena halaman ini tertutup atau tidak terlihat, atau Ajian diminta tutup. Penghapusan ini belum dimulai. Untuk melanjutkan, tekan tombol hapus lagi.",
+  "lsCountdownEnded": "Hitungan mundur dihentikan karena halaman ini tertutupi atau tidak terlihat, atau Ajian diminta tutup. Penghapusan ini belum dimulai. Untuk melanjutkan, tekan tombol hapus lagi.",
   "lsStartFailed": "Penghapusan tidak dimulai. Tidak ada yang dihapus. Coba lagi, atau kembali dan ubah pilihan.",
   "lsCheckFailed": "Pemeriksaan tidak dimulai. Tidak ada yang dihapus. Coba lagi, atau ubah pilihan.",
   "lsErase": "Hapus {items} item",

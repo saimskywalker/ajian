@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -9,6 +8,7 @@ import '../../router.dart';
 import '../../state/providers.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/pixel_art.dart';
 import '../scan/session_controller.dart';
@@ -192,10 +192,7 @@ class _Actions extends ConsumerWidget {
             ),
           );
     } on Object catch (error) {
-      // The error's own words may hold a path.
-      debugPrint(
-        'Ajian: the start of the scan: ${kDebugMode ? error : error.runtimeType}',
-      );
+      logError('the start of the scan', error);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(context.l10n.scanStartFailed)));

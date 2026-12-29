@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../state/providers.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
+import '../../util/log.dart';
 import '../../widgets/controls.dart';
 import 'erase_confirm.dart';
 import 'erase_controller.dart';
@@ -114,7 +115,7 @@ class _ChooseState extends ConsumerState<_Choose> {
       setState(() => _pickFailed = false);
       ref.read(eraseProvider.notifier).add(paths);
     } on Object catch (error) {
-      debugPrint('Ajian: the file dialog: $error');
+      logError('the file dialog', error);
       if (mounted) setState(() => _pickFailed = true);
     }
   }
