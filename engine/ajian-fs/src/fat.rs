@@ -9,6 +9,7 @@
 //! that are free now.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use ajian_io::ReadAt;
 use ajian_model::{Extent, FoundItem, Origin, Provenance, Sourced, State, kind_of_extension};
@@ -100,6 +101,7 @@ struct Geometry {
     root_cluster: u32,
     /// The byte offset of cluster 2, the first one.
     data_offset: u64,
+    sector_size: u64,
     cluster_size: u64,
     /// One past the last usable cluster number. Never beyond what the
     /// allocation table can describe or what the source holds.
@@ -222,6 +224,7 @@ fn parse_boot(boot: &[u8; 512], source_size: u64) -> Option<Geometry> {
         root_len,
         root_cluster,
         data_offset,
+        sector_size: sector,
         cluster_size,
         end_cluster: u32::try_from(end_cluster).ok()?,
         boot_label,
@@ -245,6 +248,35 @@ fn read_some(source: &dyn ReadAt, offset: u64, buf: &mut [u8]) -> usize {
         }
     }
     done.min(buf.len())
+}
+
+/// Reads directory data into `buf` and returns the parts that arrived, in
+/// order. Only when the whole does not read is it read sector by sector, so
+/// that a bad sector costs the entries in it and not the rest.
+fn read_parts(source: &dyn ReadAt, offset: u64, sector: u64, buf: &mut [u8]) -> Vec<Range<usize>> {
+    let whole = 0..buf.len();
+    if source.read_exact_at(offset, buf).is_ok() {
+        return vec![whole];
+    }
+    // Nothing of what was in the buffer before may pass for an entry.
+    buf.fill(0);
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    let mut at = 0usize;
+    let step = usize::try_from(sector).unwrap_or(0).max(ENTRY_SIZE);
+    for piece in buf.chunks_mut(step) {
+        let got = u64::try_from(at)
+            .ok()
+            .and_then(|skip| offset.checked_add(skip))
+            .map_or(0, |pos| read_some(source, pos, piece));
+        let end = at.saturating_add(got);
+        match parts.last_mut() {
+            Some(last) if last.end == at => last.end = end,
+            _ if got > 0 => parts.push(at..end),
+            _ => {}
+        }
+        at = at.saturating_add(piece.len());
+    }
+    parts
 }
 
 /// What the allocation table says about a cluster.
@@ -551,9 +583,9 @@ impl Scanner<'_, '_> {
             Place::FixedRoot => {
                 let len = usize::try_from(self.fat.geo.root_len).unwrap_or(0);
                 let mut buf = vec![0u8; len];
-                let got = read_some(self.fat.source, self.fat.geo.root_offset, &mut buf);
-                buf.truncate(got);
-                self.read_entries(&buf, dir, 0, &mut pending);
+                let geo = &self.fat.geo;
+                let parts = read_parts(self.fat.source, geo.root_offset, geo.sector_size, &mut buf);
+                self.read_all_entries(&buf, &parts, dir, 0, &mut pending);
                 return;
             }
         };
@@ -568,18 +600,22 @@ impl Scanner<'_, '_> {
         // deleted directory, whose chain is gone.
         let mut guessing = false;
         loop {
-            let usable = self.load_dir_cluster(cluster, &mut buf)
-                && if guessing {
-                    continues_directory(&buf)
+            let parts = self.load_dir_cluster(cluster, &mut buf);
+            let usable = parts.as_ref().is_some_and(|parts| {
+                if guessing {
+                    // With a part missing it could be anything.
+                    parts.first() == Some(&(0..cluster_len)) && continues_directory(&buf)
                 } else {
                     // The first cluster of a deleted directory may hold
                     // another file's data by now. A directory starts with
                     // its own "." entry.
                     !dir.deleted || cluster != start || starts_with_dot_entry(&buf, cluster)
-                };
+                }
+            });
             if usable {
                 self.visited.insert(cluster);
-                if self.read_entries(&buf, dir, start, &mut pending) {
+                let parts = parts.unwrap_or_default();
+                if self.read_all_entries(&buf, &parts, dir, start, &mut pending) {
                     return;
                 }
                 guessing = false;
@@ -602,16 +638,48 @@ impl Scanner<'_, '_> {
         }
     }
 
-    /// Reads a cluster that was not read as directory data before.
-    /// `false` when there is no such cluster or it cannot be read: that
-    /// ends the directory, not the scan.
-    fn load_dir_cluster(&self, cluster: u32, buf: &mut [u8]) -> bool {
+    /// Reads a cluster that was not read as directory data before and returns
+    /// the parts of it that arrived. `None` when there is no such cluster:
+    /// that ends the directory, not the scan.
+    fn load_dir_cluster(&self, cluster: u32, buf: &mut [u8]) -> Option<Vec<Range<usize>>> {
         if self.visited.contains(&cluster) {
-            return false;
+            return None;
         }
-        self.fat
-            .cluster_offset(cluster)
-            .is_some_and(|offset| self.fat.source.read_exact_at(offset, buf).is_ok())
+        let offset = self.fat.cluster_offset(cluster)?;
+        Some(read_parts(
+            self.fat.source,
+            offset,
+            self.fat.geo.sector_size,
+            buf,
+        ))
+    }
+
+    /// As [`Self::read_entries`], for the `parts` of `buf` that could be
+    /// read. What is missing hides entries but does not end the directory.
+    fn read_all_entries(
+        &mut self,
+        buf: &[u8],
+        parts: &[Range<usize>],
+        dir: &Dir,
+        dir_cluster: u32,
+        pending: &mut Vec<[u8; ENTRY_SIZE]>,
+    ) -> bool {
+        let mut at = 0;
+        for part in parts {
+            if part.start != at {
+                // The rest of a long name is in the gap.
+                pending.clear();
+            }
+            at = part.end;
+            let bytes = buf.get(part.clone()).unwrap_or_default();
+            if self.read_entries(bytes, dir, dir_cluster, pending) {
+                return true;
+            }
+        }
+        if at != buf.len() {
+            pending.clear();
+        }
+        false
     }
 
     /// Reads the entries in `buf`. Returns `true` when the directory ends

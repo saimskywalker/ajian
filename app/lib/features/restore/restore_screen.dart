@@ -165,7 +165,16 @@ class _Finished extends ConsumerWidget {
               if (summary.failure case final failure?) ...[
                 const SizedBox(height: 12),
                 Text(
-                  l.restoreRefused(failure),
+                  switch (failure) {
+                    driveNotOpenFailure =>
+                      '${l.sessionDriveMissing} ${l.nothingWritten}',
+                    driveDisconnectedFailure => l.restoreDriveGone,
+                    sameDriveFailure => l.restoreSameDrive,
+                    holdsImageFailure => l.restoreHoldsImage,
+                    unknownDriveFailure => l.restoreUnknownDrive,
+                    brokenFailure => l.restoreStopped,
+                    _ => l.restoreRefused,
+                  },
                   style: const TextStyle(
                     fontSize: 14,
                     height: 1.45,
@@ -189,6 +198,9 @@ class _Finished extends ConsumerWidget {
                         fmt.count(entry.value),
                       ),
                       SkipReason.writeFailed => l.skipFailed(
+                        fmt.count(entry.value),
+                      ),
+                      SkipReason.unreadable => l.skipUnreadable(
                         fmt.count(entry.value),
                       ),
                     }, style: AjianText.muted),

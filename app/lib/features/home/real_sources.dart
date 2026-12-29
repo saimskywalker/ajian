@@ -17,6 +17,7 @@ import '../../util/format.dart';
 import '../../widgets/controls.dart';
 import '../scan/session_controller.dart';
 import 'copy_controller.dart';
+import 'direct_controller.dart';
 import 'drive_card.dart';
 import 'home_controller.dart';
 
@@ -29,8 +30,9 @@ bool isImageFile(String path) {
       imageExtensions.contains(path.substring(dot + 1).toLowerCase());
 }
 
-/// What can really be scanned: an image file, and on macOS an external
-/// drive by way of a copy.
+/// What can really be scanned: on macOS an external drive, read directly
+/// after the system's administrator prompt or by way of a copy, and an
+/// image file.
 class RealSources extends ConsumerStatefulWidget {
   const RealSources({super.key});
 
@@ -110,9 +112,26 @@ class _RealSourcesState extends ConsumerState<RealSources>
     }
   }
 
+  /// Scans [drive] directly, and shows the scan once the system allowed it.
+  Future<void> _scanDrive(ExternalDrive drive) async {
+    setState(() => _error = null);
+    ref.read(copyProvider.notifier).dismiss();
+    final home = ref.read(homeProvider);
+    final started = await ref
+        .read(directProvider.notifier)
+        .scan(
+          drive,
+          kinds: home.kinds,
+          deep: home.deep,
+          stillHere: () => mounted,
+        );
+    if (started && mounted) context.go(Routes.scan);
+  }
+
   /// Copies [drive] to an image file, then scans the copy.
   Future<void> _copyAndScan(ExternalDrive drive) async {
     setState(() => _error = null);
+    ref.read(directProvider.notifier).dismiss();
     final path = await ref.read(copyProvider.notifier).copy(drive);
     if (path == null || !mounted) return;
     final source = await _open(path);
@@ -139,7 +158,7 @@ class _RealSourcesState extends ConsumerState<RealSources>
           const SizedBox(height: 12),
           _CopyPanel(copy: copy),
         ] else
-          _DriveList(onCopy: _copyAndScan),
+          _DriveList(onScan: _scanDrive, onCopy: _copyAndScan),
         const SizedBox(height: 22),
         DropTarget(
           onDragEntered: (_) => setState(() => _hovering = true),
@@ -288,8 +307,9 @@ class _Drives extends ConsumerWidget {
 }
 
 class _DriveList extends ConsumerWidget {
-  const _DriveList({required this.onCopy});
+  const _DriveList({required this.onScan, required this.onCopy});
 
+  final ValueChanged<ExternalDrive> onScan;
   final ValueChanged<ExternalDrive> onCopy;
 
   @override
@@ -319,7 +339,11 @@ class _DriveList extends ConsumerWidget {
         for (final drive in drives)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
-            child: _DriveRow(drive: drive, onCopy: () => onCopy(drive)),
+            child: _DriveRow(
+              drive: drive,
+              onScan: () => onScan(drive),
+              onCopy: () => onCopy(drive),
+            ),
           ),
         const SizedBox(height: 2),
         Text(l.drivesWhyCopy, style: AjianText.muted.copyWith(height: 1.5)),
@@ -328,16 +352,53 @@ class _DriveList extends ConsumerWidget {
   }
 }
 
-class _DriveRow extends StatelessWidget {
-  const _DriveRow({required this.drive, required this.onCopy});
+/// What a drive row shows besides the drive.
+enum _RowState {
+  ready,
+  waiting,
+  scanning,
+  cancelled,
+  refused,
+  timedOut,
+  replaced,
+  noCard,
+  failed,
+}
+
+class _DriveRow extends ConsumerWidget {
+  const _DriveRow({
+    required this.drive,
+    required this.onScan,
+    required this.onCopy,
+  });
 
   final ExternalDrive drive;
+  final VoidCallback onScan;
   final VoidCallback onCopy;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final l = context.l10n;
     final fmt = context.fmt;
+    final direct = ref.watch(directProvider);
+    final active = ref.watch(sessionProvider);
+    final mine = direct?.drive.id == drive.id ? direct : null;
+    final scanning =
+        active != null &&
+        active.info.source.devicePath == drive.rawNode &&
+        !active.progress.isOver;
+    final state = switch (mine?.phase) {
+      DirectPhase.waiting => _RowState.waiting,
+      DirectPhase.cancelled => _RowState.cancelled,
+      DirectPhase.refused => _RowState.refused,
+      DirectPhase.timedOut => _RowState.timedOut,
+      DirectPhase.replaced => _RowState.replaced,
+      DirectPhase.noCard => _RowState.noCard,
+      DirectPhase.failed => _RowState.failed,
+      null => scanning ? _RowState.scanning : _RowState.ready,
+    };
+    // One prompt at a time.
+    final busy = direct?.phase == DirectPhase.waiting;
     final kind = switch (drive.kind) {
       DriveKind.sdCard => l.driveKindSd,
       DriveKind.usbStick => l.driveKindUsb,
@@ -354,60 +415,160 @@ class _DriveRow extends StatelessWidget {
       if (drive.solidState == true) l.mediumSsd,
       if (drive.solidState == false) l.mediumHdd,
     ].join(' · ');
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
-      decoration: BoxDecoration(
-        color: AjianColors.white,
-        border: Border.all(color: AjianColors.line),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 12,
-        runSpacing: 10,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                drive.kind == DriveKind.sdCard
-                    ? Icons.sd_card_outlined
-                    : drive.kind == DriveKind.usbStick
-                    ? Icons.usb
-                    : Icons.save_outlined,
-                size: 22,
-                color: AjianColors.soft,
+    final scanLabel = drive.kind == DriveKind.sdCard
+        ? l.driveScanCard
+        : l.driveScanDrive;
+    final problem = switch (state) {
+      _RowState.cancelled => l.driveCancelled,
+      _RowState.refused => l.driveRefused,
+      _RowState.timedOut => l.driveTimedOut,
+      _RowState.replaced => l.driveReplaced,
+      _RowState.noCard => l.driveNoCard,
+      _RowState.failed => l.driveFailed,
+      _ => null,
+    };
+    final actions = switch (state) {
+      _RowState.waiting => <Widget>[
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2.4),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              l.driveWaiting,
+              style: const TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w600,
               ),
-              const SizedBox(width: 12),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            ),
+          ],
+        ),
+        OutlinedButton(
+          onPressed: () => ref.read(directProvider.notifier).cancel(),
+          child: Text(l.cancel),
+        ),
+      ],
+      _RowState.scanning => <Widget>[
+        Text(l.driveScanning, style: AjianText.muted),
+        OutlinedButton(
+          onPressed: () => context.go(Routes.scan),
+          child: Text(l.driveShowScan),
+        ),
+      ],
+      _ => <Widget>[
+        TextButton(
+          onPressed: busy ? null : onCopy,
+          style: TextButton.styleFrom(
+            textStyle: const TextStyle(fontSize: 13.5),
+          ),
+          child: Text(l.driveCopy),
+        ),
+        FilledButton(
+          onPressed: busy ? null : onScan,
+          child: Text(problem == null ? scanLabel : l.driveRetry),
+        ),
+      ],
+    };
+    return Semantics(
+      container: true,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+        decoration: BoxDecoration(
+          color: AjianColors.white,
+          border: Border.all(
+            color: state == _RowState.waiting
+                ? AjianColors.primary
+                : AjianColors.line,
+            width: state == _RowState.waiting ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 10,
+              children: [
+                Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      drive.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
+                    Icon(
+                      drive.kind == DriveKind.sdCard
+                          ? Icons.sd_card_outlined
+                          : drive.kind == DriveKind.usbStick
+                          ? Icons.usb
+                          : Icons.save_outlined,
+                      size: 22,
+                      color: AjianColors.soft,
                     ),
-                    const SizedBox(height: 3),
-                    Text(
-                      facts,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: AjianText.muted,
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            drive.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            facts,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AjianText.muted,
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: actions,
+                ),
+              ],
+            ),
+            if (state == _RowState.waiting) ...[
+              const SizedBox(height: 8),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  l.driveWaitingHint,
+                  style: AjianText.muted.copyWith(height: 1.45),
+                ),
               ),
             ],
-          ),
-          OutlinedButton(onPressed: onCopy, child: Text(l.driveCopy)),
-        ],
+            if (problem != null) ...[
+              const SizedBox(height: 8),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  problem,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    height: 1.45,
+                    color: AjianColors.warning,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

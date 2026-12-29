@@ -1,6 +1,7 @@
 //! The scans, restores and erases that are running, by number.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +24,44 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 /// behind, which is still good enough to report.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The session files the running jobs read or write.
+static SESSIONS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Says that a job uses a session file, as long as this exists.
+pub(crate) struct SessionInUse(PathBuf);
+
+impl SessionInUse {
+    pub(crate) fn new(session: &Path) -> Self {
+        lock(&SESSIONS).push(session.to_path_buf());
+        Self(session.to_path_buf())
+    }
+}
+
+impl Drop for SessionInUse {
+    fn drop(&mut self) {
+        let mut used = lock(&SESSIONS);
+        if let Some(at) = used.iter().position(|path| *path == self.0) {
+            used.swap_remove(at);
+        }
+    }
+}
+
+/// Calls `act` unless a job uses the session file `session`, by whatever
+/// path. No job can start to use it meanwhile.
+pub(crate) fn unless_in_use(session: &Path, act: impl FnOnce()) -> Result<()> {
+    let real = |path: &Path| path.canonicalize().map_err(crate::text);
+    let wanted = real(session)?;
+    let used = lock(&SESSIONS);
+    if used
+        .iter()
+        .any(|path| path == session || real(path).is_ok_and(|path| path == wanted))
+    {
+        return Err("a scan or restore still uses this session".to_owned());
+    }
+    act();
+    Ok(())
 }
 
 /// Remembers `job` and returns its number.

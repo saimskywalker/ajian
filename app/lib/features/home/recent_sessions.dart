@@ -121,10 +121,12 @@ class SessionCard extends ConsumerWidget {
                       overflow: TextOverflow.ellipsis,
                       style: AjianText.small.copyWith(fontSize: 13),
                     ),
-                    if (session.imageMissing) ...[
+                    if (session.imageMissing || session.driveMissing) ...[
                       const SizedBox(height: 3),
                       Text(
-                        l.sessionImageMissingShort,
+                        session.driveMissing
+                            ? l.sessionDriveMissingShort
+                            : l.sessionImageMissingShort,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: AjianText.small.copyWith(

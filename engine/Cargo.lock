@@ -55,6 +55,7 @@ dependencies = [
  "ajian-io",
  "ajian-model",
  "ajian-session",
+ "libc",
  "serde",
  "serde_json",
 ]

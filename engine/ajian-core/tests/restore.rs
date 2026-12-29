@@ -12,9 +12,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use ajian_core::restore::{dest_holds_source, restore};
+use ajian_core::restore::{Volume, dest_holds_source, restore, restore_on};
 use ajian_core::{Error, Flow, ScanOptions, scan};
-use ajian_io::MemSource;
+use ajian_io::{MemSource, ReadAt};
 use ajian_model::{Extent, FoundItem, Origin, Provenance, Sourced, State};
 
 /// A folder of its own for one test, removed when dropped.
@@ -41,6 +41,37 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn item(size: u64, extents: Vec<Extent>) -> FoundItem {
     FoundItem::new(size, extents, Origin::Filesystem, State::Deleted)
+}
+
+/// The destination's path leads to another volume than the one that was
+/// checked: here the one of the system's devices stands in for that.
+#[test]
+fn a_file_on_another_volume_than_the_checked_one_is_not_written() {
+    let dir = TempDir::new("volume");
+    let source = MemSource::new(pattern(4096));
+    let found = item(4096, vec![Extent::new(0, 4096)]);
+    let dest = dir.0.join("file.bin");
+    let same = Volume::of(&dir.0).unwrap();
+    assert_eq!(
+        restore_on(Some(&same), &source, &found, &dest).unwrap(),
+        4096
+    );
+    #[cfg(unix)]
+    {
+        let dest = dir.0.join("new").join("other.bin");
+        let other = Volume::of(std::path::Path::new("/dev")).unwrap();
+        let error = restore_on(Some(&other), &source, &found, &dest).unwrap_err();
+        assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
+        // Not even a folder is made there.
+        assert!(!dir.0.join("new").exists());
+        // Nor does a link lead out of the folder.
+        let out = TempDir::new("volume-out");
+        std::os::unix::fs::symlink(&out.0, dir.0.join("link")).unwrap();
+        let dest = dir.0.join("link").join("file.bin");
+        let error = restore_on(Some(&same), &source, &found, &dest).unwrap_err();
+        assert!(matches!(error, Error::OtherVolume { .. }), "{error}");
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -148,4 +179,49 @@ fn a_source_without_a_filesystem_scans_to_nothing() {
     assert_eq!(summary.deep.unwrap().bytes_scanned, 1 << 16);
     assert_eq!((summary.items, seen), (0, 0));
     assert!(summary.volumes.is_empty());
+}
+
+/// A drive whose first megabyte cannot be read.
+struct BadStart(u64);
+
+impl ReadAt for BadStart {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        if offset < 1 << 20 {
+            return Err(ajian_io::Error::Read {
+                offset,
+                source: std::io::Error::other("bad sector"),
+            });
+        }
+        buf.fill(0);
+        let left = usize::try_from(self.0.saturating_sub(offset)).unwrap_or(usize::MAX);
+        Ok(buf.len().min(left))
+    }
+
+    fn size(&self) -> u64 {
+        self.0
+    }
+}
+
+#[test]
+fn a_drive_with_an_unreadable_start_is_still_searched() {
+    let source = BadStart(4 << 20);
+    let deep = scan(
+        &source,
+        ScanOptions { deep: true },
+        &mut |_| Flow::Continue,
+        &mut |_| {},
+    )
+    .unwrap()
+    .deep
+    .unwrap();
+    assert_eq!(deep.bytes_scanned, 4 << 20);
+    assert_eq!(deep.bytes_unreadable, 1 << 20);
+    // Without the deep scan there is nothing left to try, and it says so.
+    let quick = scan(
+        &source,
+        ScanOptions { deep: false },
+        &mut |_| Flow::Continue,
+        &mut |_| {},
+    );
+    assert!(quick.is_err());
 }

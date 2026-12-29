@@ -15,6 +15,7 @@
 import 'dart:io';
 
 import 'package:ajian/features/home/copy_controller.dart';
+import 'package:ajian/features/home/direct_controller.dart';
 import 'package:ajian/features/home/real_sources.dart';
 import 'package:ajian/platform/drives.dart';
 import 'package:ajian/platform/plist.dart';
@@ -51,6 +52,55 @@ void main() {
       expect(card.filesystem, 'ExFAT');
       expect(card.volumeName, 'KARTU');
       expect(card.mountPoints, ['/Volumes/KARTU']);
+    });
+
+    test("a card in the computer's own slot is listed, its disk is not", () {
+      final internal = fixture('diskutil_info_disk4.plist').replaceFirst(
+        RegExp(r'<key>Internal</key>\s*<false/>'),
+        '<key>Internal</key><true/>',
+      );
+      List<ExternalDrive> drives(String info) => parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => id == 'disk4' ? info : fixture('diskutil_info_$id.plist'),
+      );
+      expect(drives(internal), isEmpty);
+      final card = drives(
+        internal.replaceFirst(
+          RegExp(r'<key>BusProtocol</key>\s*<string>USB</string>'),
+          '<key>BusProtocol</key><string>Secure Digital</string>',
+        ),
+      ).single;
+      expect(card.kind, DriveKind.sdCard);
+    });
+
+    test('a drive carries the number the system gave it', () {
+      final ids = parseRegistryIds('''
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><array>
+<dict><key>BSD Name</key><string>disk4</string><key>Whole</key><true/>
+<key>IORegistryEntryID</key><integer>4294972345</integer></dict>
+<dict><key>BSD Name</key><string>disk4s1</string><key>Whole</key><false/>
+<key>IORegistryEntryID</key><integer>4294972349</integer></dict>
+<dict><key>Whole</key><true/></dict>
+</array></plist>''');
+      expect(ids, {'disk4': 4294972345});
+      expect(parseRegistryIds('not a list'), isEmpty);
+      final card = parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => fixture('diskutil_info_$id.plist'),
+        registryIds: ids,
+      ).single;
+      expect(card.registryId, 4294972345);
+      expect(driveSource(card).registryId, 4294972345);
+    });
+
+    test('a disk that may be internal is left out', () {
+      final drives = parseExternalDrives(
+        fixture('diskutil_list_card.plist'),
+        (id) => null,
+        external: const {'disk5'},
+      );
+      expect(drives, isEmpty);
     });
 
     test('a disk image is never listed as a drive', () {

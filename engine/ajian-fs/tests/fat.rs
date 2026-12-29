@@ -1185,6 +1185,61 @@ fn unreadable_areas_do_not_stop_the_scan() {
 }
 
 #[test]
+fn a_bad_sector_in_a_folder_hides_only_its_own_entries() {
+    // Four sectors of 16 entries make a cluster.
+    let mut vol = Vol::format(Bits::B16, 4, 5000);
+    let (_, dir) = vol.mkdir(DirRef::Root, "MANY");
+    // Entry 0 and 1 are the dot entries, so FILE nn is entry nn + 2.
+    for i in 0..100 {
+        vol.add_file(dir, &format!("F{i:03}.TXT"), &pattern(i, 20));
+    }
+    for i in 0..45 {
+        vol.add_file(DirRef::Root, &format!("R{i:03}.TXT"), &pattern(i, 20));
+    }
+    let long = vol.add_file(DirRef::Root, "a long name in two sectors.txt", b"z");
+    // Entries 46 to 48 hold the name, 49 the file.
+    assert_eq!(long.slots[0] - vol.root_start, 46 * 32);
+    let DirRef::At(start) = dir else {
+        panic!("folders have clusters");
+    };
+    let (first, root) = (vol.cluster_offset(start) as u64, vol.root_start as u64);
+    let img = vol.finish();
+
+    let found = |bad: std::ops::Range<u64>| {
+        let source = BadArea {
+            inner: MemSource::new(img.clone()),
+            bad,
+        };
+        let mut names = Vec::new();
+        scan(&source, &mut |item| names.push(name_of(&item).to_owned()))
+            .unwrap()
+            .unwrap();
+        names.sort();
+        names
+    };
+    let expected = |hidden: std::ops::Range<u32>| -> Vec<String> {
+        let files = (0..100).filter(|i| !hidden.contains(i));
+        let mut names: Vec<String> = files.map(|i| format!("F{i:03}.TXT")).collect();
+        names.extend((0..45).map(|i| format!("R{i:03}.TXT")));
+        names.push("a long name in two sectors.txt".to_owned());
+        names
+    };
+    // One byte of the second sector: entries 16 to 31.
+    assert_eq!(found(first + 600..first + 601), expected(14..30));
+    // The whole first cluster: the chain still leads to the second one.
+    assert_eq!(found(first..first + 2048), expected(0..62));
+    // The fixed root directory: MANY is entry 0, so R015 is entry 16.
+    let root_names = found(root + 512..root + 1024);
+    assert_eq!(root_names.len(), 146 - 16);
+    assert!(!root_names.contains(&"R015.TXT".to_owned()));
+    assert!(root_names.contains(&"R031.TXT".to_owned()));
+    // Half of the long name is lost, so the short one is given.
+    let half = found(root + 1024..root + 1536);
+    assert_eq!(half.len(), 146 - 14);
+    assert!(half.iter().any(|name| name.contains('~')), "{half:?}");
+}
+
+#[test]
 fn the_label_falls_back_to_the_boot_sector() {
     for (bits, _, mut vol) in variants() {
         let at = if bits == Bits::B32 { 71 } else { 43 };

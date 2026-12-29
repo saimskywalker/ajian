@@ -19,6 +19,7 @@ class ExternalDrive {
     this.filesystem,
     this.volumeName,
     this.mountPoints = const [],
+    this.registryId,
   });
 
   /// The system's name of the whole disk, such as `disk4`.
@@ -43,20 +44,31 @@ class ExternalDrive {
   /// saved below one of these.
   final List<String> mountPoints;
 
+  /// The number the system gave the drive when it was plugged in. [id] goes
+  /// to the next drive in its place, this number does not. `null` when it is
+  /// not known for certain.
+  final int? registryId;
+
   /// The device as a whole, unbuffered: what a copy reads.
   String get rawNode => '/dev/r$id';
 }
 
-/// The whole disks in the output of `diskutil list -plist external
-/// physical`, with their volumes.
+/// The external disks in the output of `diskutil list -plist physical`,
+/// with their volumes.
 ///
 /// [infoOf] gives the output of `diskutil info -plist <id>` for a disk or
 /// a volume, or `null` when it could not be had. A disk the system calls
 /// internal, virtual or a disk image is left out, whatever the list says.
+/// A card in the computer's own SD slot is called internal as well, but
+/// its bus gives it away. [external] names the disks the system lists as
+/// external; one it says nothing more about is only taken when it is there.
+/// [registryIds] are the drives' numbers, by name.
 List<ExternalDrive> parseExternalDrives(
   String listPlist,
-  String? Function(String id) infoOf,
-) {
+  String? Function(String id) infoOf, {
+  Set<String>? external,
+  Map<String, int> registryIds = const {},
+}) {
   Map<String, Object?> info(String id) {
     final text = infoOf(id);
     if (text == null) return const {};
@@ -84,8 +96,12 @@ List<ExternalDrive> parseExternalDrives(
     final id = disk['DeviceIdentifier'];
     if (id is! String || !RegExp(r'^disk\d+$').hasMatch(id)) continue;
     final whole = info(id);
-    if (whole['Internal'] == true ||
-        whole['OSInternalMedia'] == true ||
+    if (whole.isEmpty && external != null && !external.contains(id)) continue;
+    final card =
+        whole['BusProtocol'] == 'Secure Digital' &&
+        whole['RemovableMedia'] == true;
+    if ((!card &&
+            (whole['Internal'] == true || whole['OSInternalMedia'] == true)) ||
         whole['VirtualOrPhysical'] == 'Virtual' ||
         whole['BusProtocol'] == 'Disk Image') {
       continue;
@@ -142,10 +158,34 @@ List<ExternalDrive> parseExternalDrives(
         filesystem: filesystem,
         volumeName: volumeName,
         mountPoints: mounts,
+        registryId: registryIds[id],
       ),
     );
   }
   return drives;
+}
+
+/// The numbers the system gave the whole disks, by name, from the output of
+/// `ioreg -a -r -c IOMedia -d 1`.
+Map<String, int> parseRegistryIds(String ioregPlist) {
+  final Object? media;
+  try {
+    media = parsePlist(ioregPlist);
+  } on FormatException {
+    return const {};
+  }
+  return {
+    if (media is List)
+      for (final medium in media.whereType<Map<String, Object?>>())
+        if (medium
+            case {
+              'Whole': true,
+              'BSD Name': final String name,
+              'IORegistryEntryID': final int id,
+            }
+            when id > 0)
+          name: id,
+  };
 }
 
 /// The free bytes in the last line of `df -k <folder>`, or `null` when the
@@ -266,19 +306,58 @@ class MacDriveService implements DriveService {
     }
   }
 
+  static Set<String> _diskNames(String list) =>
+      RegExp(r'<string>(disk\d+(?:s\d+)?)</string>')
+          .allMatches(list)
+          .map((m) => m[1]!)
+          .toSet();
+
+  static Future<Map<String, int>> _registryIds() async {
+    try {
+      final result = await Process.run('/usr/sbin/ioreg', const [
+        '-a',
+        '-r',
+        '-c',
+        'IOMedia',
+        '-d',
+        '1',
+      ]);
+      return result.exitCode == 0
+          ? parseRegistryIds(result.stdout as String)
+          : const {};
+    } on ProcessException {
+      return const {};
+    }
+  }
+
   @override
   Future<List<ExternalDrive>> list() async {
-    final list = await _diskutil(['list', '-plist', 'external', 'physical']);
+    final before = await _registryIds();
+    final list = await _diskutil(['list', '-plist', 'physical']);
     if (list == null) return const [];
+    final external = await _diskutil([
+      'list',
+      '-plist',
+      'external',
+      'physical',
+    ]);
     // Every disk and volume the list names, asked about once.
-    final ids = RegExp(r'<string>(disk\d+(?:s\d+)?)</string>')
-        .allMatches(list)
-        .map((m) => m[1]!)
-        .toSet();
+    final ids = _diskNames(list);
     final infos = <String, String?>{
       for (final id in ids) id: await _diskutil(['info', '-plist', id]),
     };
-    return parseExternalDrives(list, (id) => infos[id]);
+    // A drive that was swapped while diskutil was asked has another number
+    // now: what was read about it may be about the one before.
+    final after = await _registryIds();
+    return parseExternalDrives(
+      list,
+      (id) => infos[id],
+      external: _diskNames(external ?? ''),
+      registryIds: {
+        for (final entry in after.entries)
+          if (before[entry.key] == entry.value) entry.key: entry.value,
+      },
+    );
   }
 
   @override

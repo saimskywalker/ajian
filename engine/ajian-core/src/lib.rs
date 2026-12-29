@@ -45,6 +45,12 @@ pub enum Error {
     /// The item points outside the source or covers fewer bytes than its
     /// size.
     BadExtents,
+    /// The file would be on another volume than the one that was checked:
+    /// the destination was replaced meanwhile.
+    OtherVolume {
+        /// The file that was not written.
+        path: PathBuf,
+    },
     /// The copy on the destination differs from the source.
     VerifyFailed {
         /// The file that differs.
@@ -60,6 +66,9 @@ impl fmt::Display for Error {
             Self::Carve(error) => write!(f, "{error}"),
             Self::Write { path, error } => write!(f, "cannot write {}: {error}", path.display()),
             Self::BadExtents => write!(f, "the file's location on the source is not valid"),
+            Self::OtherVolume { path } => {
+                write!(f, "{} is on another volume than before", path.display())
+            }
             Self::VerifyFailed { path } => {
                 write!(
                     f,
@@ -78,7 +87,7 @@ impl std::error::Error for Error {
             Self::Fs(error) => Some(error),
             Self::Carve(error) => Some(error),
             Self::Write { error, .. } => Some(error),
-            Self::BadExtents | Self::VerifyFailed { .. } => None,
+            Self::BadExtents | Self::OtherVolume { .. } | Self::VerifyFailed { .. } => None,
         }
     }
 }
@@ -176,7 +185,13 @@ pub fn scan(
     let (mut deep, mut unsearched) = (None, 0);
     if options.deep {
         let total = source.size();
-        let go_on = &mut || progress(Progress { scanned: 0, total }) == Flow::Continue;
+        let go_on = &mut || {
+            progress(Progress {
+                scanned: 0,
+                total,
+                unreadable: 0,
+            }) == Flow::Continue
+        };
         deep = Some(match volumes::searches(total, &found, go_on) {
             Some(searches) => scan.search_all(&searches, progress)?,
             None => DeepStats {
@@ -254,6 +269,9 @@ impl Scan<'_> {
             && !item.extents_certain
             && !self.doubtful.contains_key(&start)
             && !structure_holds(self.source, &item)
+            // Not when the source gives nothing at all any more, as when
+            // the scan is stopped.
+            && self.source.read_at(start, &mut [0u8; 1]).is_ok()
         {
             self.doubtful.insert(start, item);
             return;
@@ -282,11 +300,12 @@ impl Scan<'_> {
             .fold(0u64, |sum, search| sum.saturating_add(search.len()));
         for search in searches {
             left = left.saturating_sub(search.len());
-            let before = stats.bytes_scanned;
+            let (before, lost) = (stats.bytes_scanned, stats.bytes_unreadable);
             let part = self.search(search, &mut |part| {
                 progress(Progress {
                     scanned: before.saturating_add(part.scanned),
                     total: before.saturating_add(part.total).saturating_add(left),
+                    unreadable: lost.saturating_add(part.unreadable),
                 })
             })?;
             stats = add(stats, part);

@@ -37,6 +37,7 @@ class MockEngine implements Engine {
   /// as a first run of the app does.
   final List<Source> _sources;
   final _sourceEvents = StreamController<List<Source>>.broadcast();
+  final Map<String, Source> _drives = {};
   final Map<String, _Session> _sessions = {};
   final Set<Timer> _timers = {};
   int _nextSession = 1;
@@ -102,9 +103,19 @@ class MockEngine implements Engine {
     return source;
   }
 
+  /// Drives are added without showing up as sources; scanning one has no
+  /// prompt to wait for.
+  @override
+  Future<Source> addDrive(Source drive) async {
+    _drives[drive.id] = drive;
+    return drive;
+  }
+
   @override
   Future<SessionInfo> startScan(ScanRequest request) async {
-    final source = _sources.firstWhere((s) => s.id == request.sourceId);
+    final source =
+        _drives[request.sourceId] ??
+        _sources.firstWhere((s) => s.id == request.sourceId);
     final profile = profileOf(source);
     var all = generateItems(
       profile,
@@ -203,6 +214,16 @@ class MockEngine implements Engine {
       ..invalidate();
     session.emit(tick);
   }
+
+  @override
+  Future<void> cancelScan(String sessionId) async {
+    await stopScan(sessionId);
+    _sessions.remove(sessionId);
+  }
+
+  @override
+  Future<void> releaseDrive(String sessionId) async =>
+      _of(sessionId).driveReleased = true;
 
   @override
   Future<List<SessionInfo>> sessions() async {
@@ -703,6 +724,8 @@ class _Session {
     );
   }
 
+  bool driveReleased = false;
+
   SessionInfo get info {
     final shown = revealed;
     final limit = checked;
@@ -727,6 +750,7 @@ class _Session {
       intactCount: intact,
       status: status,
       dominantKind: dominant,
+      driveMissing: driveReleased,
     );
   }
 

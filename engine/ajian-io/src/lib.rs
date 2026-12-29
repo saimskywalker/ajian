@@ -12,6 +12,7 @@
 )]
 
 mod cache;
+mod device;
 mod error;
 mod image;
 mod mem;
@@ -19,6 +20,7 @@ mod source;
 mod window;
 
 pub use cache::Cached;
+pub use device::{Aligned, DeviceFile};
 pub use error::{Error, Result};
 pub use image::ImageFile;
 pub use mem::MemSource;
