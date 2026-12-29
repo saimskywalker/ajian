@@ -267,6 +267,24 @@ For an MP4 or MOV without a usable index:
    and write a new file; the original is never modified.
 4. Decode the result in a worker to set its health badge.
 
+`ajian-repair` does steps 1 to 3 with a reference video, and never decodes:
+
+- A video frame is recognised by its NAL unit lengths, its slice headers read
+  to the end with the reference's parameter sets, and the byte stream rules.
+  Display order comes from the picture order count, so B-frames get a `ctts`.
+- AAC in an MP4 has no frame markers. A frame's end is found by reading its
+  syntax to the last bit, Huffman codes included, without computing sound.
+  Uncompressed sound is what lies between two frames in the sizes the
+  reference uses.
+- Each method first has to find the frames of the reference, whose index says
+  where they are. Sound that fails there is reported as not found.
+- A recording that still has its index (cut-off download, `mdat` size never
+  written) needs no reference: the index is cut to the media that is there.
+- What the media cannot prove is listed in the report. The main one: H.264
+  and H.265 files that keep their parameter sets only in the index do not say
+  their picture size, so a reference with another size may go unnoticed until
+  a frame is decoded (step 4).
+
 Device profiles are data files in the repository (codec, parameter sets,
 audio layout, how the device lays out `mdat`), so adding a camera is a pull
 request with a sample, not code.
