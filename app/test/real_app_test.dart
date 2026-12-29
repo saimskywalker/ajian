@@ -67,8 +67,8 @@ void main() {
     expect(find.text('Belum ada perangkat terhubung'), findsOneWidget);
     // Nothing to scan yet.
     expect(_enabled(tester, 'Mulai pindai'), isFalse);
-    // Both later modes are marked as coming.
-    expect(find.text('Segera'), findsNWidgets(2));
+    // Rawa Rontek is marked as coming.
+    expect(find.text('Segera'), findsOneWidget);
 
     await tester.tap(find.text('Rawa Rontek'));
     await settle(tester);

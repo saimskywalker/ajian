@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ajian-carve = { path = "../ajian-carve" }
 ajian-core = { path = "../ajian-core" }
+ajian-erase = { path = "../ajian-erase" }
 ajian-io = { path = "../ajian-io" }
 ajian-model = { path = "../ajian-model" }
 ajian-session = { path = "../ajian-session" }

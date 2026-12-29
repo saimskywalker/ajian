@@ -50,6 +50,7 @@ version = "0.0.0"
 dependencies = [
  "ajian-carve",
  "ajian-core",
+ "ajian-erase",
  "ajian-io",
  "ajian-model",
  "ajian-session",

@@ -821,3 +821,47 @@ fn a_file_locked_in_finder_is_reported() {
     chflags("nouchg");
     assert_eq!(plan.skipped()[0].why, Obstacle::Locked);
 }
+
+#[test]
+fn an_erase_stopped_before_the_first_item_changes_nothing() {
+    let dir = TempDir::new("before");
+    let file = dir.file("a.txt", b"mine");
+    let plan = plan_of(&[&file]);
+    let mut asked = Vec::new();
+    let report = erase(&plan, &plan.phrase(), &mut |progress| {
+        asked.push(progress);
+        ControlFlow::Break(())
+    })
+    .unwrap();
+    assert_eq!(asked[0], ajian_erase::Progress::default());
+    assert_eq!(why_kept(&report, &file), Obstacle::Stopped);
+    assert_eq!(fs::read(&file).unwrap(), b"mine");
+}
+
+/// So many that comparing each with every other would take minutes. Plans
+/// only.
+#[test]
+fn twenty_thousand_choices_are_planned_once_each() {
+    let dir = TempDir::new("many");
+    let mut chosen: Vec<PathBuf> = (0..20_000)
+        .map(|number| dir.file(&format!("many/{number}"), b"x"))
+        .collect();
+    let folder = dir.file("folder/sub/a.txt", b"a");
+    // Next to it, with a name that only starts the same.
+    let beside = dir.file("folder2/b.txt", b"b");
+    let root = dir.0.clone();
+    chosen.extend([
+        folder,
+        root.join("folder/sub"),
+        root.join("folder"),
+        beside,
+        root.join("many/7"),
+    ]);
+    let paths: Vec<_> = chosen.iter().map(PathBuf::as_path).collect();
+    let plan = plan_of(&paths);
+    assert_eq!(plan.skipped(), []);
+    let planned: std::collections::HashSet<_> = plan.items().map(|item| &item.path).collect();
+    // The files, the folder with its two items, and the one beside it.
+    assert_eq!(plan.items().count(), 20_000 + 3 + 1);
+    assert_eq!(planned.len(), plan.items().count());
+}

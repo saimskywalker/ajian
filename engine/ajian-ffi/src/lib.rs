@@ -9,13 +9,15 @@
 //! Only disk image files are supported. Reading a drive needs the privileged
 //! broker, which does not exist yet.
 //!
-//! A scan or a restore runs on a thread of its own. The request that starts
+//! A scan, a restore or an erase runs on a thread of its own. The request that starts
 //! it returns a job number; the app asks for the job's state with a poll
 //! request and closes the job when it is over. Found items are written to an
 //! `ajian-session` file in batches while the scan runs, so the app can page
 //! through them before the scan ends.
 
 mod abi;
+mod erase;
+mod erase_wire;
 mod jobs;
 mod query;
 mod restore;
@@ -182,6 +184,30 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
         Request::RestorePoll { job } => json(jobs::restore(job)?.snapshot()),
         Request::RestoreCancel { job } => {
             jobs::restore(job)?.cancel();
+            json(())
+        }
+        Request::ErasePlan { paths, app_data } => json(wire::Started {
+            job: erase::plan(paths, app_data)?,
+        }),
+        Request::ErasePaths { paths } => json(
+            paths
+                .iter()
+                .map(|path| ajian_erase::shown(path))
+                .collect::<Vec<_>>(),
+        ),
+        Request::ErasePoll { job } => json(jobs::erase(job)?.snapshot()),
+        Request::ErasePage {
+            job,
+            part,
+            offset,
+            limit,
+        } => json(jobs::erase(job)?.page(part, offset, limit)?),
+        Request::EraseStart { job, confirmation } => {
+            erase::start(&jobs::erase(job)?, confirmation)?;
+            json(())
+        }
+        Request::EraseStop { job } => {
+            jobs::erase(job)?.stop();
             json(())
         }
         Request::JobClose { job } => {

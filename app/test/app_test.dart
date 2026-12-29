@@ -20,9 +20,8 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Mulai pindai'), findsOneWidget);
-    // Version 2 is shown, marked as coming.
     expect(find.text('Lebur Saketi'), findsOneWidget);
-    expect(find.text('Segera'), findsOneWidget);
+    expect(find.text('Segera'), findsNothing);
   });
 
   testWidgets('starting a scan shows progress, then results', (tester) async {

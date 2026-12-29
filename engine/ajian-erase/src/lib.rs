@@ -34,6 +34,7 @@ mod erase;
 mod guard;
 mod plan;
 mod report;
+mod shown;
 mod sys;
 #[cfg(test)]
 mod tests;
@@ -41,3 +42,4 @@ mod tests;
 pub use erase::{Erased, Progress, Report, WrongPhrase, erase};
 pub use plan::{Item, Options, Plan, PlanError, Skipped, Warning, plan};
 pub use report::{ItemKind, Obstacle, Outcome, Remains};
+pub use shown::shown;

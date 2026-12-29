@@ -65,8 +65,8 @@ dark theme with the same tokens follows before the public release.
 - **Sidebar** (272 px, collapsible):
   - Pindai baru, Cari, Sesi tersimpan, Panduan.
   - **Ajian**: Pancasona, Rawa Rontek, Lebur Saketi, each with its pixel
-    icon and a plain subtitle. Until version 2, Lebur Saketi carries a
-    "Segera" label and opens a short page about what is coming.
+    icon and a plain subtitle. While an erase runs, Lebur Saketi carries a
+    "Berjalan" label.
   - **Perangkat**: every connected drive, updated live when one is plugged
     in or removed, with size and medium. One click starts a scan of it.
     This is not a file browser: deleted files are no longer in any folder;
@@ -87,7 +87,8 @@ dark theme with the same tokens follows before the public release.
 | **Selesai** | Close the loop | What was saved and verified, "Buka folder", report, what was skipped and why | Some files failed to write |
 | **Laporkan masalah** | Send a diagnostic report | Error code and plain sentence, exactly what will be sent, optional note, "Kirim", the report id | Offline (save the report to a file) |
 | **Rawa Rontek** | Repair one file | Drop zone, reference video when needed, before and after, save | Unknown device; repair failed |
-| **Lebur Saketi** (version 2) | Erase | Scope (files, free space, drive), method and what it guarantees on this medium, typed confirmation, countdown, progress, verification, certificate | System disk; frozen SSD; USB bridge blocks sanitize |
+| **Lebur Saketi**, files and folders | Erase for good | Choice; the plan with what is left alone and why, and what may remain; typed phrase, then a countdown with cancel; progress with stop; the result of every item, with no claim beyond the engine's report | Nothing can be erased; stopped halfway; items left; window closed during an erase (asks first) |
+| **Lebur Saketi**, drives and free space (version 2) | Erase | Scope (free space, drive), method and what it guarantees on this medium, typed confirmation, countdown, progress, verification, certificate | System disk; frozen SSD; USB bridge blocks sanitize |
 | **Pengaturan** | Preferences | Language, theme, expert mode, update check and usage statistics (both off by default), diagnostic log | |
 | **Pertama kali** | First run | Three short cards: Ajian only reads; save to another disk; what the badges mean. One question about usage statistics. Permission prompt explained before it appears | Prompt cancelled |
 
