@@ -8,14 +8,21 @@ class ExitGateTests: XCTestCase {
   private var offers: [(Bool) -> Void] = []
   private var withdrawn = 0
   private var quits = 0
+  /// What a request says while the app ends.
+  private var whileQuitting: [Bool] = []
 
   private func gate(patience: TimeInterval = 60) -> ExitGate {
-    ExitGate(
+    var gate: ExitGate!
+    gate = ExitGate(
       patience: patience,
       ask: { self.answers.append($0) },
       offer: { self.offers.append($0) },
       withdraw: { self.withdrawn += 1 },
-      quit: { self.quits += 1 })
+      quit: { [unowned self] in
+        self.quits += 1
+        self.whileQuitting.append(gate.request())
+      })
+    return gate
   }
 
   private func wait(_ seconds: TimeInterval) {
@@ -27,7 +34,18 @@ class ExitGateTests: XCTestCase {
     XCTAssertFalse(gate.request())
     answers[0](.exit)
     XCTAssertEqual(quits, 1)
-    XCTAssertTrue(gate.request())
+    XCTAssertEqual(whileQuitting, [true])
+  }
+
+  func testAfterARefusedExitTheAppIsAskedAgain() {
+    let gate = gate()
+    XCTAssertFalse(gate.request())
+    answers[0](.exit)
+    // Still running, so an erase may have begun since.
+    XCTAssertFalse(gate.request())
+    XCTAssertEqual(answers.count, 2)
+    answers[1](.cancel)
+    XCTAssertEqual(quits, 1)
   }
 
   func testASecondRequestIsNoYes() {
@@ -58,7 +76,7 @@ class ExitGateTests: XCTestCase {
     XCTAssertEqual(offers.count, 2)
     offers[1](true)
     XCTAssertEqual(quits, 1)
-    XCTAssertTrue(gate.request())
+    XCTAssertEqual(whileQuitting, [true])
   }
 
   func testALateAnswerTakesTheQuestionBack() {

@@ -145,6 +145,8 @@ final class ExitGate {
   private func leave() {
     mayExit = true
     quit()
+    // Still here: the system or another program refused. Ask again next time.
+    mayExit = false
   }
 }
 
@@ -153,13 +155,13 @@ private final class ExitQuestion {
   var words: [String: String] = [:]
   private weak var window: NSWindow?
   private var alert: NSAlert?
+  private var modal = false
 
   init(window: NSWindow) {
     self.window = window
   }
 
   func show(_ answer: @escaping (Bool) -> Void) {
-    guard let window = window else { return answer(false) }
     let alert = NSAlert()
     alert.alertStyle = .critical
     alert.messageText = words["title"] ?? ""
@@ -168,15 +170,43 @@ private final class ExitQuestion {
     alert.addButton(withTitle: words["wait"] ?? "")
     alert.addButton(withTitle: words["quit"] ?? "").hasDestructiveAction = true
     self.alert = alert
-    window.makeKeyAndOrderFront(nil)
-    alert.beginSheetModal(for: window) { [weak self] response in
+    let done = { [weak self] (response: NSApplication.ModalResponse) in
       self?.alert = nil
       answer(response == .alertSecondButtonReturn)
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    if let window = window, window.attachedSheet == nil {
+      window.makeKeyAndOrderFront(nil)
+      alert.beginSheetModal(for: window, completionHandler: done)
+      return
+    }
+    // A second sheet would wait behind the first, such as a file dialog. Not
+    // from here: a block of the main queue would hold up the late answer.
+    RunLoop.main.perform(inModes: [.common]) { [weak self] in
+      guard let self = self, self.alert === alert else { return }
+      self.modal = true
+      let response = alert.runModal()
+      self.modal = false
+      done(response)
     }
   }
 
   func hide() {
-    guard let sheet = alert?.window else { return }
-    window?.endSheet(sheet, returnCode: .abort)
+    guard let alert = alert else { return }
+    if modal {
+      NSApp.stopModal(withCode: .abort)
+      // The modal loop looks at that only after an event.
+      if let event = NSEvent.otherEvent(
+        with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
+      {
+        NSApp.postEvent(event, atStart: true)
+      }
+    } else if let window = window, window.attachedSheet === alert.window {
+      window.endSheet(alert.window, returnCode: .abort)
+    } else {
+      // Not on screen yet.
+      self.alert = nil
+    }
   }
 }
