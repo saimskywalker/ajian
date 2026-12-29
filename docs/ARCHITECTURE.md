@@ -127,8 +127,8 @@ engine/
 Only `ajian-worker` links C decoders. Only `ajian-broker` and `ajian-erase`
 can write to a device, and `ajian-erase` can only do so through the broker.
 The core crates are `#![forbid(unsafe_code)]`; `ajian-io`, `ajian-devices`,
-`ajian-ffi`, `ajian-broker` and `ajian-worker` need `unsafe` for OS calls and
-FFI and keep it in small, documented modules.
+`ajian-ffi`, `ajian-erase` (Windows only), `ajian-broker` and `ajian-worker`
+need `unsafe` for OS calls and FFI and keep it in small, documented modules.
 
 ## Data model
 
@@ -273,7 +273,18 @@ request with a sample, not code.
 
 ## Lebur Saketi: erase
 
-An erase is a **plan** built in the engine and executed by the broker:
+**Files and folders** the user can delete themselves need no broker.
+`ajian-erase` does it in two steps in the app's own process: `plan` lists
+what would go, what is left alone and why, and what could survive, and
+touches nothing; `erase` acts on that plan only, after the plan's phrase was
+typed. Every file is opened inside its open folder without following links,
+and compared with the plan (volume, file number, size, date, names) through
+the open handle before the first byte is written. Each file gets its own
+answer: overwritten, overwritten but old contents may remain (with the
+reasons), only deleted, or still there. Filesystem roots, mount points, home
+and system folders and the app's own data are refused.
+
+For **drives and free space**, an erase is a **plan** built in the engine and executed by the broker:
 
 ```text
 ErasePlan {

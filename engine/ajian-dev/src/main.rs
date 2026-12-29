@@ -1,13 +1,16 @@
-//! Internal tool that drives the engine on image files.
+//! Internal tool that drives the engine: recovery on image files, and erasing
+//! chosen files and folders.
 //!
 //! For development, scripts and the benchmark. It is not a product and is
 //! never shipped.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ajian_core::restore::{dest_holds_source, restore};
 use ajian_core::{Flow, Namer, Progress, ScanOptions};
+use ajian_erase::{Obstacle, Outcome};
 use ajian_io::ImageFile;
 use ajian_model::{FoundItem, State};
 
@@ -16,7 +19,10 @@ usage:
   ajian-dev scan <image>                  count what a scan finds
   ajian-dev list <image>                  one line per file found
   ajian-dev recover <image> <folder>      restore deleted files into a new or empty folder
-      --all                               existing files too";
+      --all                               existing files too
+  ajian-dev erase <path>...               show what erasing would do; changes nothing
+  ajian-dev erase --confirm <phrase> <path>...
+                                          erase for good, with the phrase that was shown";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +33,12 @@ fn main() -> ExitCode {
         ["recover", image, folder] => recover(Path::new(image), Path::new(folder), false),
         ["recover", image, folder, "--all"] | ["recover", "--all", image, folder] => {
             recover(Path::new(image), Path::new(folder), true)
+        }
+        ["erase", "--confirm", phrase, paths @ ..] if !paths.is_empty() => {
+            erase(paths, Some(phrase))
+        }
+        ["erase", first, rest @ ..] if ![*first].iter().chain(rest).any(|p| p.starts_with('-')) => {
+            erase(words.get(1..).unwrap_or_default(), None)
         }
         _ => {
             eprintln!("{USAGE}");
@@ -141,5 +153,47 @@ fn recover(image: &Path, folder: &Path, all: bool) -> Result<(), String> {
         }
     }
     eprintln!("{saved} files restored, {failed} skipped");
+    Ok(())
+}
+
+/// Shows what erasing `paths` would do, and does it when `phrase` is given
+/// and still fits.
+fn erase(paths: &[&str], phrase: Option<&str>) -> Result<(), String> {
+    let plan = ajian_erase::plan(paths, &ajian_erase::Options::default())
+        .map_err(|error| error.to_string())?;
+    for skipped in plan.skipped() {
+        eprintln!("left alone: {}: {:?}", skipped.path.display(), skipped.why);
+    }
+    for warning in plan.warnings() {
+        eprintln!(
+            "may remain: {:?} ({} files)",
+            warning.remains, warning.files
+        );
+    }
+    let Some(phrase) = phrase else {
+        for item in plan.items() {
+            println!("{:?}\t{}\t{}", item.kind, item.size, item.path.display());
+        }
+        eprintln!(
+            "{} bytes; nothing was changed. To erase: --confirm \"{}\"",
+            plan.total_bytes(),
+            plan.phrase()
+        );
+        return Ok(());
+    };
+    let report = ajian_erase::erase(&plan, phrase, &mut |_| ControlFlow::Continue(()))
+        .map_err(|error| error.to_string())?;
+    let mut kept = 0u64;
+    for item in &report.items {
+        println!("{:?}\t{}", item.outcome, item.path.display());
+        // A folder that stays because of something in it is not a failure of
+        // its own.
+        let failed =
+            matches!(&item.outcome, Outcome::Kept { why, .. } if *why != Obstacle::FolderNotEmpty);
+        kept = kept.saturating_add(u64::from(failed));
+    }
+    if kept > 0 {
+        return Err(format!("{kept} items could not be erased"));
+    }
     Ok(())
 }

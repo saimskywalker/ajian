@@ -1,0 +1,563 @@
+//! Planning and erasing real files, all of them made by the test in a fresh
+//! temporary folder. Refusals of real system paths are tested through
+//! `plan`, which touches nothing.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+use ajian_erase::{Obstacle, Options, Outcome, Plan, Remains, Report, WrongPhrase, erase, plan};
+
+/// A folder of its own for one test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("ajian-erase-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+
+    fn file(&self, path: &str, contents: &[u8]) -> PathBuf {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn plan_of(paths: &[&Path]) -> Plan {
+    plan(paths, &Options::default()).unwrap()
+}
+
+fn run(plan: &Plan) -> Report {
+    erase(plan, &plan.phrase(), &mut |_| ControlFlow::Continue(())).unwrap()
+}
+
+fn outcome<'a>(report: &'a Report, path: &Path) -> &'a Outcome {
+    let item = report.items.iter().find(|item| item.path == path);
+    &item.expect("not in the report").outcome
+}
+
+fn why_kept(report: &Report, path: &Path) -> Obstacle {
+    match outcome(report, path) {
+        Outcome::Kept {
+            why,
+            contents_lost: false,
+        } => why.clone(),
+        other => panic!("{}: {other:?}", path.display()),
+    }
+}
+
+fn overwritten(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Overwritten | Outcome::MayRemain(_))
+}
+
+#[test]
+fn a_plan_lists_and_touches_nothing_and_an_erase_removes_exactly_that() {
+    let dir = TempDir::new("basic");
+    let big = dir.file("chosen/sub/big.bin", &vec![7; 3 << 20]);
+    let small = dir.file("chosen/small.txt", b"secret");
+    let empty = dir.file("chosen/empty.txt", b"");
+    let beside = dir.file("beside.txt", b"keep me");
+    let chosen = dir.0.join("chosen");
+
+    let plan = plan_of(&[&chosen]);
+    assert_eq!(plan.items().count(), 5);
+    assert_eq!(plan.total_bytes(), (3 << 20) + 6);
+    assert_eq!(plan.skipped(), []);
+    assert_eq!(plan.phrase(), "LEBUR 5");
+    assert_eq!(fs::read(&small).unwrap(), b"secret");
+    assert_eq!(fs::read(&big).unwrap(), vec![7; 3 << 20]);
+
+    let report = run(&plan);
+    assert_eq!(report.items.len(), 5);
+    for file in [&big, &small, &empty] {
+        assert!(overwritten(outcome(&report, file)), "{report:?}");
+    }
+    assert_eq!(*outcome(&report, &chosen), Outcome::FolderRemoved);
+    assert_eq!(fs::read(&beside).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn the_wrong_phrase_touches_nothing() {
+    let dir = TempDir::new("phrase");
+    let file = dir.file("a.txt", b"still here");
+    let plan = plan_of(&[&file]);
+    for typed in ["", "LEBUR", "LEBUR 2", "lebur 1", " LEBUR 1"] {
+        let result = erase(&plan, typed, &mut |_| ControlFlow::Continue(()));
+        assert_eq!(result, Err(WrongPhrase));
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"still here");
+}
+
+#[test]
+fn a_path_inside_a_chosen_folder_is_listed_once() {
+    let dir = TempDir::new("twice");
+    let file = dir.file("a/b.txt", b"x");
+    let folder = dir.0.join("a");
+    let dotted = dir.0.join("a/../a");
+    let plan = plan_of(&[&file, &folder, &folder, &dotted]);
+    assert_eq!(plan.items().count(), 2);
+    assert_eq!(plan.skipped(), []);
+}
+
+#[test]
+fn a_missing_path_is_listed_as_missing() {
+    let dir = TempDir::new("missing");
+    let plan = plan_of(&[&dir.0.join("nothing"), &dir.0.join("no/thing")]);
+    assert_eq!(plan.items().count(), 0);
+    assert!(plan.skipped().iter().all(|s| s.why == Obstacle::Missing));
+    assert_eq!(plan.skipped().len(), 2);
+}
+
+/// Plans only. Never erase in this test.
+#[test]
+fn roots_home_and_system_folders_are_refused() {
+    let refusal = |path: &Path| {
+        let plan = plan_of(&[path]);
+        assert_eq!(plan.items().count(), 0, "{} was planned", path.display());
+        plan.skipped()[0].why.clone()
+    };
+    let home = std::env::home_dir().unwrap();
+    let root = home.ancestors().last().unwrap();
+    assert_eq!(refusal(root), Obstacle::FilesystemRoot);
+    assert!(matches!(
+        refusal(&home),
+        Obstacle::HomeFolder | Obstacle::SystemFolder
+    ));
+    let system: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Users",
+            r"C:\Program Files",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System",
+            "/Applications",
+            "/Library",
+            "/Users",
+            "/usr/bin",
+            "/bin/ls",
+            "/etc/hosts",
+            "/private",
+            "/tmp",
+            "/dev/null",
+        ]
+    } else {
+        &[
+            "/usr",
+            "/usr/bin/env",
+            "/etc/passwd",
+            "/home",
+            "/proc/self",
+            "/dev/null",
+        ]
+    };
+    for path in system {
+        let why = refusal(Path::new(path));
+        assert!(
+            // `/tmp` is a link on a Mac.
+            matches!(why, Obstacle::SystemFolder | Obstacle::ChosenLink),
+            "{path}: {why:?}"
+        );
+    }
+}
+
+/// The way round over the data volume leads to the same folders.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_data_volume_is_no_way_around() {
+    let data = Path::new("/System/Volumes/Data");
+    let home = std::env::home_dir().unwrap();
+    for (path, why) in [
+        (home.as_path(), Obstacle::HomeFolder),
+        (Path::new("/Applications"), Obstacle::SystemFolder),
+        (Path::new("/Users"), Obstacle::SystemFolder),
+    ] {
+        let plan = plan_of(&[&data.join(path.strip_prefix("/").unwrap())]);
+        assert_eq!(plan.items().count(), 0);
+        assert_eq!(plan.skipped()[0].why, why, "{}", path.display());
+    }
+    // Mounted here, so another volume than its parent folder.
+    assert_eq!(plan_of(&[data]).items().count(), 0);
+}
+
+#[test]
+fn a_file_that_changed_since_the_plan_is_left_alone() {
+    let dir = TempDir::new("changed");
+    let grown = dir.file("d/grown.txt", b"one");
+    let replaced = dir.file("d/replaced.txt", b"one");
+    let same = dir.file("d/same.txt", b"one");
+    let folder = dir.0.join("d");
+    let plan = plan_of(&[&folder]);
+
+    File::options()
+        .append(true)
+        .open(&grown)
+        .unwrap()
+        .write_all(b" two")
+        .unwrap();
+    // Same name, size and date, but another file.
+    let date = fs::metadata(&replaced).unwrap().modified().unwrap();
+    fs::rename(&replaced, dir.0.join("moved.txt")).unwrap();
+    fs::write(&replaced, b"new").unwrap();
+    File::options()
+        .write(true)
+        .open(&replaced)
+        .unwrap()
+        .set_modified(date)
+        .unwrap();
+    let late = dir.file("d/late.txt", b"after the plan");
+
+    let report = run(&plan);
+    assert_eq!(why_kept(&report, &grown), Obstacle::Changed);
+    assert_eq!(why_kept(&report, &replaced), Obstacle::Changed);
+    assert!(overwritten(outcome(&report, &same)));
+    assert_eq!(why_kept(&report, &folder), Obstacle::FolderNotEmpty);
+    assert_eq!(fs::read(&grown).unwrap(), b"one two");
+    assert_eq!(fs::read(&replaced).unwrap(), b"new");
+    assert_eq!(fs::read(&late).unwrap(), b"after the plan");
+    assert_eq!(fs::read(dir.0.join("moved.txt")).unwrap(), b"one");
+}
+
+#[test]
+fn a_file_that_vanished_does_not_stop_the_rest() {
+    let dir = TempDir::new("vanished");
+    let gone = dir.file("d/a.txt", b"a");
+    let other = dir.file("d/b.txt", b"b");
+    let plan = plan_of(&[&dir.0.join("d")]);
+    fs::remove_file(&gone).unwrap();
+    let report = run(&plan);
+    assert_eq!(why_kept(&report, &gone), Obstacle::Missing);
+    assert!(overwritten(outcome(&report, &other)));
+}
+
+#[test]
+fn hard_links_need_an_opt_in() {
+    let dir = TempDir::new("hardlink");
+    let one = dir.file("d/one.txt", b"shared");
+    let two = dir.0.join("d/two.txt");
+    let outside = dir.0.join("outside.txt");
+    fs::hard_link(&one, &two).unwrap();
+    fs::hard_link(&one, &outside).unwrap();
+
+    let plan_without = plan_of(&[&dir.0.join("d")]);
+    let why: Vec<_> = plan_without.skipped().iter().map(|s| &s.why).collect();
+    assert_eq!(why, [&Obstacle::HardLinked { names: 3 }; 2]);
+    run(&plan_without);
+    assert_eq!(fs::read(&outside).unwrap(), b"shared");
+    assert_eq!(fs::read(&one).unwrap(), b"shared");
+
+    let options = Options {
+        overwrite_hard_links: true,
+        ..Options::default()
+    };
+    let plan_with = plan(&[dir.0.join("d")], &options).unwrap();
+    let report = run(&plan_with);
+    assert!(overwritten(outcome(&report, &one)));
+    assert!(overwritten(outcome(&report, &two)), "{report:?}");
+    assert!(!dir.0.join("d").exists());
+    // As the option says: the contents are gone under every name.
+    assert_eq!(fs::read(&outside).unwrap(), b"");
+}
+
+#[test]
+fn a_hard_link_made_after_the_plan_protects_the_file() {
+    let dir = TempDir::new("latelink");
+    let file = dir.file("a.txt", b"shared");
+    let plan = plan_of(&[&file]);
+    fs::hard_link(&file, dir.0.join("b.txt")).unwrap();
+    assert_eq!(why_kept(&run(&plan), &file), Obstacle::Changed);
+    assert_eq!(fs::read(&file).unwrap(), b"shared");
+}
+
+#[test]
+fn a_read_only_file_is_reported_and_left_alone() {
+    let dir = TempDir::new("readonly");
+    let file = dir.file("d/ro.txt", b"fixed");
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions.clone()).unwrap();
+    let plan = plan_of(&[&dir.0.join("d")]);
+    assert_eq!(plan.skipped()[0].why, Obstacle::ReadOnly);
+    let report = run(&plan);
+    assert_eq!(fs::read(&file).unwrap(), b"fixed");
+    assert_eq!(
+        why_kept(&report, &dir.0.join("d")),
+        Obstacle::FolderNotEmpty
+    );
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&file, permissions).unwrap();
+}
+
+#[test]
+fn stopping_keeps_the_rest() {
+    let dir = TempDir::new("stop");
+    let first = dir.file("d/a.bin", &[1; 100]);
+    let second = dir.file("d/b.bin", &vec![2; 5 << 20]);
+    let third = dir.file("d/c.bin", &[3; 100]);
+    let plan = plan_of(&[&dir.0.join("d")]);
+    let report = erase(&plan, &plan.phrase(), &mut |progress| {
+        if progress.bytes_done > 2 << 20 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert!(overwritten(outcome(&report, &first)));
+    // Stopped halfway: the file is there, and the report says it is ruined.
+    assert_eq!(
+        *outcome(&report, &second),
+        Outcome::Kept {
+            why: Obstacle::Stopped,
+            contents_lost: true
+        }
+    );
+    assert!(second.exists());
+    assert_eq!(why_kept(&report, &third), Obstacle::Stopped);
+    assert_eq!(fs::read(&third).unwrap(), [3; 100]);
+}
+
+#[test]
+fn sync_folders_and_the_storage_are_warned_about() {
+    let dir = TempDir::new("warn");
+    let file = dir.file("Dropbox/a.txt", b"x");
+    let plan = plan_of(&[&file]);
+    let warned: Vec<_> = plan.warnings().map(|w| (w.remains, w.files)).collect();
+    assert!(warned.contains(&(Remains::SyncedFolder, 1)), "{warned:?}");
+    let report = run(&plan);
+    let Outcome::MayRemain(remains) = outcome(&report, &file) else {
+        panic!("{report:?}");
+    };
+    for (doubt, _) in warned {
+        assert!(remains.contains(&doubt), "{doubt:?} missing: {remains:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_open_elsewhere_is_in_use() {
+    let dir = TempDir::new("inuse");
+    let file = dir.file("a.txt", b"busy");
+    let plan = plan_of(&[&file]);
+    let open = File::open(&file).unwrap();
+    assert_eq!(why_kept(&run(&plan), &file), Obstacle::InUse);
+    drop(open);
+    assert_eq!(fs::read(&file).unwrap(), b"busy");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_is_removed_and_not_followed() {
+    let dir = TempDir::new("junction");
+    let outside = dir.file("outside/keep.txt", b"keep");
+    dir.file("d/a.txt", b"a");
+    let junction = dir.0.join("d/way-out");
+    // `mklink` does not understand `\\?\` paths.
+    let plain = |path: &Path| {
+        path.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned()
+    };
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(plain(&junction))
+        .arg(plain(outside.parent().unwrap()))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let plan = plan_of(&[&dir.0.join("d")]);
+    assert_eq!(plan.items().count(), 3);
+    let report = run(&plan);
+    assert_eq!(*outcome(&report, &junction), Outcome::DeletedOnly(vec![]));
+    assert!(!dir.0.join("d").exists());
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_named_stream_is_reported() {
+    let dir = TempDir::new("stream");
+    let file = dir.file("a.txt", b"x");
+    fs::write(dir.0.join("a.txt:hidden"), b"more").unwrap();
+    let report = run(&plan_of(&[&file]));
+    let Outcome::MayRemain(remains) = outcome(&report, &file) else {
+        panic!("{report:?}");
+    };
+    assert!(remains.contains(&Remains::ExtraData));
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use ajian_erase::ItemKind;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn links_are_removed_and_never_followed() {
+        let dir = TempDir::new("links");
+        let outside = dir.file("outside/keep.txt", b"keep");
+        dir.file("d/a.txt", b"a");
+        let to_folder = dir.0.join("d/folder-link");
+        let to_file = dir.0.join("d/file-link");
+        symlink(outside.parent().unwrap(), &to_folder).unwrap();
+        symlink(&outside, &to_file).unwrap();
+
+        // Chosen directly, a link is refused.
+        let direct = plan_of(&[&to_folder, &to_file]);
+        assert_eq!(direct.items().count(), 0);
+        assert!(
+            direct
+                .skipped()
+                .iter()
+                .all(|s| s.why == Obstacle::ChosenLink)
+        );
+
+        let plan = plan_of(&[&dir.0.join("d")]);
+        assert_eq!(
+            plan.items()
+                .filter(|item| item.kind == ItemKind::Link)
+                .count(),
+            2
+        );
+        let report = run(&plan);
+        assert_eq!(*outcome(&report, &to_file), Outcome::DeletedOnly(vec![]));
+        assert!(!dir.0.join("d").exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_leads_nowhere() {
+        let dir = TempDir::new("swap");
+        let planned = dir.file("d/sub/a.txt", b"planned");
+        let victim = dir.file("victim/a.txt", b"victim!");
+        let sub = dir.0.join("d/sub");
+        let plan = plan_of(&[&dir.0.join("d")]);
+        fs::rename(&sub, dir.0.join("aside")).unwrap();
+        symlink(dir.0.join("victim"), &sub).unwrap();
+
+        let report = run(&plan);
+        assert!(matches!(outcome(&report, &planned), Outcome::Kept { .. }));
+        assert_eq!(fs::read(&victim).unwrap(), b"victim!");
+        assert_eq!(fs::read(dir.0.join("aside/a.txt")).unwrap(), b"planned");
+    }
+
+    #[test]
+    fn a_parent_swapped_for_a_link_leads_nowhere() {
+        let dir = TempDir::new("swapparent");
+        let planned = dir.file("up/d/a.txt", b"planned");
+        let victim = dir.file("victim/d/a.txt", b"victim!");
+        let plan = plan_of(&[&planned]);
+        fs::rename(dir.0.join("up"), dir.0.join("aside")).unwrap();
+        symlink(dir.0.join("victim"), dir.0.join("up")).unwrap();
+        let report = run(&plan);
+        assert_eq!(why_kept(&report, &planned), Obstacle::Changed);
+        assert_eq!(fs::read(&victim).unwrap(), b"victim!");
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_or_a_pipe_is_left_alone() {
+        let dir = TempDir::new("swapfile");
+        let one = dir.file("one.txt", b"one");
+        let two = dir.file("two.txt", b"two");
+        let victim = dir.file("victim.txt", b"victim");
+        let plan = plan_of(&[&one, &two]);
+        fs::remove_file(&one).unwrap();
+        symlink(&victim, &one).unwrap();
+        fs::remove_file(&two).unwrap();
+        fifo(&two);
+        let report = run(&plan);
+        assert_eq!(why_kept(&report, &one), Obstacle::Changed);
+        assert_eq!(why_kept(&report, &two), Obstacle::Changed);
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+    }
+
+    fn fifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.unwrap().success());
+    }
+
+    #[test]
+    fn pipes_and_sockets_are_not_files() {
+        let dir = TempDir::new("special");
+        fs::create_dir(dir.0.join("d")).unwrap();
+        fifo(&dir.0.join("d/pipe"));
+        // Socket paths have to be short.
+        let socket = dir.0.join("d/s");
+        let bound = std::os::unix::net::UnixListener::bind(&socket).is_ok();
+        let plan = plan_of(&[&dir.0.join("d")]);
+        assert!(plan.skipped().iter().all(|s| s.why == Obstacle::NotAFile));
+        assert_eq!(plan.skipped().len(), 1 + usize::from(bound));
+    }
+
+    #[test]
+    fn a_folder_that_allows_no_changes_is_reported() {
+        let dir = TempDir::new("rofolder");
+        let file = dir.file("d/a.txt", b"a");
+        let folder = dir.0.join("d");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let plan = plan_of(&[&file]);
+        let writable = File::create(folder.join("probe")).is_ok();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        // An administrator may write anywhere.
+        if !writable {
+            assert_eq!(plan.skipped()[0].why, Obstacle::ReadOnly);
+        }
+    }
+
+    #[test]
+    fn a_file_with_holes_is_erased_and_the_result_says_so() {
+        let dir = TempDir::new("sparse");
+        let path = dir.0.join("sparse.bin");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&[5; 4096]).unwrap();
+        file.set_len(1 << 40).unwrap();
+        drop(file);
+        let report = run(&plan_of(&[&path]));
+        let Outcome::MayRemain(remains) = outcome(&report, &path) else {
+            panic!("{report:?}");
+        };
+        assert!(remains.contains(&Remains::Sparse));
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_locked_in_finder_is_reported() {
+    let dir = TempDir::new("locked");
+    let file = dir.file("a.txt", b"locked");
+    let chflags = |flag: &str| {
+        let done = std::process::Command::new("chflags")
+            .arg(flag)
+            .arg(&file)
+            .status();
+        assert!(done.unwrap().success());
+    };
+    chflags("uchg");
+    let plan = plan_of(&[&file]);
+    chflags("nouchg");
+    assert_eq!(plan.skipped()[0].why, Obstacle::Locked);
+}

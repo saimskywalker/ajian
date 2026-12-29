@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ajian-core = { path = "../ajian-core" }
+ajian-erase = { path = "../ajian-erase" }
 ajian-io = { path = "../ajian-io" }
 ajian-model = { path = "../ajian-model" }
 

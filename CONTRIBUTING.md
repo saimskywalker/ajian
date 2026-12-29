@@ -107,8 +107,13 @@ for writing. Writing to devices is only for Lebur Saketi, only through the
 broker.
 
 **No unsafe in the core crates.** They are `#![forbid(unsafe_code)]`. OS calls
-and FFI live in `ajian-io`, `ajian-devices`, `ajian-ffi`, `ajian-broker` and
-`ajian-worker`, in small documented modules.
+and FFI live in `ajian-io`, `ajian-devices`, `ajian-ffi`, `ajian-erase`
+(Windows only), `ajian-broker` and `ajian-worker`, in small documented
+modules.
+
+**Erasing is tested on files the test made.** `ajian-erase` runs only on
+files in a fresh temporary folder. Test a refusal through `plan`, which
+touches nothing, never through `erase`.
 
 **No C in the engine.** C libraries are linked only into `ajian-worker`,
 which runs sandboxed.
