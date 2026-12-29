@@ -67,13 +67,25 @@ Map<String, (String, String, _Way)> _failures(AppLocalizations l) {
     'reference_mismatch': (none, l.rrFailReferenceMismatch, _Way.reference),
     'no_video': (none, l.rrFailNoVideo, _Way.end),
     'unsupported': (none, l.rrFailUnsupported, _Way.end),
-    'check_failed': (none, l.rrFailCheckFailed, _Way.again),
+    'check_failed': (
+      none,
+      '${l.rrFailCheckFailed} ${l.rrPartLeft}',
+      _Way.again,
+    ),
     'cancelled': (l.rrFailCancelledTitle, l.rrFailCancelled, _Way.again),
     'output_exists': (none, l.rrFailOutputExists, _Way.place),
     'read': (none, l.rrFailRead, _Way.again),
-    'write_full': (none, l.rrFailWriteFull, _Way.place),
-    'write_too_large': (none, l.rrFailWriteTooLarge, _Way.place),
-    'write_denied': (none, l.rrFailWriteDenied, _Way.place),
+    'write_full': (none, '${l.rrFailWriteFull} ${l.rrPartLeft}', _Way.place),
+    'write_too_large': (
+      none,
+      '${l.rrFailWriteTooLarge} ${l.rrPartLeft}',
+      _Way.place,
+    ),
+    'write_denied': (
+      none,
+      '${l.rrFailWriteDenied} ${l.rrPartLeft}',
+      _Way.place,
+    ),
     'write': (none, l.rrFailWrite, _Way.place),
     'unexpected': (none, l.rrFailOther, _Way.again),
     'other': (none, l.rrFailOther, _Way.again),
@@ -453,6 +465,8 @@ void main() {
     await press(tester, id.rrChoosePlace);
     final start = find.widgetWithText(FilledButton, id.rrStart);
     expect(tester.widget<FilledButton>(start).onPressed, isNull);
+    expect(find.text('/slow'), findsOneWidget);
+    expect(find.text(id.rrFindingName), findsOneWidget);
     pickers.folder = '/fast';
     await press(tester, id.rrChoosePlace);
     answers['/fast/a-ajian.mp4']!.complete(true);
@@ -466,6 +480,22 @@ void main() {
     expect(find.text('/fast/a-ajian-2.mp4'), findsOneWidget);
     await press(tester, id.rrStart);
     expect(repairer.started.single.output, '/fast/a-ajian-2.mp4');
+    repairer.finish();
+    await nextPoll(tester);
+  });
+
+  testWidgets('a search that fails does not keep the repair from starting', (
+    tester,
+  ) async {
+    final repairer = FakeRepairer();
+    await pumpRepair(
+      tester,
+      repairer,
+      taken: (_) async => throw ArgumentError('odd path'),
+    );
+    await _start(tester, id);
+    expect(flowOf(tester).step, RepairStep.running);
+    expect(find.text(id.rrFindingName), findsNothing);
     repairer.finish();
     await nextPoll(tester);
   });

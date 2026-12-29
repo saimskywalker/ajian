@@ -1,5 +1,7 @@
 // The app as people get it: no demo, nothing made up on screen. The
 // engine and the drives are stand-ins that read no disk.
+import 'dart:io';
+
 import 'package:ajian/app.dart';
 import 'package:ajian/engine/empty_engine.dart';
 import 'package:ajian/engine/engine.dart';
@@ -45,6 +47,13 @@ class _PartlyReadEngine extends StandInEngine {
                 unsearched: 16 * 1000 * 1000 * 1000,
               ),
       );
+}
+
+/// Its scans do not start, for a reason that is not an [EngineFailure].
+class _NoStartEngine extends StandInEngine {
+  @override
+  Future<SessionInfo> startScan(ScanRequest request) async =>
+      throw const FileSystemException('no folder', '/secret');
 }
 
 void main() {
@@ -96,6 +105,8 @@ void main() {
     await tester.tap(find.text('Buka file image'));
     await settle(tester);
     expect(find.textContaining('File image tidak bisa dibuka'), findsOne);
+    // The engine's own words are for the log.
+    expect(find.textContaining('could not be loaded'), findsNothing);
   });
 
   testWidgets('where drives cannot be read yet, only the image choice shows', (
@@ -199,7 +210,45 @@ void main() {
     await settle(tester);
 
     expect(find.text('Semua sudah dicek'), findsNothing);
-    expect(find.text('Pindai selesai'), findsNWidgets(2));
+    expect(find.text('Pindai selesai'), findsOneWidget);
+  });
+
+  testWidgets('a stopped scan says so once', (tester) async {
+    await pumpRealApp(tester, pickers: FakePickers(imageFile: '/x/kartu.img'));
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    await tester.tap(find.text('Hentikan'));
+    await settle(tester);
+    expect(find.text('Pindai dihentikan'), findsOneWidget);
+  });
+
+  testWidgets('a scan that does not start says so in plain words', (
+    tester,
+  ) async {
+    await pumpRealApp(
+      tester,
+      engine: _NoStartEngine(),
+      pickers: FakePickers(imageFile: '/x/kartu.img'),
+    );
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    expect(find.textContaining('Pindai tidak bisa dimulai'), findsOneWidget);
+    expect(find.textContaining('/secret'), findsNothing);
+  });
+
+  testWidgets('folded, the links keep their names', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await pumpRealApp(tester);
+    await tester.tap(find.byTooltip('Ciutkan panel'));
+    await settle(tester);
+    expect(find.text('Pindai baru'), findsNothing);
+    expect(find.byTooltip('Pindai baru'), findsOneWidget);
+    expect(find.bySemanticsLabel('Pindai baru'), findsOneWidget);
+    semantics.dispose();
   });
 
   testWidgets('a file that is no disk image is refused with the reason', (

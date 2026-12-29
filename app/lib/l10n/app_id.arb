@@ -741,6 +741,7 @@
   "rrPlace": "Tempat file baru",
   "rrPlaceHint": "Kalau di drive video ini masih ada file yang ingin dipulihkan, simpan ke drive lain.",
   "rrChoosePlace": "Pilih folder",
+  "rrFindingName": "Mencari nama file yang belum dipakai di folder ini…",
   "rrSameDrive": "Folder ini ada di drive yang sama dengan video yang rusak. File baru bisa menimpa data terhapus yang belum dipulihkan. Kalau masih ada yang ingin dipulihkan dari drive itu, pilih drive lain.",
   "rrStart": "Perbaiki",
   "rrRunning": "Sedang memperbaiki",
@@ -853,22 +854,23 @@
   "rrFailUnsupported": "File ini belum bisa diperbaiki Ajian. Mungkin filenya terenkripsi, cara perekamannya belum didukung, atau daftar isinya ada dan Ajian tidak bisa memperbaiki atau memeriksa masalahnya. Simpan file ini; versi Ajian berikutnya mungkin bisa memperbaikinya.",
   "rrFailCheckFailed": "Hasilnya tidak lolos pemeriksaan, jadi tidak disimpan. Pastikan video tidak sedang disalin atau dipakai aplikasi lain, lalu coba lagi.",
   "rrFailCancelledTitle": "Perbaikan dihentikan",
-  "rrFailCancelled": "File baru tidak jadi dibuat. Kalau drive tujuan terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di sana.",
+  "rrFailCancelled": "File baru tidak jadi dibuat. Kalau drive tujuan terlepas, mungkin di sana ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi).",
   "rrFailOutputExists": "Sudah ada file dengan nama itu, dan Ajian tidak pernah menimpa file. Kembali ke pilihan untuk mendapat nama lain, atau pilih folder lain.",
-  "rrFailRead": "Salah satu file tidak bisa dibaca. Pastikan kartu atau drive video dan file baru masih terpasang. Kalau tetap gagal, salin videonya ke komputer lalu perbaiki salinannya, atau pilih folder lain untuk file baru. Kalau ada drive yang terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan.",
+  "rrFailRead": "Salah satu file tidak bisa dibaca. Pastikan filenya masih ada, dan kartu atau drive video dan file baru masih terpasang. Kalau tetap gagal, salin videonya ke komputer lalu perbaiki salinannya, atau pilih folder lain untuk file baru. Kalau ada drive yang terlepas, mungkin ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi) di folder tujuan.",
   "rrFailWriteFull": "Tempat di folder tujuan tidak cukup. File baru perlu ruang kira-kira sebesar video yang rusak. Kosongkan ruang atau pilih folder lain.",
   "rrFailWriteTooLarge": "Drive tujuan tidak bisa menyimpan file sebesar ini. Kartu dan flashdisk sering dibatasi 4 GB per file. Pilih folder di drive lain.",
   "rrFailWriteDenied": "Ajian tidak boleh menulis di folder itu. Pilih folder lain, misalnya di Dokumen.",
-  "rrFailWrite": "File baru tidak bisa ditulis. Pastikan drive tujuan masih terpasang, atau pilih folder lain. Kalau drive itu terlepas, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan.",
-  "rrFailUnanswered": "Ajian kehilangan kontak dengan perbaikan, yang mungkin masih berjalan. Tunggu dulu, lalu lihat folder tujuan: mungkin file barunya sudah ada, atau ada sisa file tersembunyi yang namanya berakhiran .part. Setelah itu tutup dan buka lagi Ajian sebelum mencoba lagi.",
-  "rrFailOther": "Perbaikan berhenti karena masalah yang tidak dikenali. Mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan. Coba lagi, atau pilih folder lain.",
+  "rrFailWrite": "File baru tidak bisa ditulis. Pastikan drive tujuan masih terpasang, atau pilih folder lain. Kalau drive itu terlepas, mungkin ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi) di folder tujuan.",
+  "rrFailUnanswered": "Ajian kehilangan kontak dengan perbaikan, yang mungkin masih berjalan. Tunggu dulu, lalu lihat folder tujuan: mungkin file barunya sudah ada, atau ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi). Setelah itu tutup dan buka lagi Ajian sebelum mencoba lagi.",
+  "rrFailOther": "Perbaikan berhenti karena masalah yang tidak dikenali. Mungkin ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi) di folder tujuan. Coba lagi, atau pilih folder lain.",
   "rrCloseTitle": "Perbaikan masih berjalan",
   "rrCloseBody": "Kalau dihentikan sebelum selesai, file baru tidak jadi dibuat. Jendela tetap terbuka. Tutup setelah perbaikan berhenti.",
   "rrCloseStop": "Hentikan perbaikan",
   "rrCloseKeep": "Lanjutkan perbaikan",
   "rrLeaveTitle": "Perbaikan mungkin belum berakhir",
-  "rrLeaveBody": "Kalau ditutup sekarang, mungkin ada sisa file tersembunyi yang namanya berakhiran .part di folder tujuan. Video yang rusak tidak terpengaruh.",
+  "rrLeaveBody": "Kalau ditutup sekarang, mungkin ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi) di folder tujuan. Video yang rusak tidak terpengaruh.",
   "rrPartMac": "Untuk melihat file tersembunyi di Finder, tekan Command-Shift-titik.",
+  "rrPartLeft": "Kalau file yang belum selesai tidak bisa dihapus, mungkin ada sisa file yang namanya berakhiran .part (bisa jadi tersembunyi) di folder tujuan.",
   "lsLead": "Pilih file atau folder. Ajian menunjukkan dulu apa saja yang akan dihapus. Belum ada yang berubah sampai Anda mengonfirmasi.",
   "lsNoEngine": "Mesin Ajian tidak ditemukan, jadi penghapusan tidak bisa dipakai. Pasang ulang aplikasinya.",
   "lsDemo": "Ini mode demo. Penghapusan tidak tersedia di sini, supaya tidak ada file asli yang terhapus.",
@@ -1239,22 +1241,8 @@
   "imageChoiceHint": "File image adalah salinan utuh sebuah kartu atau drive (.img, .dd, .iso, .bin, .dmg mentah). Foto, video dan dokumen biasa tidak bisa dibuka di sini. Bisa juga diseret ke kotak ini.",
   "imageDropHere": "Lepaskan file image di sini",
   "imageWrongType": "File itu bukan disk image yang dikenali. Pakai .img, .dd, .iso, .bin atau .dmg mentah.",
-  "imageOpenFailed": "File image tidak bisa dibuka: {reason}",
-  "@imageOpenFailed": {
-    "placeholders": {
-      "reason": {
-        "type": "String"
-      }
-    }
-  },
-  "scanStartFailed": "Pindai tidak bisa dimulai: {reason}",
-  "@scanStartFailed": {
-    "placeholders": {
-      "reason": {
-        "type": "String"
-      }
-    }
-  },
+  "imageOpenFailed": "File image tidak bisa dibuka. Pastikan filenya masih ada dan drive tempatnya masih terpasang, lalu coba lagi.",
+  "scanStartFailed": "Pindai tidak bisa dimulai. Pastikan file image masih ada dan disk komputer ini tidak penuh, lalu coba lagi. Kalau tetap gagal, tutup dan buka lagi Ajian.",
   "drivesTitle": "Kartu dan drive eksternal",
   "drivesRefresh": "Periksa lagi",
   "drivesEmpty": "Colokkan kartu SD, flashdisk atau hard disk eksternal tempat file itu dulu tersimpan. Drive akan muncul di sini.",
@@ -1263,7 +1251,7 @@
   "drivesTrial": "Uji coba",
   "drivesWhyWindows": "Ajian hanya membaca drive dan tidak pernah menulis ke sana. Setelah tombol pindai ditekan, Windows bertanya apakah “ajian-broker.exe” boleh membuat perubahan pada perangkat ini. Itu pertanyaan baku Windows: program kecil ini hanya membuka drive yang Anda pilih untuk dibaca, lalu selesai. Pilih “Ya” untuk mulai. Fitur ini masih uji coba. Untuk sementara, Windows menyebut penerbitnya tidak dikenal.",
   "driveWaitingHintWindows": "Pilih “Ya” di jendela Windows. Kalau jendelanya tidak terlihat, klik ikon perisai yang berkedip di taskbar. Ajian hanya membaca, tidak menulis apa pun ke drive. Kalau diminta, ketik kata sandi administrator.",
-  "driveRefusedWindows": "Windows tidak memberi izin membaca drive ini. Perlu akun administrator, atau pengelola komputer ini tidak mengizinkannya. Pakai akun administrator atau minta bantuan pengelola komputer ini, lalu tekan “Coba lagi”.",
+  "driveRefusedWindows": "Windows tidak memberi izin membaca drive ini. Pakai akun administrator atau minta bantuan pengelola komputer ini, lalu tekan “Coba lagi”.",
   "driveTimedOutWindows": "Jendela Windows tidak dijawab sampai batas waktunya, jadi tidak ada yang dibaca. Kalau jendelanya masih terbuka, pilih “Tidak”, lalu tekan “Coba lagi”.",
   "driveStillAsking": "Pertanyaan izin Windows yang tadi masih terbuka. Pilih “Tidak” di jendela itu (kalau tidak terlihat, klik ikon perisai di taskbar), lalu tekan “Coba lagi”.",
   "driveSessionPlace": "Ajian menyimpan hasil pindai di folder akun Anda, dan tidak bisa memastikan folder itu ada di luar drive yang mau dipindai, jadi tidak ada yang dibaca atau ditulis. Ini terjadi kalau folder akun ada di drive itu sendiri, di jaringan, atau di disk virtual atau gabungan. Pindai drive ini dari komputer atau akun lain yang folder akunnya ada di disk komputer itu.",

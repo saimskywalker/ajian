@@ -29,10 +29,17 @@ String itemDateLine(BuildContext context, FoundItem item, SourceKind? source) {
 /// The name of an item, with a mark in front when Ajian built it. The mark
 /// comes first, so a long name cannot push it out.
 class _ItemName extends StatelessWidget {
-  const _ItemName({required this.item, required this.style});
+  const _ItemName({
+    required this.item,
+    required this.style,
+    this.readMark = true,
+  });
 
   final FoundItem item;
   final TextStyle style;
+
+  /// Whether a screen reader reads the mark. Not where a text says the same.
+  final bool readMark;
 
   @override
   Widget build(BuildContext context) {
@@ -49,7 +56,7 @@ class _ItemName extends StatelessWidget {
                 Icons.drive_file_rename_outline,
                 size: 14,
                 color: AjianColors.soft,
-                semanticLabel: l.provDerived,
+                semanticLabel: readMark ? l.provDerived : null,
               ),
             ),
           ),
@@ -154,6 +161,8 @@ class ItemTile extends ConsumerWidget {
                       children: [
                         _ItemName(
                           item: item,
+                          // The line below says it.
+                          readMark: false,
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,

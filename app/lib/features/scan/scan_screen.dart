@@ -99,6 +99,17 @@ class _ProgressCard extends StatelessWidget {
     final l = context.l10n;
     final fmt = context.fmt;
     final remaining = progress.remaining;
+    // `null` where the title of the page says it already.
+    final stage = switch (progress.stage) {
+      ScanStage.permission => l.stagePermission,
+      ScanStage.filesystem => l.stageFilesystem,
+      ScanStage.deep => l.stageDeep,
+      ScanStage.healthCheck => l.stageHealth,
+      ScanStage.done when progress.status == ScanStatus.stopped => null,
+      ScanStage.done when progress.unsearched > 0 => l.stagePartlyDone,
+      ScanStage.done when !progress.deep => null,
+      ScanStage.done => l.stageDone,
+    };
     return AjianCard(
       radius: 22,
       shadow: true,
@@ -106,18 +117,13 @@ class _ProgressCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(switch (progress.stage) {
-            ScanStage.permission => l.stagePermission,
-            ScanStage.filesystem => l.stageFilesystem,
-            ScanStage.deep => l.stageDeep,
-            ScanStage.healthCheck => l.stageHealth,
-            ScanStage.done when progress.status == ScanStatus.stopped =>
-              l.scanStoppedTitle,
-            ScanStage.done when progress.unsearched > 0 => l.stagePartlyDone,
-            ScanStage.done when !progress.deep => l.scanDoneTitle,
-            ScanStage.done => l.stageDone,
-          }, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 12),
+          if (stage != null) ...[
+            Text(
+              stage,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 12),
+          ],
           Semantics(
             label: l.scanProgressLabel,
             value: '${(progress.fraction * 100).round()}%',

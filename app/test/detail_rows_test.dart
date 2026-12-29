@@ -148,7 +148,12 @@ void main() {
         final icon = find.byIcon(Icons.drive_file_rename_outline);
         expect(icon, findsNWidgets(marks));
         if (marks == 0) continue;
-        expect(mark, findsWidgets);
+        // Once, not for the mark and again for the line below.
+        final said = tester
+            .getSemantics(find.text(named(from).name!.value))
+            .label;
+        expect('name built by Ajian'.allMatches(said), hasLength(1));
+        expect(mark, findsOneWidget);
         final box = tester.getRect(find.byWidget(view));
         expect(box.contains(tester.getCenter(icon)), isTrue);
       }

@@ -9,7 +9,8 @@ import 'erase_controller.dart';
 import 'erase_widgets.dart';
 
 /// The last step before the erase: the plan's phrase has to be typed, then
-/// a countdown runs that can be cancelled. Leaving the page ends both.
+/// a countdown runs that can be cancelled. Leaving the page ends both, and a
+/// question on top of it, such as the one before closing, ends the countdown.
 class EraseConfirm extends ConsumerStatefulWidget {
   const EraseConfirm({super.key, required this.flow});
 
@@ -49,6 +50,12 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
     // A key still held down lands on the button that cancels.
     _cancel.requestFocus();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      // Nobody sees the countdown there, nor the button that cancels it.
+      if (Navigator.of(context, rootNavigator: true).canPop()) {
+        timer.cancel();
+        setState(() => _left = null);
+        return;
+      }
       final left = _left! - 1;
       setState(() => _left = left > 0 ? left : null);
       if (left > 0) return;

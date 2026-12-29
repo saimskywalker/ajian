@@ -74,6 +74,11 @@ class RepairForm extends ConsumerWidget {
             if (flow.output case final output?) ...[
               RepairPath(output),
               const SizedBox(height: 8),
+            ] else if (flow.folder case final folder?) ...[
+              RepairPath(folder),
+              const SizedBox(height: 4),
+              Text(l.rrFindingName, style: hint),
+              const SizedBox(height: 8),
             ],
             OutlinedButton(
               onPressed: () => pickPlace(ref),

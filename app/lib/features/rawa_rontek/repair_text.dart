@@ -27,11 +27,15 @@ String guessText(AppLocalizations l, String guess) => switch (guess) {
   _ => l.rrGuessOther,
 };
 
-/// [text] speaks of a hidden file. Where the way to see one is known, says so.
+/// [text] speaks of a file that may be hidden. Where the way to see one is known, says so.
 String withHiddenHint(AppLocalizations l, String text) =>
     defaultTargetPlatform == TargetPlatform.macOS
     ? '$text ${l.rrPartMac}'
     : text;
+
+/// [text], and that an unfinished file may be left.
+String _mayLeave(AppLocalizations l, String text) =>
+    withHiddenHint(l, '$text ${l.rrPartLeft}');
 
 /// Why there is no new file, and what to do next.
 String failureText(AppLocalizations l, String? code) => switch (code) {
@@ -41,13 +45,13 @@ String failureText(AppLocalizations l, String? code) => switch (code) {
   'reference_mismatch' => l.rrFailReferenceMismatch,
   'no_video' => l.rrFailNoVideo,
   'unsupported' => l.rrFailUnsupported,
-  'check_failed' => l.rrFailCheckFailed,
+  'check_failed' => _mayLeave(l, l.rrFailCheckFailed),
   'cancelled' => withHiddenHint(l, l.rrFailCancelled),
   'output_exists' => l.rrFailOutputExists,
   'read' => withHiddenHint(l, l.rrFailRead),
-  'write_full' => l.rrFailWriteFull,
-  'write_too_large' => l.rrFailWriteTooLarge,
-  'write_denied' => l.rrFailWriteDenied,
+  'write_full' => _mayLeave(l, l.rrFailWriteFull),
+  'write_too_large' => _mayLeave(l, l.rrFailWriteTooLarge),
+  'write_denied' => _mayLeave(l, l.rrFailWriteDenied),
   'write' => withHiddenHint(l, l.rrFailWrite),
   'unanswered' => withHiddenHint(l, l.rrFailUnanswered),
   _ => withHiddenHint(l, l.rrFailOther),

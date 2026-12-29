@@ -370,6 +370,40 @@ void main() {
     await _expectWarning(tester, id);
   });
 
+  testWidgets('no countdown runs on behind the warning', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.pollError = StateError('gone');
+    await tester.pump(const Duration(seconds: 2));
+    await settle(tester);
+    eraser.pollError = null;
+    await press(tester, id.lsChangeChoice);
+    await press(tester, id.lsClear);
+    await _toConfirm(tester, eraser, id);
+    await tester.enterText(find.byType(TextField), phrase);
+    await settle(tester);
+    final asked = eraser.confirmations.length;
+    await press(tester, id.lsErase('2'));
+    await tester.binding.handleRequestAppExit();
+    await settle(tester);
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    await tester.pump(_countdown);
+    await tester.pump(_countdown);
+    expect(eraser.confirmations, hasLength(asked));
+    await tester.tap(find.text(id.lsLeaveWait));
+    await tester.pumpAndSettle();
+    // It stays ended until the person starts it again.
+    await tester.pump(_countdown);
+    await settle(tester);
+    expect(eraser.confirmations, hasLength(asked));
+    expect(_step(tester), EraseStep.confirm);
+    await press(tester, id.lsErase('2'));
+    await tester.pump(_countdown);
+    await nextPoll(tester);
+    expect(eraser.confirmations, hasLength(asked + 1));
+  });
+
   testWidgets('an erase that does not stop can be left', (tester) async {
     final eraser = FakeEraser();
     await pumpErase(tester, eraser);
