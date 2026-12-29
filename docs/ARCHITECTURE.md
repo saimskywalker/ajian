@@ -287,8 +287,8 @@ For an MP4 or MOV without a usable index:
   a display order with holes, where the reference has none, count as damage
   too, and sound that runs ahead of the picture or behind it is reported.
 - Where reordering alone makes the picture of the reference start late, the new
-  file keeps that distance to the sound. Any other distance at the start is
-  not in the media, so it is reported.
+  file keeps that delay. Whatever else sets the start apart, such as an empty
+  edit, is not in the media, so it is reported.
 - A recording that still has its index (cut-off download, `mdat` size never
   written) needs no reference: the index is cut to the media that is there.
   H.264, H.265 and AAC frames are checked first. Other video is only looked at
@@ -296,7 +296,8 @@ For an MP4 or MOV without a usable index:
   says so, also when the file is whole. An index that does not fit is not used.
   One that fits only the start gives way to a rebuild when that gives more
   frames and more seconds of picture and sound together, by at least a tenth
-  if times have to be guessed. Otherwise the part behind counts as damage.
+  if times have to be guessed. Otherwise the part behind counts as damage, and
+  the report says why a reference that was given did not help.
 - The new file has a name that ends in `.part` until it has passed its check.
 - Nothing is decoded, so damage inside a frame that leaves its form intact is
   not seen (step 4).

@@ -548,6 +548,7 @@ fn an_index_that_fits_only_the_start_gives_way_to_a_reference() {
     });
     let (_, report) = repair(&data, Some(&other.data)).unwrap();
     assert_eq!(report.method, Method::KeptIndex);
+    assert!(report.guesses.contains(&Guess::ReferenceNotUsed));
 }
 
 #[test]
@@ -757,6 +758,11 @@ fn a_few_more_frames_are_not_worth_the_sound_or_the_timing() {
         data[made.media.0 - 8..made.media.0 - 4].fill(0);
         data.drain(made.video[at].0 + 50..made.video[at + 1].0 + 90);
         let (_, report) = repair(&data, Some(&good.data)).unwrap();
+        // The report says when there was more to have.
+        assert_eq!(
+            report.guesses.contains(&Guess::RebuildGivesLittle),
+            report.method == Method::KeptIndex
+        );
         report.method
     };
     // This sound can be kept, but not found again.
@@ -775,4 +781,96 @@ fn a_few_more_frames_are_not_worth_the_sound_or_the_timing() {
     assert_eq!(method(&uneven, 14), Method::Rebuilt);
     // With an even frame rate, every frame more is a gain.
     assert_eq!(method(&SPEC, 56), Method::Rebuilt);
+}
+
+#[test]
+fn sound_that_starts_late_in_the_reference_is_always_reported() {
+    let spec = Spec {
+        b_frames: true,
+        no_edits: true,
+        ..SPEC
+    };
+    let (made, _) = pair(&spec);
+    let repaired = |sound_late: u32| {
+        let (_, good) = pair(&Spec {
+            sound_late,
+            ..spec.clone()
+        });
+        let (file, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+        (shown(&file), report.guesses.contains(&Guess::SoundStart))
+    };
+    // The picture is 33 ms late, so the sound still comes first. The delay of
+    // the picture is in every recording, that of the sound may not be.
+    for (late, reported) in [(0, false), (1, false), (20, true), (33, true), (60, true)] {
+        let whole = (made.delays.clone(), None);
+        assert_eq!(repaired(late), (whole, reported), "{late} ms");
+    }
+    // Two frames need no reordering. That they start with the sound, as in
+    // this reference, is chance.
+    let cut = made.cut(made.video[2].0 - made.media.0);
+    let (_, good) = pair(&Spec {
+        sound_late: 33,
+        ..spec.clone()
+    });
+    let (_, report) = repair(&cut, Some(&good.data)).unwrap();
+    assert!(report.guesses.contains(&Guess::SoundStart));
+}
+
+#[test]
+fn a_coarse_time_scale_does_not_hide_that_sound_starts_late() {
+    let made = make(&SPEC);
+    for (sound_late, reported) in [(0, false), (39, true)] {
+        let mut good = make(&Spec { sound_late, ..SPEC });
+        // The video counts in frames, 25 in a second.
+        let find = |kind: &[u8; 4]| good.data.windows(4).position(|w| w == kind).unwrap() + 4;
+        let (mdhd, stts) = (find(b"mdhd"), find(b"stts"));
+        assert_eq!(be32(&good.data, stts + 4), 1);
+        good.data[mdhd + 12..mdhd + 16].copy_from_slice(&25u32.to_be_bytes());
+        good.data[stts + 12..stts + 16].copy_from_slice(&1u32.to_be_bytes());
+        let (_, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+        assert_eq!(report.guesses.contains(&Guess::SoundStart), reported);
+    }
+}
+
+/// Counts the bytes read from it.
+struct Counted(MemSource, std::sync::atomic::AtomicU64);
+
+impl ajian_io::ReadAt for Counted {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        let read = self.0.read_at(offset, buf)?;
+        self.1
+            .fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(read)
+    }
+
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+}
+
+#[test]
+fn looking_for_other_video_ends_soon() {
+    let good = make(&SPEC);
+    // Each piece of media starts a frame that is far too long for it, and
+    // breaks the rules only at its end.
+    let mut data = good.data[..good.media.0 - 8].to_vec();
+    for _ in 0..100 {
+        data.extend(bx(b"mdat", &[0, 0x80, 0, 0, 0x65, 0xFF, 0xFF, 0xFF]));
+    }
+    let mut rest = vec![0xFF; 9 << 20];
+    rest[(8 << 20) - 1700..(8 << 20) - 1697].copy_from_slice(&[0, 0, 1]);
+    data.extend(bx(b"free", &rest));
+    let broken = Counted(MemSource::new(data), Default::default());
+    let read = || broken.1.load(std::sync::atomic::Ordering::Relaxed);
+    let mut told = 0;
+    let good = MemSource::new(good.data);
+    let plan = Plan::new(&broken, Some(&good), &Limits::default(), &mut |progress| {
+        told = read();
+        tools::go(progress)
+    });
+    // Nobody is asked whether to go on from here.
+    let after = (read() - told) >> 20;
+    assert!(after < 80, "{after} MiB");
+    let error = plan.err().unwrap();
+    assert!(matches!(error, Error::ReferenceMismatch(_)), "{error}");
 }

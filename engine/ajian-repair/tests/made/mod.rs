@@ -99,6 +99,8 @@ pub struct Spec {
     pub b_frames: bool,
     /// The late start that reordering causes is not taken back by an edit.
     pub no_edits: bool,
+    /// For so many milliseconds there is no sound at first.
+    pub sound_late: u32,
     pub slices: u32,
     /// Parameter sets before every keyframe.
     pub sets_inside: bool,
@@ -141,6 +143,7 @@ pub const SPEC: Spec = Spec {
     frames: 60,
     b_frames: false,
     no_edits: false,
+    sound_late: 0,
     slices: 1,
     sets_inside: false,
     pps_id: 0,
@@ -667,6 +670,20 @@ pub fn make(spec: &Spec) -> Made {
         let entry = sample_entry(b"gpmd", vec![0; 8], &[]);
         let table = stbl(entry, &other, 1, &[TICKS], &[]);
         traks.extend(trak(3, b"meta", TIMESCALE, length, (0, 0), 0, table));
+    }
+    if spec.sound_late > 0 {
+        let hdlr = traks.windows(4).position(|w| w == b"soun").unwrap();
+        let tkhd = traks[..hdlr].windows(4).rposition(|w| w == b"tkhd");
+        let (tkhd, elst) = (
+            tkhd.unwrap() - 4,
+            [0, 2, spec.sound_late, u32::MAX, 0x10000],
+        );
+        let elst = [words(&elst), words(&[length / 30, 0, 0x10000])].concat();
+        let edts = bx(b"edts", &bx(b"elst", &elst));
+        let be32 = |at: usize| u32::from_be_bytes(traks[at..at + 4].try_into().unwrap());
+        let (size, end) = (be32(tkhd - 8), tkhd + be32(tkhd) as usize);
+        traks[tkhd - 8..tkhd - 4].copy_from_slice(&(size + edts.len() as u32).to_be_bytes());
+        traks.splice(end..end, edts);
     }
     let mut mvhd = words(&[0, 0, 0, 1000, length / 30, 0x10000]);
     mvhd.resize(96, 0);

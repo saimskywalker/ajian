@@ -90,6 +90,14 @@ pub enum Guess {
     /// How far apart sound and picture start in the reference could not be
     /// kept, because the recording does not say when they started.
     SoundStart,
+    /// The recording's own index fits only the start, and the reference does
+    /// not fit the recording or cannot be used, so only the start was kept.
+    /// There may be more in the recording.
+    ReferenceNotUsed,
+    /// The recording's own index fits only the start. That was kept, because
+    /// a rebuild with the reference does not give clearly more, or only with
+    /// guessed times. There may be more in the recording.
+    RebuildGivesLittle,
     /// The recording's own index held details about its samples, such as
     /// which ones others depend on, that are not in the repaired file.
     DetailsLeftOut,
@@ -130,7 +138,17 @@ impl fmt::Display for Guess {
                 "the reference itself is not found again exactly, \
                  so a few samples may be missing or wrong"
             }
-            Self::SoundStart => "sound and picture do not start as far apart as in the reference",
+            Self::SoundStart => "sound and picture may not start as far apart as in the reference",
+            Self::ReferenceNotUsed => {
+                "only the start that the recording's own index fits is kept, \
+                 because the reference does not match or cannot be used; \
+                 there may be more"
+            }
+            Self::RebuildGivesLittle => {
+                "only the start that the recording's own index fits is kept, \
+                 because a rebuild with the reference does not give clearly more \
+                 picture and sound; there may be more"
+            }
             Self::DetailsLeftOut => "some details about the samples are left out of the index",
             Self::LastSound => "the last moment of sound is known only by its place",
             Self::SoundNotChecked => "the sound could not be checked for damage",

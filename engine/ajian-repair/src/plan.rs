@@ -27,6 +27,10 @@ const LEAD_IN: usize = 3;
 /// The most frames a decoder may hold back to put them in display order.
 const MAX_DELAY: usize = 16;
 
+/// How many bytes may be handled to see whether media that the reference does
+/// not fit is video at all.
+const LAST_LOOK: u64 = 64 << 20;
+
 /// A repair that is ready to be written.
 pub struct Plan {
     /// Everything before the media.
@@ -72,19 +76,23 @@ impl Plan {
             return start.ok_or(Error::ReferenceNeeded);
         };
         let rebuilt = Self::rebuild(broken, reference, &parts, limits, progress);
-        let Some(start) = start else { return rebuilt };
-        match rebuilt {
-            Ok(plan) if plan.is_worth_more_than(&start) => Ok(plan),
-            Ok(_)
-            | Err(
+        let Some(mut start) = start else {
+            return rebuilt;
+        };
+        let why = match rebuilt {
+            Ok(plan) if plan.is_worth_more_than(&start) => return Ok(plan),
+            Ok(_) => Guess::RebuildGivesLittle,
+            Err(
                 Error::UnusableReference(_)
                 | Error::ReferenceMismatch(_)
                 | Error::NoVideo
                 | Error::CheckFailed(_)
                 | Error::Unsupported(_),
-            ) => Ok(start),
-            Err(error) => Err(error),
-        }
+            ) => Guess::ReferenceNotUsed,
+            Err(error) => return Err(error),
+        };
+        start.report.guesses.push(why);
+        Ok(start)
     }
 
     /// Whether this new index gives more than `start`, the part of the
@@ -151,8 +159,9 @@ impl Plan {
         fail_on_read_error(&mut reader)?;
         let (walked, video) = walked?;
         // Nothing can be read any more with one whose work is used up, and a
-        // recording that does not match uses up a lot.
-        let mut reader = Reader::bounded(broken);
+        // recording that does not match uses up a lot. There is no asking to
+        // stop from here on, so this one may do little.
+        let mut reader = Reader::new(broken, LAST_LOOK);
         let matches = matches_reference(&learned, &walked, &video, &mut reader, parts);
         fail_on_read_error(&mut reader)?;
         matches?;
@@ -679,6 +688,8 @@ fn matches_reference(
                 "the recording holds video, but not with the codec and settings of the reference"
                     .to_owned(),
             )
+        } else if reader.spent() {
+            mismatch("no frame of the recording can be read with it".to_owned())
         } else {
             Err(Error::NoVideo)
         };
@@ -911,15 +922,15 @@ fn build(
     finish(movie, head, report, false)
 }
 
-/// How much later than its first sound the first picture of the reference is
-/// shown.
+/// How sound and picture of the reference start.
 struct Late {
-    /// In the time scale of the video, and less than nothing when the sound
-    /// comes later. Frames that are left out at the start count too, since
-    /// they take the sound with them.
-    ticks: i64,
-    /// How much of it comes from reordering alone.
-    reordered: u64,
+    /// How much longer than for the sound there is nothing at first for the
+    /// picture, in microseconds. Nothing in the media of a recording tells.
+    empty: i64,
+    /// How much later than its media starts the first picture is shown, in
+    /// the time scale of the video. Less than nothing when frames are left
+    /// out at the start, since they take the sound with them.
+    shown: i64,
     timescale: u32,
     /// The edit lists do more than set the start.
     cut: bool,
@@ -939,39 +950,43 @@ impl Late {
             (empty, 0)
         };
         let (video_empty, video_start) = start(video);
-        let empty = |ticks: u64| signed(rescale(ticks, movie_scale, video.timescale));
-        // The silence at the start of the sound is kept as it is.
-        let apart = empty(video_empty).saturating_sub(empty(start(sound).0));
-        let shown = first_shown(&video.table).saturating_sub(signed(video_start));
+        let micros = |empty: u64| signed(rescale(empty, movie_scale, 1_000_000));
         let played = |track: &Track| track.edits.iter().filter(|e| e.start.is_some()).count();
         Self {
-            ticks: apart.saturating_add(shown),
-            reordered: u64::try_from(shown).unwrap_or(0),
+            // The silence at the start of the sound is kept as it is.
+            empty: micros(video_empty).saturating_sub(micros(start(sound).0)),
+            shown: first_shown(&video.table).saturating_sub(signed(video_start)),
             timescale: video.timescale,
             cut: played(video) > 1 || played(sound) > 1,
         }
     }
 
     /// How much of `held`, the delay that reordering causes in the new
-    /// video, stays there so that it starts as late as the reference. Only
-    /// reordering is the same in every recording of a camera.
+    /// video, stays there. Only reordering is the same in every recording of
+    /// a camera.
     fn kept(&self, held: u64, timescale: u32) -> u64 {
-        let most = u64::try_from(self.ticks).unwrap_or(0).min(self.reordered);
-        rescale(most, self.timescale, timescale).min(held)
+        let shown = u64::try_from(self.shown).unwrap_or(0);
+        rescale(shown, self.timescale, timescale).min(held)
     }
 
-    /// Whether the new video, which starts `kept` late, does not start as in
+    /// Whether the new video, which starts `kept` late, may not start as in
     /// the reference.
     fn differs(&self, kept: u64, timescale: u32) -> bool {
-        let wanted = rescale(self.ticks.unsigned_abs(), self.timescale, 1_000_000);
-        let kept = rescale(kept, timescale, 1_000_000);
-        let apart = if self.ticks < 0 {
-            wanted.saturating_add(kept)
+        let shown = signed(rescale(
+            self.shown.unsigned_abs(),
+            self.timescale,
+            1_000_000,
+        ));
+        let shown = if self.shown < 0 {
+            shown.saturating_neg()
         } else {
-            wanted.abs_diff(kept)
+            shown
         };
+        let rest = shown.saturating_sub(signed(rescale(kept, timescale, 1_000_000)));
         // The movie's time scale is often no finer than a millisecond.
-        apart > 2_000 || self.cut
+        let apart = |micros: i64| micros.unsigned_abs() > 2_000;
+        // What is empty counts even where the rest makes up for it.
+        apart(self.empty) || apart(self.empty.saturating_add(rest)) || self.cut
     }
 }
 
