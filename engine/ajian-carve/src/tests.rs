@@ -2,7 +2,7 @@
 
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ajian_formats::{Format, Measure, Signature};
 use ajian_io::{MemSource, ReadAt};
@@ -684,39 +684,58 @@ fn the_progress_callback_can_stop_the_scan() {
     assert_eq!((stats.files_whole, stats.files_truncated), (1, 1));
 }
 
-/// The source refuses every read in the middle of a file, until the progress
-/// callback has answered that the scan stops.
+/// A source that refuses every read once something reads at `trigger`, as in
+/// a scan that is told to stop, until the progress callback has answered.
+struct Stopping {
+    inner: MemSource,
+    trigger: u64,
+    stopping: AtomicBool,
+    answered: AtomicBool,
+}
+
+impl Stopping {
+    fn new(data: Vec<u8>, trigger: u64) -> Self {
+        Self {
+            inner: MemSource::new(data),
+            trigger,
+            stopping: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
+        }
+    }
+
+    fn answer(&self) -> Flow {
+        if self.stopping.load(Ordering::Relaxed) {
+            self.answered.store(true, Ordering::Relaxed);
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+impl ReadAt for Stopping {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        // Chunks are read from the start of a MiB; only a format reads from
+        // where the tests put the trigger.
+        if offset == self.trigger {
+            self.stopping.store(true, Ordering::Relaxed);
+        }
+        if self.stopping.load(Ordering::Relaxed) && !self.answered.load(Ordering::Relaxed) {
+            return Err(ajian_io::Error::Read {
+                offset,
+                source: io::Error::other("stopped"),
+            });
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
 #[test]
 fn the_file_being_measured_when_the_scan_stops_is_left_out() {
-    use std::sync::atomic::AtomicBool;
-
-    struct Source {
-        inner: MemSource,
-        trigger: u64,
-        stopping: AtomicBool,
-        answered: AtomicBool,
-    }
-    impl ReadAt for Source {
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
-            // Chunks are read from the start of a MiB; only a format reads
-            // from here.
-            if offset == self.trigger {
-                self.stopping.store(true, Ordering::Relaxed);
-            }
-            if self.stopping.load(Ordering::Relaxed) && !self.answered.load(Ordering::Relaxed) {
-                return Err(ajian_io::Error::Read {
-                    offset,
-                    source: io::Error::other("stopped"),
-                });
-            }
-            self.inner.read_at(offset, buf)
-        }
-
-        fn size(&self) -> u64 {
-            self.inner.size()
-        }
-    }
-
     let mut data = disk(4 * MIB);
     put(&mut data, 0, &blob_file(600));
     // Broken for real, and waiting for its rest when the scan stops.
@@ -725,12 +744,7 @@ fn the_file_being_measured_when_the_scan_stops_is_left_out() {
     put(&mut data, 64 * 1024, &pat_file(100_000));
     put(&mut data, 512 * 1024, &blob_file(600));
     for gap_carving in [true, false] {
-        let source = Source {
-            inner: MemSource::new(data.clone()),
-            trigger: 64 * 1024 + 8 + 4096 * 10,
-            stopping: AtomicBool::new(false),
-            answered: AtomicBool::new(false),
-        };
+        let source = Stopping::new(data.clone(), 64 * 1024 + 8 + 4096 * 10);
         let formats: [&dyn Format; 2] = [&Pat::default(), &BLOB];
         let mut items = Vec::new();
         let stats = Carver::new(
@@ -743,20 +757,102 @@ fn the_file_being_measured_when_the_scan_stops_is_left_out() {
         .scan(
             &source,
             &whole(4 * MIB),
-            &mut |_| {
-                if source.stopping.load(Ordering::Relaxed) {
-                    source.answered.store(true, Ordering::Relaxed);
-                    Flow::Stop
-                } else {
-                    Flow::Continue
-                }
-            },
+            &mut |_| source.answer(),
             &mut |item| items.push(item),
         )
         .unwrap();
         assert!(stats.stopped);
         assert_eq!(places(&items), [(0, 600), (4096, 1500)]);
         assert_eq!(items[1].format.as_deref(), Some("pat"));
+    }
+}
+
+/// Takes every file of [`Pat`] for a whole one, without reading it.
+struct Blind;
+
+impl Format for Blind {
+    fn extension(&self) -> &'static str {
+        "blind"
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Other
+    }
+
+    fn signatures(&self) -> &'static [Signature] {
+        &[Signature {
+            offset: 0,
+            bytes: b"AAAA",
+        }]
+    }
+
+    fn measure(&self, _source: &dyn ReadAt, _start: u64, _limit: u64) -> Measure {
+        Measure::Complete { len: 600 }
+    }
+}
+
+/// Asking whether to stop lets the source read again. What was measured
+/// before that must not count then, whichever format measured it.
+#[test]
+fn a_cut_off_file_is_not_kept_because_the_source_reads_again() {
+    let mut data = disk(MIB);
+    put(&mut data, 64 * 1024, &pat_file(100_000));
+    let source = Stopping::new(data, 64 * 1024 + 8 + 4096 * 10);
+    let formats: [&dyn Format; 2] = [&Pat::default(), &Blind];
+    let mut items = Vec::new();
+    let stats = Carver::new(&formats, options())
+        .scan(
+            &source,
+            &whole(MIB),
+            &mut |_| source.answer(),
+            &mut |item| items.push(item),
+        )
+        .unwrap();
+    assert!(stats.stopped);
+    assert_eq!(places(&items), []);
+}
+
+/// A drive that now and then fails to read one byte.
+struct Flaky(MemSource);
+
+impl ReadAt for Flaky {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        if buf.len() == 1 {
+            return Err(ajian_io::Error::Read {
+                offset,
+                source: io::Error::other("flaky"),
+            });
+        }
+        self.0.read_at(offset, buf)
+    }
+
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+}
+
+#[test]
+fn a_drive_that_fails_now_and_then_costs_no_file() {
+    let mut data = disk(MIB);
+    put(&mut data, 0, &blob_file(600));
+    put(&mut data, 4096, &pat_file(3000)[..1500]);
+    let formats: [&dyn Format; 2] = [&Pat::default(), &BLOB];
+    for gap_carving in [true, false] {
+        let mut items = Vec::new();
+        let options = Options {
+            gap_carving,
+            ..options()
+        };
+        let stats = Carver::new(&formats, options)
+            .scan(
+                &Flaky(MemSource::new(data.clone())),
+                &whole(MIB),
+                &mut |_| Flow::Continue,
+                &mut |item| items.push(item),
+            )
+            .unwrap();
+        assert!(!stats.stopped);
+        assert_eq!(places(&items), [(0, 600), (4096, 1500)]);
     }
 }
 
