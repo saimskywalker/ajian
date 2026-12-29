@@ -49,6 +49,26 @@ class _PartlyReadEngine extends StandInEngine {
       );
 }
 
+/// Its scans end as stopped, the way the real engine reports it.
+class _StoppedEngine extends StandInEngine {
+  @override
+  Stream<ScanProgress> watchScan(String sessionId) => super
+      .watchScan(sessionId)
+      .map(
+        (last) => !last.isOver
+            ? last
+            : ScanProgress(
+                sessionId: last.sessionId,
+                stage: ScanStage.done,
+                status: ScanStatus.stopped,
+                bytesDone: last.bytesDone,
+                bytesTotal: last.bytesTotal,
+                found: last.found,
+                checked: last.checked,
+              ),
+      );
+}
+
 /// Its scans do not start, for a reason that is not an [EngineFailure].
 class _NoStartEngine extends StandInEngine {
   @override
@@ -214,12 +234,16 @@ void main() {
   });
 
   testWidgets('a stopped scan says so once', (tester) async {
-    await pumpRealApp(tester, pickers: FakePickers(imageFile: '/x/kartu.img'));
+    await pumpRealApp(
+      tester,
+      engine: _StoppedEngine(),
+      pickers: FakePickers(imageFile: '/x/kartu.img'),
+    );
     await tester.tap(find.text('Buka file image'));
     await settle(tester);
     await tester.tap(find.text('Mulai pindai'));
     await settle(tester);
-    await tester.tap(find.text('Hentikan'));
+    await tester.pump(const Duration(seconds: 1));
     await settle(tester);
     expect(find.text('Pindai dihentikan'), findsOneWidget);
   });
