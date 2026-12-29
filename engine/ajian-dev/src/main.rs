@@ -14,6 +14,7 @@ use ajian_core::{Flow, Namer, Progress, ScanOptions};
 use ajian_erase::{Outcome, shown};
 use ajian_io::ImageFile;
 use ajian_model::{FoundItem, State};
+use ajian_repair::{Limits, Method, SoundReport, repair_file};
 
 const USAGE: &str = "\
 usage:
@@ -21,6 +22,8 @@ usage:
   ajian-dev list <image>                  one line per file found
   ajian-dev recover <image> <folder>      restore deleted files into a new or empty folder
       --all                               existing files too
+  ajian-dev repair <broken> -o <new file> write a playable copy of a cut-off video
+      --reference <good>                  a healthy video from the same camera
   ajian-dev erase <path>...               show what erasing would do; changes nothing
   ajian-dev erase --confirm <phrase> <path>...
                                           erase for good, with the phrase that was shown";
@@ -47,6 +50,12 @@ fn main() -> ExitCode {
         ["recover", image, folder, "--all"] | ["recover", "--all", image, folder] => {
             recover(Path::new(image), Path::new(folder), true)
         }
+        ["repair", broken, "-o", output] => repair(Path::new(broken), None, Path::new(output)),
+        ["repair", broken, "--reference", reference, "-o", output] => repair(
+            Path::new(broken),
+            Some(Path::new(reference)),
+            Path::new(output),
+        ),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -218,6 +227,77 @@ fn erase(paths: &[OsString], phrase: Option<&str>) -> Result<(), String> {
     }
     if left > 0 {
         return Err(format!("{left} items are left alone"));
+    }
+    Ok(())
+}
+
+fn repair(broken: &Path, reference: Option<&Path>, output: &Path) -> Result<(), String> {
+    let mut last = None;
+    let report = repair_file(
+        broken,
+        reference,
+        output,
+        &Limits::default(),
+        &mut |progress| {
+            let step = (progress.stage, progress.done >> 30);
+            if last != Some(step) {
+                last = Some(step);
+                eprintln!(
+                    "{:?}: {} of {} MiB",
+                    progress.stage,
+                    progress.done >> 20,
+                    progress.total >> 20
+                );
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    println!(
+        "index: {}",
+        match report.method {
+            Method::KeptIndex => "its own, cut to the media that is there",
+            Method::Rebuilt => "new, built from the media and the reference",
+        }
+    );
+    if let Some(video) = &report.video {
+        println!(
+            "video: {} {}x{}, {} frames ({} keyframes), {} ms",
+            video.codec,
+            video.width,
+            video.height,
+            video.frames,
+            video.keyframes,
+            video.duration_ms
+        );
+    }
+    match &report.sound {
+        SoundReport::NotRecorded => println!("sound: none recorded"),
+        SoundReport::Found {
+            codec,
+            samples,
+            duration_ms,
+        } => println!("sound: {codec}, {samples} samples, {duration_ms} ms"),
+        SoundReport::NotFound { reason } => println!("sound: NOT FOUND, {reason}"),
+    }
+    println!(
+        "media: {} of {} bytes used; {} skipped in {} damaged places; {} left at the end{}",
+        report.used_bytes,
+        report.media_bytes,
+        report.skipped_bytes,
+        report.damaged_places,
+        report.tail_bytes,
+        if report.last_frame_cut {
+            ", where the last frame is cut off"
+        } else {
+            ""
+        }
+    );
+    if report.stopped_early {
+        println!("stopped early: a limit was reached");
+    }
+    for guess in &report.guesses {
+        println!("assumed: {guess}");
     }
     Ok(())
 }

@@ -32,6 +32,7 @@ dependencies = [
  "ajian-erase",
  "ajian-io",
  "ajian-model",
+ "ajian-repair",
 ]
 
 [[package]]
@@ -98,6 +99,14 @@ dependencies = [
  "ajian-formats",
  "ajian-io",
  "ajian-model",
+]
+
+[[package]]
+name = "ajian-repair"
+version = "0.0.0"
+dependencies = [
+ "ajian-formats",
+ "ajian-io",
 ]
 
 [[package]]

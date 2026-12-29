@@ -1,0 +1,131 @@
+//! What a repair did, in terms the app can show.
+
+use std::fmt;
+
+/// How the new index was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// The recording still had its own index. It was cut to the media that
+    /// is there. Nothing was guessed.
+    KeptIndex,
+    /// The recording had no index. A new one was built from the media, with
+    /// the reference as the model.
+    Rebuilt,
+}
+
+/// The video in the repaired file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoReport {
+    /// `H.264`, `H.265`, or the four-letter type of another codec.
+    pub codec: String,
+    /// How many frames it has.
+    pub frames: u64,
+    /// How many of them decoding can start at.
+    pub keyframes: u64,
+    /// How long it is.
+    pub duration_ms: u64,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// The sound in the repaired file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoundReport {
+    /// The camera records no sound.
+    NotRecorded,
+    /// There is sound in the repaired file.
+    Found {
+        /// `AAC`, `PCM`, or the four-letter type of another codec.
+        codec: String,
+        /// How many samples of the container: AAC frames, or single moments
+        /// of uncompressed sound.
+        samples: u64,
+        /// How long it is.
+        duration_ms: u64,
+    },
+    /// The recording should have sound, but it could not be found reliably,
+    /// so the repaired file has none.
+    NotFound {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// Something in the repaired file that does not come from the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Guess {
+    /// All frames are shown equally long, as in the reference.
+    ConstantFrameRate,
+    /// The reference's frame rate varies, so its average is used.
+    AverageFrameRate,
+    /// The frame rate varies in the reference, so here it was chosen to make
+    /// the video as long as the sound.
+    FrameRateFromSound,
+    /// The recording holds nothing to compare the reference's picture size
+    /// and codec settings with. If the reference was made with another
+    /// picture size, the video will not look right. Decode a frame to know.
+    SettingsNotConfirmed,
+    /// The order frames are shown in could not be read; motion may stutter.
+    DisplayOrder,
+    /// No frame says that decoding can start at it; the first is marked.
+    NoKeyframe,
+    /// The picture is turned as in the reference.
+    Rotation,
+    /// The camera records more tracks, for example with positions or time
+    /// codes. They are not in the repaired file.
+    OtherTracksLeftOut,
+    /// Part of the recording is damaged, so from there on sound and picture
+    /// may be out of step.
+    SoundMayDrift,
+}
+
+impl fmt::Display for Guess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ConstantFrameRate => "a constant frame rate, taken from the reference",
+            Self::AverageFrameRate => "the average frame rate of the reference",
+            Self::FrameRateFromSound => "a frame rate that makes the video as long as the sound",
+            Self::SettingsNotConfirmed => {
+                "picture size and codec settings are the reference's; \
+                 the recording itself cannot confirm them"
+            }
+            Self::DisplayOrder => "frames are shown in the order they are stored",
+            Self::NoKeyframe => "the first frame is marked as a place to start",
+            Self::Rotation => "the picture is turned as in the reference",
+            Self::OtherTracksLeftOut => "tracks besides video and sound are left out",
+            Self::SoundMayDrift => "sound and picture may be out of step after damaged parts",
+        })
+    }
+}
+
+/// What a repair found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// How the new index was made.
+    pub method: Method,
+    /// The video, when the recording has any.
+    pub video: Option<VideoReport>,
+    /// The sound.
+    pub sound: SoundReport,
+    /// How many bytes of media the broken file holds.
+    pub media_bytes: u64,
+    /// How many of them are in the repaired file.
+    pub used_bytes: u64,
+    /// In how many places data between frames could not be explained.
+    pub damaged_places: u64,
+    /// How many bytes between frames were left out.
+    pub skipped_bytes: u64,
+    /// How many bytes after the last frame were left out.
+    pub tail_bytes: u64,
+    /// The file ends in the middle of a frame, which was left out.
+    pub last_frame_cut: bool,
+    /// A limit on the work ended the search, so there may be more.
+    pub stopped_early: bool,
+    /// What was assumed.
+    pub guesses: Vec<Guess>,
+    /// The size of the repaired file.
+    pub output_bytes: u64,
+}
