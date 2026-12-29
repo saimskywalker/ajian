@@ -10,11 +10,11 @@ use crate::nal::{Order, Picture};
 /// What a sequence parameter set says, as far as repair needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sps {
-    id: u32,
-    profile: u32,
-    chroma: u32,
+    pub(crate) id: u32,
+    pub(crate) profile: u32,
+    pub(crate) chroma: u32,
     separate_planes: bool,
-    depth: u32,
+    pub(crate) depth: u32,
     frame_num_bits: u32,
     order_type: u32,
     order_bits: u32,
@@ -27,6 +27,15 @@ pub(crate) struct Sps {
 }
 
 impl Sps {
+    /// Whether both say the same, whatever their numbers.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let renamed = Self {
+            id: self.id,
+            ..other.clone()
+        };
+        *self == renamed
+    }
+
     /// Reads the NAL unit `nal`, header included, already unescaped.
     pub(crate) fn read(nal: &[u8]) -> Option<Self> {
         let mut bits = Bits::new(nal.get(1..)?);

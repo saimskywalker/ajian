@@ -10,6 +10,13 @@ use crate::{Error, h264, h265};
 const HEAD: usize = 1024;
 /// How many NAL units one picture may have.
 const MAX_UNITS: usize = 2048;
+/// The longest NAL unit before a picture that is taken although the reference
+/// has none like it. In other data the length is random, and following it
+/// costs much reading.
+const MAX_BEFORE: u64 = 64 << 10;
+/// How many NAL units may come before a picture that is read with its own
+/// parameter sets.
+const MAX_SETS: usize = 32;
 
 /// Where a picture stands in the display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +104,17 @@ pub(crate) enum Found {
     Nothing,
 }
 
+/// Pictures in the recording that come with their own parameter sets and
+/// contradict the reference.
+#[derive(Debug, Clone)]
+pub(crate) struct Conflict {
+    /// How the first of them differs.
+    pub(crate) why: String,
+    pub(crate) pictures: usize,
+    /// Where the last one is.
+    last: u64,
+}
+
 /// How the video of a recording is written.
 #[derive(Debug, Clone)]
 pub(crate) struct Video {
@@ -113,9 +131,8 @@ pub(crate) struct Video {
     /// Whether NAL units never end in a zero byte.
     tail: bool,
     pub(crate) max_sample: u64,
-    /// The size of a parameter set in the recording that is not the
-    /// reference's.
-    pub(crate) conflict: Option<(u32, u32)>,
+    /// Set when a picture in the recording needs other parameter sets.
+    pub(crate) conflict: Option<Conflict>,
 }
 
 impl Video {
@@ -266,6 +283,7 @@ impl Video {
         if starts.iter().any(|kind| slices.contains(kind)) {
             starts.extend_from_slice(slices);
         }
+        self.conflict = None;
         self.kinds = kinds;
         self.starts = starts;
         self.max_sample = largest.saturating_mul(4).clamp(4 << 20, 64 << 20);
@@ -307,6 +325,102 @@ impl Video {
 
     /// What starts at `pos`, in media that ends at `end`.
     pub(crate) fn sample_at(&mut self, reader: &mut Reader<'_>, pos: u64, end: u64) -> Found {
+        let found = self.read_sample(reader, pos, end);
+        // The same place may be looked at more than once.
+        let known = self.conflict.as_ref();
+        if matches!(found, Found::Nothing)
+            && known.is_none_or(|known| pos > known.last)
+            && let Some(why) = self.contradiction(reader, pos, end)
+        {
+            let conflict = self.conflict.get_or_insert(Conflict {
+                why,
+                pictures: 0,
+                last: pos,
+            });
+            conflict.pictures = conflict.pictures.saturating_add(1);
+            conflict.last = pos;
+        }
+        found
+    }
+
+    /// Looks for a picture at `pos` that comes with its own sequence parameter
+    /// set and can only be read with that, and says how the set differs from
+    /// the reference's. A set alone proves nothing: other data can look like
+    /// one, and the recording may hold sets that no picture uses.
+    fn contradiction(&self, reader: &mut Reader<'_>, pos: u64, end: u64) -> Option<String> {
+        let mut at = pos;
+        let (mut sps, mut pps) = (Vec::new(), Vec::new());
+        for _ in 0..MAX_SETS {
+            let (kind, body, len) = self.unit_at(reader, at).filter(|_| at < end)?;
+            if (at == pos && kind != self.sps_kind())
+                || !(self.is_slice(kind) || self.may_come_before(kind, len))
+            {
+                return None;
+            }
+            let head_len = usize::try_from(len).map_or(HEAD, |len| len.min(HEAD));
+            reader.spend(to_u64(head_len));
+            let head = unescape(reader.peek(body, head_len), HEAD);
+            let next = body.saturating_add(len);
+            if kind == self.sps_kind() {
+                sps.push(head);
+            } else if self.is_set(kind) {
+                pps.extend(self.new_pps(kind, &head));
+            } else if self.is_slice(kind) {
+                let why = self.denied_by(&sps, &pps, &head)?;
+                // The recording may end within the picture.
+                return (next > end || scan(reader, body, next) == (true, true)).then_some(why);
+            }
+            at = next;
+        }
+        None
+    }
+
+    /// How the sequence parameter set that the slice in `head` needs differs
+    /// from the reference's, when it is one of `sps` and does.
+    fn denied_by(&self, sps: &[Vec<u8>], pps: &[NewPps], head: &[u8]) -> Option<String> {
+        match &self.sets {
+            Sets::Avc(own) => {
+                let first = own.sps.first()?;
+                let new = sps.iter().filter_map(|sps| h264::Sps::read(sps));
+                let mut new = new.filter(|new| !own.sps.iter().any(|own| own.same(new)));
+                let used = new.find(|new| {
+                    let sets = h264::Sets {
+                        sps: vec![new.clone()],
+                        pps: own.pps.clone(),
+                    };
+                    let picture = sets.slice(head, &avc(pps));
+                    picture.is_some_and(|picture| picture.address == 0)
+                })?;
+                Some(difference(
+                    [(used.width, used.height), (first.width, first.height)],
+                    [used.depth, first.depth],
+                    [used.chroma, first.chroma],
+                    [used.profile, first.profile],
+                ))
+            }
+            Sets::Hevc(own) => {
+                let first = own.sps.first()?;
+                let new = sps.iter().filter_map(|sps| h265::Sps::read(sps));
+                let mut new = new.filter(|new| !own.sps.iter().any(|own| own.same(new)));
+                let used = new.find(|new| {
+                    let sets = h265::Sets {
+                        sps: vec![new.clone()],
+                        pps: own.pps.clone(),
+                    };
+                    let picture = sets.slice(head, &hevc(pps));
+                    picture.is_some_and(|picture| picture.address == 0)
+                })?;
+                Some(difference(
+                    [(used.width, used.height), (first.width, first.height)],
+                    [used.depth, first.depth],
+                    [used.chroma, first.chroma],
+                    [0, 0],
+                ))
+            }
+        }
+    }
+
+    fn read_sample(&self, reader: &mut Reader<'_>, pos: u64, end: u64) -> Found {
         let mut at = pos;
         let mut sample: Option<Sample> = None;
         let mut pps = Vec::new();
@@ -332,8 +446,7 @@ impl Video {
             let next = body.saturating_add(len);
             let first = at == pos;
             if next.saturating_sub(pos) > self.max_sample
-                || (first && !self.starts.is_empty() && !self.starts.contains(&kind))
-                || (!self.kinds.is_empty() && !self.kinds.contains(&kind))
+                || !(self.expects(kind, first) || self.may_come_before(kind, len))
             {
                 return done(sample);
             }
@@ -393,26 +506,16 @@ impl Video {
 
     /// Reads a NAL unit of type `kind` from its unescaped start. `None` when
     /// it cannot be part of this recording.
-    fn unit(&mut self, kind: u8, head: &[u8], pps: &[NewPps]) -> Option<Unit> {
+    fn unit(&self, kind: u8, head: &[u8], pps: &[NewPps]) -> Option<Unit> {
         match &self.sets {
             Sets::Avc(sets) => match kind {
-                1 | 5 => {
-                    let new: Vec<_> = pps
-                        .iter()
-                        .filter_map(|pps| match pps {
-                            NewPps::Avc(pps) => Some(pps.clone()),
-                            NewPps::Hevc(_) => None,
-                        })
-                        .collect();
-                    sets.slice(head, &new).map(Unit::Slice)
-                }
+                1 | 5 => sets.slice(head, &avc(pps)).map(Unit::Slice),
                 7 => {
                     let sps = h264::Sps::read(head)?;
-                    if sets.sps.contains(&sps) {
-                        return Some(Unit::Before);
-                    }
-                    self.conflict.get_or_insert((sps.width, sps.height));
-                    None
+                    // One under another number takes nothing's place.
+                    let mut own = sets.sps.iter();
+                    own.all(|own| *own == sps || own.id != sps.id)
+                        .then_some(Unit::Before)
                 }
                 8 => {
                     h264::Pps::read(head)?;
@@ -424,23 +527,12 @@ impl Video {
                 _ => None,
             },
             Sets::Hevc(sets) => match kind {
-                0..=9 | 16..=21 => {
-                    let new: Vec<_> = pps
-                        .iter()
-                        .filter_map(|pps| match pps {
-                            NewPps::Hevc(pps) => Some(pps.clone()),
-                            NewPps::Avc(_) => None,
-                        })
-                        .collect();
-                    sets.slice(head, &new).map(Unit::Slice)
-                }
+                0..=9 | 16..=21 => sets.slice(head, &hevc(pps)).map(Unit::Slice),
                 33 => {
                     let sps = h265::Sps::read(head)?;
-                    if sets.sps.contains(&sps) {
-                        return Some(Unit::Before);
-                    }
-                    self.conflict.get_or_insert((sps.width, sps.height));
-                    None
+                    let mut own = sets.sps.iter();
+                    own.all(|own| *own == sps || own.id != sps.id)
+                        .then_some(Unit::Before)
                 }
                 34 => {
                     h265::Pps::read(head)?;
@@ -456,6 +548,34 @@ impl Video {
     /// The NAL unit type of a sequence parameter set.
     fn sps_kind(&self) -> u8 {
         if self.hevc() { 33 } else { 7 }
+    }
+
+    /// Whether the reference has units of this kind, at the start of a sample
+    /// if `first`. While it is being learned, any will do.
+    fn expects(&self, kind: u8, first: bool) -> bool {
+        (self.kinds.is_empty() || self.kinds.contains(&kind))
+            && (!first || self.starts.is_empty() || self.starts.contains(&kind))
+    }
+
+    /// Whether this can be a parameter set or something else that comes
+    /// before a picture. The recording may have them where the reference has
+    /// none.
+    fn may_come_before(&self, kind: u8, len: u64) -> bool {
+        let before = if self.hevc() {
+            matches!(kind, 32..=35 | 39)
+        } else {
+            matches!(kind, 6..=9)
+        };
+        before && len <= MAX_BEFORE
+    }
+
+    /// Whether `kind` is part of a picture.
+    fn is_slice(&self, kind: u8) -> bool {
+        if self.hevc() {
+            matches!(kind, 0..=9 | 16..=21)
+        } else {
+            matches!(kind, 1 | 5)
+        }
     }
 
     /// Whether `kind` is a sequence or picture parameter set.
@@ -506,6 +626,48 @@ impl Video {
         }
         false
     }
+}
+
+fn avc(pps: &[NewPps]) -> Vec<h264::Pps> {
+    let pps = pps.iter().filter_map(|pps| match pps {
+        NewPps::Avc(pps) => Some(pps.clone()),
+        NewPps::Hevc(_) => None,
+    });
+    pps.collect()
+}
+
+fn hevc(pps: &[NewPps]) -> Vec<h265::Pps> {
+    let pps = pps.iter().filter_map(|pps| match pps {
+        NewPps::Hevc(pps) => Some(pps.clone()),
+        NewPps::Avc(_) => None,
+    });
+    pps.collect()
+}
+
+/// Says what sets the recording, first in each pair, apart from the
+/// reference.
+fn difference(
+    size: [(u32, u32); 2],
+    depth: [u32; 2],
+    chroma: [u32; 2],
+    profile: [u32; 2],
+) -> String {
+    let [(width, height), (own_width, own_height)] = size;
+    if size[0] != size[1] {
+        return format!(
+            "the recording is {width}x{height}, but the reference is {own_width}x{own_height}"
+        );
+    }
+    let what = if depth[0] != depth[1] {
+        ": another colour depth"
+    } else if chroma[0] != chroma[1] {
+        ": another colour resolution"
+    } else if profile[0] != profile[1] {
+        ": another profile"
+    } else {
+        ""
+    };
+    format!("the recording was made with other codec settings{what}")
 }
 
 /// Whether there is video of either codec at `pos`, whatever its settings:

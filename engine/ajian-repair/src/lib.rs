@@ -112,8 +112,8 @@ pub enum Error {
     ReferenceNeeded,
     /// The reference cannot be used. The text says why.
     UnusableReference(String),
-    /// The recording was not made with the settings of the reference. The
-    /// text says what differs.
+    /// The recording was not made with the settings of the reference, or
+    /// nothing in it can be read with them. The text says what is known.
     ReferenceMismatch(String),
     /// No video was found in the broken file.
     NoVideo,

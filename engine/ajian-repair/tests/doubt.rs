@@ -874,3 +874,113 @@ fn looking_for_other_video_ends_soon() {
     let error = plan.err().unwrap();
     assert!(matches!(error, Error::ReferenceMismatch(_)), "{error}");
 }
+
+/// A recording of 1280x720 with its parameter sets in the media.
+fn small(codec: Codec) -> Spec {
+    Spec {
+        codec,
+        width: 1280,
+        height: 720,
+        sets_inside: true,
+        ..SPEC
+    }
+}
+
+#[test]
+fn a_size_that_the_recording_itself_denies_is_not_written() {
+    let refused =
+        |broken: &[u8], reference: &Spec| match repair(broken, Some(&make(reference).data)) {
+            Err(Error::ReferenceMismatch(why)) => why,
+            other => panic!("{:?}", other.map(|(_, report)| report)),
+        };
+    for codec in [Codec::Avc, Codec::Hevc] {
+        // The reference has its own parameter sets in the index alone.
+        let large = Spec { codec, ..SPEC };
+        let made = make(&small(codec));
+        let mut damaged = made.headless();
+        // The first parameter sets are lost, the next ones are not.
+        overwrite(&mut damaged, made.media.0, 40, 3);
+        for broken in [made.headless(), damaged] {
+            let why = refused(&broken, &large);
+            assert!(
+                why.contains("1280x720") && why.contains("1920x1088"),
+                "{why}"
+            );
+        }
+    }
+    // The same size, but frame numbers of another length.
+    let made = make(&Spec {
+        frame_num_bits: 9,
+        sets_inside: true,
+        ..SPEC
+    });
+    let why = refused(&made.headless(), &SPEC);
+    assert!(why.contains("other codec settings"), "{why}");
+    let made = make(&Spec {
+        profile: 66,
+        sets_inside: true,
+        ..SPEC
+    });
+    let why = refused(&made.headless(), &SPEC);
+    assert!(why.contains("another profile"), "{why}");
+}
+
+#[test]
+fn parameter_sets_that_only_the_recording_has_inside_are_kept() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let good = make(&Spec {
+            codec,
+            seed: 9,
+            ..SPEC
+        });
+        for (pps_id, spare_set) in [(0, false), (1, false), (0, true)] {
+            let made = make(&Spec {
+                codec,
+                sets_inside: true,
+                pps_id,
+                spare_set,
+                ..SPEC
+            });
+            let (file, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+            assert!(right(&file, &made, true));
+            assert_eq!(samples(&file, 0).len(), 60);
+            assert!(!doubts(&report), "{report:?}");
+            let doubt = report.guesses.contains(&Guess::SettingsNotConfirmed);
+            assert_eq!(doubt, pps_id == 1 || spare_set, "{codec:?} {pps_id}");
+        }
+    }
+}
+
+#[test]
+fn what_only_looks_like_other_parameter_sets_does_not_refuse_a_recording() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let (made, good) = pair(&Spec { codec, ..SPEC });
+        let other = make(&Spec {
+            frames: 13,
+            ..small(codec)
+        });
+        // Only the sets, without a frame that needs them, in the middle of a
+        // damaged frame.
+        let (start, len) = other.video[0];
+        let pps = start + 4 + be32(&other.data, start);
+        let sets = &other.data[start..pps + 4 + be32(&other.data, pps)];
+        let mut data = made.headless();
+        let (at, _) = made.video[7];
+        overwrite(&mut data, at, 600, 5);
+        data[at + 100..][..sets.len()].copy_from_slice(sets);
+        let (file, report) = repair(&data, Some(&good.data)).unwrap();
+        assert!(samples(&file, 0).len() >= 58 && doubts(&report));
+        // A place that holds a whole key frame of another recording, as when
+        // a cluster was used again.
+        let mut data = made.headless();
+        data[at + 100..][..len].copy_from_slice(&other.data[start..start + len]);
+        let (file, report) = repair(&data, Some(&good.data)).unwrap();
+        assert!(samples(&file, 0).len() >= 45 && doubts(&report));
+        // An older recording, left in space that was reserved.
+        let mut data = made.headless();
+        data.resize(data.len() + 5000, 0);
+        data.extend(&other.data[other.media.0..other.media.1]);
+        let (file, report) = repair(&data, Some(&good.data)).unwrap();
+        assert!(samples(&file, 0).len() >= 60 && doubts(&report));
+    }
+}

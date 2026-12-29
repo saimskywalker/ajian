@@ -90,9 +90,9 @@ pub enum Guess {
     /// How far apart sound and picture start in the reference could not be
     /// kept, because the recording does not say when they started.
     SoundStart,
-    /// The recording's own index fits only the start, and the reference does
-    /// not fit the recording or cannot be used, so only the start was kept.
-    /// There may be more in the recording.
+    /// The recording's own index fits only the start, and no new index could
+    /// be built with the reference, because that does not fit or for another
+    /// reason. Only the start was kept. There may be more in the recording.
     ReferenceNotUsed,
     /// The recording's own index fits only the start. That was kept, because
     /// a rebuild with the reference does not give clearly more, or only with
@@ -141,7 +141,7 @@ impl fmt::Display for Guess {
             Self::SoundStart => "sound and picture may not start as far apart as in the reference",
             Self::ReferenceNotUsed => {
                 "only the start that the recording's own index fits is kept, \
-                 because the reference does not match or cannot be used; \
+                 because no new index could be built with the reference; \
                  there may be more"
             }
             Self::RebuildGivesLittle => {

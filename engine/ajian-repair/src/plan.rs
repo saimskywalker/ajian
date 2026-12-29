@@ -669,17 +669,16 @@ fn matches_reference(
 ) -> Result<(), Error> {
     let mismatch = |why: String| Err(Error::ReferenceMismatch(why));
     let frames = walked.video_sizes.len();
-    if let Some((width, height)) = video.conflict
-        && !walked.confirmed
-    {
-        let (own_width, own_height) = reference.video.dimensions();
-        return mismatch(if (width, height) == (own_width, own_height) {
-            "the recording was made with other codec settings".to_owned()
-        } else {
-            format!(
-                "the recording is {width}x{height}, but the reference is {own_width}x{own_height}"
-            )
-        });
+    // The first picture decides. Later on, damaged places and space that was
+    // reserved may hold parts of an older recording, which say nothing about
+    // the frames around them. So more is needed there: at least half of the
+    // key frames, and before half of the frames.
+    if let Some(conflict) = &video.conflict {
+        let often = conflict.pictures.saturating_mul(2) >= walked.sync.len();
+        let early = walked.undisputed.saturating_mul(2) <= frames;
+        if walked.undisputed == 0 || (often && early) {
+            return mismatch(conflict.why.clone());
+        }
     }
     if frames == 0 {
         let video = parts.media.iter().any(|&(at, _)| any_video(reader, at));
@@ -689,7 +688,7 @@ fn matches_reference(
                     .to_owned(),
             )
         } else if reader.spent() {
-            mismatch("no frame of the recording can be read with it".to_owned())
+            mismatch("no video was found that fits it, and there may be none".to_owned())
         } else {
             Err(Error::NoVideo)
         };

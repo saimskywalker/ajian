@@ -65,6 +65,8 @@ pub(crate) struct Walked {
     pub(crate) audio_places: Vec<(u64, u64)>,
     /// The last frame runs past the end of the file.
     pub(crate) cut: bool,
+    /// Frames found before one that contradicts the reference.
+    pub(crate) undisputed: usize,
     /// The recording holds parameter sets equal to the reference's.
     pub(crate) confirmed: bool,
     /// Pictures cut into slices differently from the reference's.
@@ -380,6 +382,9 @@ impl<'r> Walker<'r, '_, '_, '_> {
             self.out.sliced_otherwise = self.out.sliced_otherwise.saturating_add(1);
         }
         self.out.confirmed |= sample.confirms;
+        if self.video.conflict.is_none() {
+            self.out.undisputed = self.out.undisputed.saturating_add(1);
+        }
         if picture.restarts_before {
             self.restart();
         }
