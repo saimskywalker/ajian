@@ -164,6 +164,11 @@ pub fn describe(file: &File) -> io::Result<Description> {
 ///
 /// When the system does not say.
 pub fn is_read_only(file: &File) -> io::Result<bool> {
+    Ok(rights_of(file)? & !READ_RIGHTS == 0)
+}
+
+/// The rights the handle `file` has.
+fn rights_of(file: &File) -> io::Result<u32> {
     let mut info = PUBLIC_OBJECT_BASIC_INFORMATION {
         Attributes: 0,
         GrantedAccess: u32::MAX,
@@ -185,7 +190,7 @@ pub fn is_read_only(file: &File) -> io::Result<bool> {
     if status != 0 {
         return Err(io::Error::other(format!("status {status:#x}")));
     }
-    Ok(info.GrantedAccess & !READ_RIGHTS == 0)
+    Ok(info.GrantedAccess)
 }
 
 /// A process, open to be looked at and maybe to be given a handle.
@@ -448,7 +453,7 @@ pub fn adopt(handle: u32, disk: u32) -> io::Result<File> {
             // the one it made, so it is closed here. Anything less certain
             // is left alone.
             let left = error.raw_os_error().is_some_and(disk::is_disconnect);
-            if left && is_read_only(&file).unwrap_or(false) {
+            if left && rights_of(&file).is_ok_and(|rights| rights == READ_RIGHTS) {
                 drop(ManuallyDrop::into_inner(file));
             }
             return Err(error);
@@ -472,6 +477,17 @@ pub fn adopt(handle: u32, disk: u32) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the broker opens has these rights and not only some of them:
+    /// `adopt` knows its handle by them.
+    #[test]
+    fn a_drive_opened_for_reading_has_exactly_the_rights_named() {
+        let Some(file) = (0..16).find_map(|disk| open_to_read(disk).ok()) else {
+            println!("skipped: no drive, or no administrator rights");
+            return;
+        };
+        assert_eq!(rights_of(&file).unwrap(), READ_RIGHTS);
+    }
 
     /// The whole way of a handle, from this process into this process. The
     /// one used here can only ask, which needs no rights and is less than

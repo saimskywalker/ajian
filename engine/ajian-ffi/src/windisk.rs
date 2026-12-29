@@ -21,7 +21,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use ajian_broker::disk::{Bus, Description};
 pub(crate) use ajian_broker::disk::{MEDIA_CHANGED, is_disconnect};
 
-use crate::watch::{Count, READY_TRIES};
+use crate::watch::{CHANGED_TRIES, Count, READY_TRIES};
 use crate::wire::DriveKind;
 
 /// Whether there is a card or disk in the drive.
@@ -119,8 +119,8 @@ fn count_of(answer: Result<Option<u32>, Option<i32>>) -> Count {
     match answer {
         Ok(Some(count)) => Count::Is(count),
         Err(Some(NOT_READY)) => Count::NotReady,
-        // Among them "the media has changed": whoever asks is told that the
-        // handle is of no more use.
+        // A drive that only started anew may say so as well.
+        Err(Some(MEDIA_CHANGED)) => Count::Changed,
         Err(Some(code)) if is_disconnect(code) => Count::Gone,
         // Without the count nobody would notice a swapped card.
         Ok(None) => Count::Failed("the drive does not count its cards".to_owned()),
@@ -131,13 +131,6 @@ fn count_of(answer: Result<Option<u32>, Option<i32>>) -> Count {
     }
 }
 
-/// Whether the Windows error `code`, from a read, only says that the card
-/// may have changed or that the drive is not ready. What it is, the count
-/// tells.
-const fn is_restart(code: i32) -> bool {
-    matches!(code, NOT_READY | MEDIA_CHANGED)
-}
-
 /// The card in a drive, for a list or before it is opened. `count` asks for
 /// it as [`count_of`] takes it, `pause` waits before it is asked again.
 fn medium_of(
@@ -146,6 +139,7 @@ fn medium_of(
 ) -> Result<Medium, Unknown> {
     const NO_MEDIA: i32 = 1112;
 
+    let mut changed = 0u32;
     for number in 0..READY_TRIES {
         if number > 0 {
             pause();
@@ -157,6 +151,12 @@ fn medium_of(
         match count_of(answer) {
             Count::Is(count) => return Ok(Medium::Present(Some(count))),
             Count::NotReady => {}
+            Count::Changed => {
+                changed = changed.saturating_add(1);
+                if changed >= CHANGED_TRIES {
+                    return Err(Unknown);
+                }
+            }
             Count::Gone | Count::Failed(_) => return Err(Unknown),
         }
     }
@@ -201,9 +201,7 @@ mod call {
     };
     use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_DISK;
 
-    use super::{
-        Identity, Medium, Unknown, count_of, is_absent, is_restart, kind_of, medium_of, texts,
-    };
+    use super::{Identity, Medium, Unknown, count_of, is_absent, kind_of, medium_of, texts};
     use crate::Result;
     use crate::device::UNKNOWN_DRIVE;
     use crate::watch::{Count, Reader};
@@ -342,8 +340,8 @@ mod call {
             count.checked_mul(u64::from(sector))
         }
 
-        fn is_restart(&self, error: &io::Error) -> bool {
-            error.raw_os_error().is_some_and(is_restart)
+        fn count_of_error(&self, error: &io::Error) -> Count {
+            count_of(Err(error.raw_os_error()))
         }
 
         fn pause(&self) {
@@ -707,9 +705,13 @@ mod tests {
             medium(&[Err(Some(1112))]),
             (Ok(Medium::Absent), 1)
         ));
-        for unknown in [Ok(None), Err(Some(1)), Err(Some(1110)), Err(None)] {
+        for unknown in [Ok(None), Err(Some(1)), Err(Some(433)), Err(None)] {
             assert!(matches!(medium(&[unknown]), (Err(Unknown), 1)));
         }
+        // "The media has changed" is asked again, but not for ever.
+        let changed = [Err(Some(1110)), Err(Some(1110)), Ok(Some(3))];
+        assert!(matches!(medium(&changed), (Ok(found), 3) if found == present));
+        assert!(matches!(medium(&[Err(Some(1110))]), (Err(Unknown), 4)));
         // Bad sectors, a failed device and a busy one say nothing yet.
         for code in [21, 23, 27, 31, 121, 1117] {
             assert!(!is_disconnect(code) && !is_absent(code), "{code}");
@@ -723,16 +725,15 @@ mod tests {
     #[test]
     fn a_failed_question_about_the_card_never_counts_as_the_same_card() {
         assert_eq!(count_of(Ok(Some(4))), Count::Is(4));
-        // The media has changed, there is none, the drive was pulled out.
-        for code in [1110, 1112, 433, 1167] {
+        // There is no medium, or the drive was pulled out.
+        for code in [55, 433, 1112, 1167, 1617] {
             assert_eq!(count_of(Err(Some(code))), Count::Gone, "{code}");
         }
         assert_eq!(count_of(Err(Some(21))), Count::NotReady);
         for other in [Ok(None), Err(Some(1)), Err(Some(1117)), Err(None)] {
             assert!(matches!(count_of(other), Count::Failed(_)));
         }
-        // The same error from a read is only a reason to ask.
-        assert!(is_restart(1110) && is_restart(21));
-        assert!(!is_restart(23) && !is_restart(1112) && !is_restart(1167));
+        // Only a suspicion: the drive may have started anew.
+        assert_eq!(count_of(Err(Some(1110))), Count::Changed);
     }
 }

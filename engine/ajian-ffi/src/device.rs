@@ -79,6 +79,12 @@ const CACHE_BLOCKS: usize = 64;
 /// The block size assumed when the device does not say.
 const DEFAULT_BLOCK: usize = 512;
 
+/// Whether a drive may have sectors of `block` bytes. Its own word decides
+/// how much memory reads take, so it is not taken for everything.
+const fn is_sector_size(block: usize) -> bool {
+    block.is_power_of_two() && block >= 512 && block <= 64 << 10
+}
+
 /// How long a drive may take to say that it is still there.
 const ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
@@ -376,7 +382,10 @@ impl Device {
         }
         let (block, size) = match geometry(&file) {
             Some((block, count)) => {
-                let block = usize::try_from(block).unwrap_or(DEFAULT_BLOCK);
+                let block = usize::try_from(block)
+                    .ok()
+                    .filter(|block| is_sector_size(*block))
+                    .ok_or_else(|| format!("the drive reports sectors of {block} bytes"))?;
                 let size = u64::try_from(block)
                     .ok()
                     .and_then(|b| b.checked_mul(count))
@@ -1010,13 +1019,17 @@ fn refuse_place(identity: &Identity, source: &Path, dest: &Path) -> Result<()> {
 /// As [`refuse_same_drive`] for the session file `session`, before the
 /// drive at `path` is opened and the user is asked for anything. What
 /// cannot be said about the drive itself is left to the opening.
-pub(crate) fn refuse_session_place(path: &Path, session: &Path) -> Result<()> {
+pub(crate) fn refuse_session_place(path: &Path, expected: &Expected, session: &Path) -> Result<()> {
     if !READS_DRIVES || raw_disk(path).is_none() {
         return Ok(());
     }
     let Ok(identity) = identity_at(path, None) else {
         return Ok(());
     };
+    // Another drive than the one that was chosen: the opening says so.
+    if identity.id().is_none() || identity.id() != expected.id {
+        return Ok(());
+    }
     refuse_place(&identity, path, session)
 }
 
@@ -1121,6 +1134,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_sectors_of_a_sensible_size_are_believed() {
+        for good in [512, 1024, 4096, 65536] {
+            assert!(is_sector_size(good), "{good}");
+        }
+        for bad in [0, 1, 256, 513, 4097, 131_072, 1 << 31, usize::MAX] {
+            assert!(!is_sector_size(bad), "{bad}");
+        }
+    }
+
     /// A device whose file stands in for the card in `reader`.
     fn watched(folder: &Folder, reader: &Slot) -> Device {
         let mut device = opened(folder, 4 * CACHE_BLOCK);
@@ -1184,13 +1207,23 @@ mod tests {
         let session = folder.0.join("one.ajian");
         // A file standing in for a drive is looked at once it is open.
         let file = folder.0.join("drive");
-        assert_eq!(refuse_session_place(&file, &session), Ok(()));
+        assert_eq!(refuse_session_place(&file, &ANY, &session), Ok(()));
         // The computer's own drive, which nobody opens for this.
         #[cfg(target_os = "macos")]
         {
+            let place = |disk: &Path, id| {
+                refuse_session_place(disk, &Expected { size: None, id }, &session)
+            };
             let own = (0..32)
                 .map(|n| PathBuf::from(format!("/dev/disk{n}")))
-                .find(|disk| refuse_session_place(disk, &session) == Err(SAME_DRIVE.to_owned()));
+                .find(|disk| {
+                    let id = identity_at(disk, None).ok().and_then(|there| there.id());
+                    let refused = place(disk, id) == Err(SAME_DRIVE.to_owned());
+                    // Another drive than the chosen one is for `open` to say.
+                    assert_eq!(place(disk, id.map(|id| id ^ 1)), Ok(()));
+                    assert_eq!(place(disk, None), Ok(()));
+                    refused
+                });
             assert!(own.is_some());
         }
     }

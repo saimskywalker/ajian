@@ -521,7 +521,7 @@ fn open_device(scan: DeviceScan) -> impl FnOnce(&Arc<ScanJob>) -> Opened + Send 
             access: Some(code),
         };
         // Before the user is asked for permission.
-        device::refuse_session_place(&scan.device, &scan.session)
+        device::refuse_session_place(&scan.device, &scan.expected, &scan.session)
             .map_err(|message| not_read(message, "session_place"))?;
         let opened = device::open(&scan.device, &scan.expected, scan.direct, &|| {
             job.stopping()
