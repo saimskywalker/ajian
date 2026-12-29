@@ -49,10 +49,50 @@ Future<void> _start(
   await nextPoll(tester);
 }
 
+class _BrokenPicker extends FakeErasePicker {
+  const _BrokenPicker();
+
+  @override
+  Future<List<String>> pickFiles() async => throw StateError('no dialog');
+}
+
 EraseStep _step(WidgetTester tester) =>
     containerOf(tester).read(eraseProvider).step;
 
+/// Closing gives the warning. The person waits.
+Future<void> _expectWarning(WidgetTester tester, AppLocalizations l) async {
+  expect(await tester.binding.handleRequestAppExit(), AppExitResponse.cancel);
+  await tester.pumpAndSettle();
+  expect(find.text(l.lsLeaveBody), findsOneWidget);
+  await tester.tap(find.text(l.lsLeaveWait));
+  await tester.pumpAndSettle();
+}
+
+/// Asks the app before an exit, as the systems do, and then does not end it.
+class _ExitBinding extends AutomatedTestWidgetsFlutterBinding {
+  final List<AppExitResponse> answers = [];
+  AppExitResponse Function(AppExitResponse answer)? after;
+
+  @override
+  Future<AppExitResponse> exitApplication(
+    AppExitType exitType, [
+    int exitCode = 0,
+  ]) async {
+    final answer = await handleRequestAppExit();
+    answers.add(answer);
+    return after?.call(answer) ?? answer;
+  }
+}
+
+final _exit = _ExitBinding();
+
 void main() {
+  // Before anything else sets up another one.
+  _exit;
+  setUp(() {
+    _exit.answers.clear();
+    _exit.after = null;
+  });
   setUpAll(loadAppFonts);
   final id = lookupAppLocalizations(const Locale('id'));
 
@@ -109,7 +149,12 @@ void main() {
       await nextPoll(tester);
       expect(find.text(l.lsPlanSum('2', '3 MB')), findsOneWidget);
       expect(find.text('/t/a.txt'), findsOneWidget);
-      expect(find.text(l.lsSkippedTitle('1')), findsOneWidget);
+      // In the summary, and above their list.
+      expect(find.text(l.lsSkippedTitle('1')), findsNWidgets(2));
+      expect(
+        tester.getTopLeft(find.text('/t/b.txt')).dy,
+        lessThan(tester.getTopLeft(find.text('/t/twin')).dy),
+      );
       expect(find.text(l.lsWhyHardLinked('3')), findsOneWidget);
       expect(
         find.text(l.lsDoubt('2', l.lsRemainDriveMayKeepOldBlocks)),
@@ -292,10 +337,120 @@ void main() {
     for (var i = 0; i < 5; i++) {
       await nextPoll(tester);
     }
-    expect(find.text(id.lsFailErasing), findsOneWidget);
+    expect(find.text(id.lsFailUnanswered), findsOneWidget);
     expect(eraser.stops, 1);
+    expect(eraser.closed, [1]);
+
+    // It may still be ending: a warning, and then the person decides.
+    Future<AppExitResponse> close() => tester.binding.handleRequestAppExit();
+    expect(await close(), AppExitResponse.cancel);
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    await tester.tap(find.text(id.lsLeaveWait));
+    await tester.pumpAndSettle();
+    expect(await close(), AppExitResponse.cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsLeaveAnyway));
+    await tester.pumpAndSettle();
+    expect(_exit.answers, [AppExitResponse.exit]);
+  });
+
+  testWidgets('the warning stays after a lost erase', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.pollError = StateError('gone');
+    await tester.pump(const Duration(seconds: 2));
+    await settle(tester);
+    eraser.pollError = null;
+    await press(tester, id.lsChangeChoice);
+    await _expectWarning(tester, id);
+    await press(tester, id.lsClear);
+    expect(find.text(id.lsNothingChosen), findsOneWidget);
+    await _expectWarning(tester, id);
+  });
+
+  testWidgets('an erase that does not stop can be left', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    // Without a stop, time alone changes nothing.
+    await tester.pump(const Duration(seconds: 20));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsCloseStop));
+    // A stop that has just been asked for may still come.
+    await tester.pump(const Duration(seconds: 1));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsNothing);
+    await tester.tap(find.text(id.lsCloseKeep));
+    await tester.pumpAndSettle();
+
+    await tester.pump(const Duration(seconds: 6));
+    await _expectWarning(tester, id);
+    expect(_exit.answers, isEmpty);
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(id.lsLeaveAnyway));
+    await tester.pumpAndSettle();
+    expect(_exit.answers, [AppExitResponse.exit]);
+    expect(_step(tester), EraseStep.erasing);
+  });
+
+  testWidgets('the warning goes when the erase stops after all', (
+    tester,
+  ) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    await press(tester, id.stop);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsOneWidget);
+    eraser.finish();
+    await nextPoll(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsLeaveBody), findsNothing);
+    expect(_step(tester), EraseStep.result);
     expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
   });
+
+  for (final (how, after) in [
+    ('fails', (AppExitResponse _) => throw StateError('no exit')),
+    ('is refused', (AppExitResponse _) => AppExitResponse.cancel),
+    ('does not end the app', (AppExitResponse answer) => answer),
+  ]) {
+    testWidgets('leave for one erase is no leave for the next: exit $how', (
+      tester,
+    ) async {
+      final eraser = FakeEraser();
+      await pumpErase(tester, eraser);
+      await _start(tester, eraser, id);
+      eraser.pollError = StateError('gone');
+      await tester.pump(const Duration(seconds: 2));
+      await settle(tester);
+      _exit.after = after;
+      await tester.binding.handleRequestAppExit();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(id.lsLeaveAnyway));
+      await tester.pumpAndSettle();
+      expect(_exit.answers, [AppExitResponse.exit]);
+
+      eraser.pollError = null;
+      await press(tester, id.lsChangeChoice);
+      await press(tester, id.lsClear);
+      await _start(tester, eraser, id);
+      expect(_step(tester), EraseStep.erasing);
+      expect(
+        await tester.binding.handleRequestAppExit(),
+        AppExitResponse.cancel,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(id.lsCloseBody), findsOneWidget);
+    });
+  }
 
   testWidgets('a check that does not start says so and can be repeated', (
     tester,
@@ -325,7 +480,7 @@ void main() {
     expect(_step(tester), EraseStep.review);
 
     eraser.pageError = null;
-    final retry = find.text(id.lsRetry).last;
+    final retry = find.text(id.lsRetry).first;
     await tester.ensureVisible(retry);
     await tester.tap(retry);
     await settle(tester);
@@ -371,6 +526,71 @@ void main() {
     await nextPoll(tester);
     expect(find.text(id.lsResultUntouched), findsOneWidget);
     expect(find.text(id.lsNoProof), findsNothing);
+  });
+
+  testWidgets('nothing erased without a stop has a heading of its own', (
+    tester,
+  ) async {
+    final eraser = FakeEraser(
+      result: const EraseResult(kept: 2, untouched: true),
+    );
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.finish();
+    await nextPoll(tester);
+    expect(find.text(id.lsResultNothing('3')), findsOneWidget);
+    expect(find.text(id.lsNoProof), findsNothing);
+  });
+
+  testWidgets('the reasons of the system go to the log', (tester) async {
+    final log = <String?>[];
+    final before = debugPrint;
+    debugPrint = (text, {wrapWidth}) => log.add(text);
+    try {
+      final eraser = FakeEraser();
+      await pumpErase(tester, eraser, picker: const _BrokenPicker());
+      await press(tester, id.lsAddFiles);
+      expect(find.text(id.lsPickFailed), findsOneWidget);
+      expect(log.single, contains('no dialog'));
+
+      await press(tester, id.lsAddFolder);
+      await press(tester, id.lsCheck);
+      eraser.fail(
+        const EraseFailure(
+          'unprotected',
+          path: '/t/app',
+          detail: 'os error 13',
+        ),
+      );
+      await nextPoll(tester);
+      expect(find.text(id.lsFailUnprotected('/t/app')), findsOneWidget);
+      expect(find.textContaining('os error 13'), findsNothing);
+      expect(log.last, contains('os error 13'));
+    } finally {
+      debugPrint = before;
+    }
+  });
+
+  testWidgets('macOS learns when to ask, and in which language', (
+    tester,
+  ) async {
+    final sent = <MethodCall>[];
+    const channel = MethodChannel('ajian/exit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      sent.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpErase(tester, FakeEraser(), locale: const Locale('en'));
+    final en = lookupAppLocalizations(const Locale('en'));
+    expect(sent.last.method, 'ready');
+    expect(sent.last.arguments, {
+      'title': en.quitTitle,
+      'body': en.quitBody,
+      'wait': en.quitWait,
+      'quit': en.quitAnyway,
+    });
   });
 
   testWidgets('something left out of the plan is not "finished"', (

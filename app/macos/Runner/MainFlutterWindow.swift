@@ -16,6 +16,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     self.delegate = self
+    (NSApp.delegate as? AppDelegate)?.guardExit(of: flutterViewController, in: self)
 
     super.awakeFromNib()
   }

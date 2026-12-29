@@ -56,6 +56,11 @@ class EraseReview extends ConsumerWidget {
               ),
               const SizedBox(height: 14),
               EraseDoubts(plan.warnings),
+              // Their list comes after what would be erased, which can be long.
+              if (plan.skipped > 0) ...[
+                const SizedBox(height: 6),
+                Text(l.lsSkippedTitle(fmt.count(plan.skipped))),
+              ],
             ],
             const SizedBox(height: 18),
             Wrap(
@@ -75,10 +80,6 @@ class EraseReview extends ConsumerWidget {
             ),
           ],
         ),
-        if (plan.skipped > 0) ...[
-          const SizedBox(height: 14),
-          EraseSkipped(job: job, count: plan.skipped),
-        ],
         if (!empty) ...[
           const SizedBox(height: 14),
           EraseCard(
@@ -96,6 +97,10 @@ class EraseReview extends ConsumerWidget {
               ),
             ],
           ),
+        ],
+        if (plan.skipped > 0) ...[
+          const SizedBox(height: 14),
+          EraseSkipped(job: job, count: plan.skipped),
         ],
       ],
     );

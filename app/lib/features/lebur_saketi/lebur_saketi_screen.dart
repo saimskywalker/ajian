@@ -105,16 +105,17 @@ class _Choose extends ConsumerStatefulWidget {
 }
 
 class _ChooseState extends ConsumerState<_Choose> {
-  String? _error;
+  bool _pickFailed = false;
 
   Future<void> _pick(Future<List<String>> Function() ask) async {
     try {
       final paths = await ask();
       if (!mounted) return;
-      setState(() => _error = null);
+      setState(() => _pickFailed = false);
       ref.read(eraseProvider.notifier).add(paths);
     } on Object catch (error) {
-      if (mounted) setState(() => _error = '$error');
+      debugPrint('Ajian: the file dialog: $error');
+      if (mounted) setState(() => _pickFailed = true);
     }
   }
 
@@ -126,10 +127,11 @@ class _ChooseState extends ConsumerState<_Choose> {
     final chosen = widget.flow.chosen;
     final shown = widget.flow.shown;
     final more = chosen.length - shown.length;
-    final error = switch (_error) {
-      final picker? => l.lsPickFailed(picker),
-      null => widget.flow.failed ? l.lsCheckFailed : null,
-    };
+    final error = _pickFailed
+        ? l.lsPickFailed
+        : widget.flow.failed
+        ? l.lsCheckFailed
+        : null;
     return ErasePage(
       subtitle: l.leburSaketiSub,
       children: [

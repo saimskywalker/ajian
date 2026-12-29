@@ -104,6 +104,8 @@ class EraseFinished extends ConsumerWidget {
                     ? result.untouched
                           ? l.lsResultUntouched
                           : l.lsResultStopped
+                    : result.untouched
+                    ? l.lsResultNothing(fmt.count(left))
                     : left > 0
                     ? l.lsResultSome(fmt.count(left))
                     : l.lsResultAll,

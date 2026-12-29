@@ -64,8 +64,24 @@ class EraseController extends Notifier<EraseFlow> {
   /// How often in a row the engine may fail to answer.
   static const _maxMisses = 5;
 
+  /// How often in a row a stop may be found still pending before the erase
+  /// counts as stuck, for instance on a drive that stopped answering.
+  static const _maxStopping = 25;
+
   Timer? _timer;
   int _misses = 0;
+  int _stopping = 0;
+
+  /// The last erase the app lost sight of. Never cleared: nothing tells when
+  /// it ended.
+  int? _lost;
+
+  /// The job of an erase that nobody can wait for: it does not come to its
+  /// stop, or the app lost sight of it. It may be writing all the same.
+  int? get unattended => switch (state.step) {
+    EraseStep.erasing => _stopping >= _maxStopping ? state.job : null,
+    _ => _lost,
+  };
 
   Eraser get _eraser => ref.read(eraserProvider)!;
 
@@ -101,7 +117,7 @@ class EraseController extends Notifier<EraseFlow> {
       shown = _eraser.shown(first);
     } on Object catch (error) {
       debugPrint('Ajian: the choice: $error');
-      // Harder to read, and just as impossible to mistake.
+      // Harder to read, and just as open about what is hidden.
       shown = [for (final path in first) Uri.encodeFull(path)];
     }
     state = EraseFlow(chosen: chosen, shown: shown, failed: failed);
@@ -220,6 +236,7 @@ class EraseController extends Notifier<EraseFlow> {
   void _watch({bool failed = false}) {
     _timer?.cancel();
     _misses = 0;
+    _stopping = 0;
     _timer = Timer.periodic(pollEvery, (_) => _poll(failed));
     _poll(failed);
   }
@@ -232,19 +249,10 @@ class EraseController extends Notifier<EraseFlow> {
     } on Object catch (error) {
       debugPrint('Ajian: the state: $error');
       if (++_misses < _maxMisses) return;
-      _timer?.cancel();
-      // Without an answer, an erase that was started may have done anything.
-      stop();
-      final code = state.step == EraseStep.erasing ? 'erasing' : 'planning';
-      _go(
-        EraseStep.failed,
-        status: EraseStatus(
-          phase: ErasePhase.failed,
-          failure: EraseFailure(code),
-        ),
-      );
+      _giveUp();
       return;
     }
+    _stopping = status.stopping ? _stopping + 1 : 0;
     final step = switch (status.phase) {
       ErasePhase.planning => EraseStep.planning,
       // After a refused confirmation the person can type again.
@@ -257,7 +265,28 @@ class EraseController extends Notifier<EraseFlow> {
     if (step != EraseStep.planning && step != EraseStep.erasing) {
       _timer?.cancel();
     }
+    if (status.failure case final failure?) {
+      debugPrint('Ajian: the engine: ${failure.code}: ${failure.detail}');
+    }
     _go(step, status: status, failed: failed && step == EraseStep.confirm);
+  }
+
+  /// Lets go of a job whose state cannot be read. An erase that was started
+  /// may have done anything, and ends only after the piece it is writing.
+  void _giveUp() {
+    final erasing = state.step == EraseStep.erasing;
+    if (erasing) _lost = state.job;
+    final code = erasing ? 'unanswered' : 'planning';
+    stop();
+    _drop();
+    state = EraseFlow(
+      step: EraseStep.failed,
+      chosen: state.chosen,
+      status: EraseStatus(
+        phase: ErasePhase.failed,
+        failure: EraseFailure(code),
+      ),
+    );
   }
 }
 
