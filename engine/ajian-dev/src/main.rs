@@ -22,8 +22,9 @@ usage:
   ajian-dev list <image>                  one line per file found
   ajian-dev recover <image> <folder>      restore deleted files into a new or empty folder
       --all                               existing files too
-  ajian-dev repair <broken> -o <new file> write a playable copy of a cut-off video
-      --reference <good>                  a healthy video from the same camera
+  ajian-dev repair <broken> [--reference <good>] -o <new file>
+                                          write a playable copy of a cut-off video;
+                                          <good> is a healthy one from the same camera
   ajian-dev erase <path>...               show what erasing would do; changes nothing
   ajian-dev erase --confirm <phrase> <path>...
                                           erase for good, with the phrase that was shown";

@@ -245,10 +245,17 @@ impl Aac {
         self.channels.saturating_mul(MAX_CHANNEL_BYTES)
     }
 
-    /// The frame that starts at the start of `data`, when there is one.
-    pub(crate) fn frame(&self, data: &[u8]) -> Option<Frame> {
+    /// The frame that starts at the start of `data`, when there is one, and
+    /// how many bytes were read to know.
+    pub(crate) fn frame(&self, data: &[u8]) -> (Option<Frame>, usize) {
         let data = data.get(..self.max_len()).unwrap_or(data);
         let mut bits = Bits::new(data);
+        let frame = self.read(&mut bits);
+        (frame, bits.bytes())
+    }
+
+    /// `raw_data_block`.
+    fn read(&self, bits: &mut Bits<'_>) -> Option<Frame> {
         let mut shape = Vec::new();
         loop {
             let id = bits.take(3)?;
@@ -256,13 +263,13 @@ impl Aac {
                 // One channel, or the low frequency channel.
                 0 | 3 => {
                     shape.push((id, bits.take(4)?));
-                    self.channel(&mut bits, None)?;
+                    self.channel(bits, None)?;
                 }
                 // Two channels.
                 1 => {
                     shape.push((id, bits.take(4)?));
                     let common = if bits.flag()? {
-                        let windows = self.windows(&mut bits)?;
+                        let windows = self.windows(bits)?;
                         match bits.take(2)? {
                             1 => {
                                 bits.skip(windows.groups.len().checked_mul(windows.max_sfb)?)?;
@@ -274,8 +281,8 @@ impl Aac {
                     } else {
                         None
                     };
-                    self.channel(&mut bits, common.as_ref())?;
-                    self.channel(&mut bits, common.as_ref())?;
+                    self.channel(bits, common.as_ref())?;
+                    self.channel(bits, common.as_ref())?;
                 }
                 // Data the decoder ignores.
                 4 => {
@@ -500,9 +507,9 @@ mod tests {
         let aac = Aac::new(&[0x11, 0x90]).unwrap();
         let mut at = 0;
         for size in sizes {
-            let frame = aac.frame(&frames[at..]).unwrap();
+            let frame = aac.frame(&frames[at..]).0.unwrap();
             assert_eq!((frame.len, frame.shape), (size, vec![(1, 0)]));
-            assert_eq!(aac.frame(&frames[at..at + size - 1]), None);
+            assert_eq!(aac.frame(&frames[at..at + size - 1]).0, None);
             at += size;
         }
         assert_eq!(at, frames.len());
@@ -511,8 +518,8 @@ mod tests {
     #[test]
     fn nothing_and_noise_are_not_frames() {
         let aac = Aac::new(&[0x11, 0x90]).unwrap();
-        assert_eq!(aac.frame(&[]), None);
-        assert_eq!(aac.frame(&[0; 4096]), None);
-        assert_eq!(aac.frame(&[0xFF; 4096]), None);
+        assert_eq!(aac.frame(&[]).0, None);
+        assert_eq!(aac.frame(&[0; 4096]).0, None);
+        assert_eq!(aac.frame(&[0xFF; 4096]).0, None);
     }
 }

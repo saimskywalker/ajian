@@ -4,19 +4,29 @@
 use std::ops::ControlFlow;
 
 use crate::aac::Aac;
+use crate::layout::{Fit, Piece};
 use crate::nal::{Found, Order, Sample, Video};
 use crate::reader::{Reader, to_u64};
 use crate::reference::{Audio, Reference, Sound};
 use crate::{Error, Progress, Stage};
 
-/// How far the search for the next video frame goes at least.
+/// How far the next video frame is searched for with one frame as proof.
 const MIN_SEARCH: u64 = 8 << 20;
-/// The largest gap that is searched for sound from its end.
-const MAX_TAIL_SEARCH: u64 = 256 << 10;
+/// How much of the end of a gap is searched for sound.
+const TAIL_SEARCH: u64 = 256 << 10;
 /// The start of a frame that is needed to recognise it.
 const HEADER: u64 = 64;
 /// How often progress is reported.
 const REPORT_EVERY: u64 = 8 << 20;
+/// The last frames of a recording that was cut off may wait for frames that
+/// were never written.
+const WAITING: usize = 16;
+/// How many frames apart in storage two frames may be that are shown one after
+/// the other, beside the frames that are missing between them.
+const BESIDE: usize = 4;
+/// How far sound may be ahead or behind beyond what the reference shows, in
+/// microseconds, before it counts as a doubt.
+const SLACK: i64 = 60_000;
 
 /// Samples of one track that follow each other without a gap.
 #[derive(Debug, Clone, Copy)]
@@ -39,11 +49,22 @@ pub(crate) struct Walked {
     pub(crate) audio_sizes: Vec<u32>,
     /// Places where bytes between frames could not be explained.
     pub(crate) skips: u64,
+    /// How many video samples were found before each of them.
+    pub(crate) skipped_at: Vec<usize>,
+    /// Bytes between frames that are in no track of the repaired file.
     pub(crate) skipped_bytes: u64,
+    /// How many of them lie in damaged places that are not very large.
+    pub(crate) damaged_bytes: u64,
+    /// Places that may be damaged or may hold data of other tracks.
+    pub(crate) unsure: u64,
+    /// Sound and picture do not advance together as in the reference.
+    pub(crate) drifts: bool,
+    /// Where each sample was found, when that is asked for. Uncompressed
+    /// sound is joined.
+    pub(crate) video_places: Vec<(u64, u64)>,
+    pub(crate) audio_places: Vec<(u64, u64)>,
     /// The last frame runs past the end of the file.
     pub(crate) cut: bool,
-    /// Where the last thing found ends.
-    pub(crate) end: u64,
     /// The recording holds parameter sets equal to the reference's.
     pub(crate) confirmed: bool,
     /// Pictures cut into slices differently from the reference's.
@@ -52,78 +73,152 @@ pub(crate) struct Walked {
     pub(crate) jumps: usize,
     /// The work or sample limit ended the search.
     pub(crate) limited: bool,
+    /// Uncompressed sound at the end was taken because of its place alone.
+    pub(crate) last_sound: bool,
 }
 
-struct Walker<'r, 's, 'd> {
+struct Walker<'r, 's, 'd, 'p> {
+    reference: &'r Reference,
     video: Video,
     audio: Option<&'r Audio>,
     /// Whether data that cannot be recognised lies between the frames.
     others: bool,
-    usual_gap: u64,
-    slicing: Option<&'r [u32]>,
+    record: bool,
     max_gap: u64,
     reader: &'s mut Reader<'d>,
+    progress: &'p mut dyn FnMut(Progress) -> ControlFlow<()>,
+    told: Option<u64>,
     out: Walked,
     last_number: Option<u32>,
     /// The display order of the last reference picture, and how often the
     /// order started again.
     last_order: i64,
     epoch: u32,
+    /// Damage was skipped since the last video frame.
+    skipped: bool,
+    /// Samples of sound since the last video frame, and in all.
+    sound: u64,
+    all_sound: u64,
 }
 
-/// Follows the media in `ranges`.
+/// Follows the media in `ranges`. With `record`, the place of every sample
+/// is kept.
 pub(crate) fn walk(
     reference: &Reference,
     reader: &mut Reader<'_>,
     ranges: &[(u64, u64)],
     max_samples: usize,
+    record: bool,
     progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<(Walked, Video), Error> {
     let mut walker = Walker {
+        reference,
         video: reference.video.clone(),
         audio: reference.audio.as_ref().and_then(|a| a.as_ref().ok()),
         others: reference.others || matches!(reference.audio, Some(Err(_))),
-        usual_gap: reference.max_gap,
-        slicing: reference.slicing.as_deref(),
+        record,
         max_gap: reference
-            .max_gap
+            .layout
+            .longest
             .saturating_mul(4)
             .max(reference.video.max_sample)
             .max(MIN_SEARCH),
         reader,
+        progress,
+        told: None,
         out: Walked::default(),
         last_number: None,
         last_order: 0,
         epoch: 0,
+        skipped: false,
+        sound: 0,
+        all_sound: 0,
     };
     for &(start, end) in ranges {
-        walker.range(start, end, max_samples, progress)?;
+        walker.range(start, end, max_samples)?;
     }
+    // The last stretch of sound or video may have no counterpart yet.
+    walker.compare_clocks(1_000_000);
     Ok((walker.out, walker.video))
 }
 
-impl<'r> Walker<'r, '_, '_> {
-    fn range(
-        &mut self,
-        start: u64,
-        end: u64,
-        max_samples: usize,
-        progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
-    ) -> Result<(), Error> {
+/// The nearest number to `last` with these low bits (H.264 8.2.1.1, H.265
+/// 8.3.1).
+fn nearest(last: i64, value: u32, bits: u32) -> i64 {
+    let range = 1i64.checked_shl(bits).unwrap_or(1);
+    let half = range >> 1;
+    let step = i64::from(value)
+        .saturating_sub(last)
+        .saturating_add(half)
+        .rem_euclid(range)
+        .saturating_sub(half);
+    last.saturating_add(step)
+}
+
+/// The steps between frames shown one after the other, and the places of both
+/// in storage. Leaves out where frames may still be waiting for others at the
+/// end.
+fn steps(order: &[(u32, i64)]) -> Vec<(i64, usize, usize)> {
+    let open = order.get(order.len().saturating_sub(WAITING)..);
+    let open = open.and_then(|last| last.iter().min()).copied();
+    let mut sorted: Vec<_> = order.iter().copied().zip(0usize..).collect();
+    sorted.sort_unstable();
+    let pairs = sorted.windows(2).filter_map(|pair| match pair {
+        [(a, i), (b, j)] if a.0 == b.0 && Some(*b) <= open => {
+            Some((b.1.saturating_sub(a.1), *i, *j))
+        }
+        _ => None,
+    });
+    pairs.collect()
+}
+
+/// By how much the display order rises from one shown frame to the next,
+/// when it is the same everywhere.
+pub(crate) fn even_step(order: &[(u32, i64)]) -> Option<i64> {
+    let steps = steps(order);
+    let step = steps.first()?.0;
+    (step > 0 && steps.iter().all(|other| other.0 == step)).then_some(step)
+}
+
+/// In how many places the display order leaves frames out or repeats them,
+/// when it should rise by `step`. Those next to one of `skips`, which are
+/// sorted, are known already.
+pub(crate) fn holes(order: &[(u32, i64)], step: i64, skips: &[usize]) -> u64 {
+    let steps = steps(order);
+    let holes = steps.iter().filter(|&&(rise, i, j)| {
+        let from = i.min(j).saturating_sub(BESIDE);
+        let next = skips.partition_point(|&skip| skip < from);
+        let known = skips.get(next);
+        rise != step && known.is_none_or(|&skip| skip > i.max(j).saturating_add(BESIDE))
+    });
+    to_u64(holes.count())
+}
+
+impl<'r> Walker<'r, '_, '_, '_> {
+    /// Reports that everything before `pos` is done.
+    fn tell(&mut self, pos: u64, end: u64) -> Result<(), Error> {
+        if self
+            .told
+            .is_some_and(|told| pos.saturating_sub(told) < REPORT_EVERY)
+        {
+            return Ok(());
+        }
+        self.told = Some(pos);
+        let report = Progress {
+            stage: Stage::Reading,
+            done: pos,
+            total: end,
+        };
+        if (self.progress)(report).is_break() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn range(&mut self, start: u64, end: u64, max_samples: usize) -> Result<(), Error> {
         let mut pos = start;
-        let mut told = start;
         while pos < end {
-            if pos.saturating_sub(told) >= REPORT_EVERY || told == start {
-                told = pos.max(start.saturating_add(1));
-                let report = Progress {
-                    stage: Stage::Reading,
-                    done: pos,
-                    total: end,
-                };
-                if progress(report).is_break() {
-                    return Err(Error::Cancelled);
-                }
-            }
+            self.tell(pos, end)?;
             let samples = self.out.video_sizes.len().max(self.out.audio_sizes.len());
             if samples >= max_samples || self.reader.spent() {
                 self.out.limited = true;
@@ -139,38 +234,68 @@ impl<'r> Walker<'r, '_, '_> {
                 Found::Cut => cut = true,
                 Found::Nothing => {}
             }
-            if let Some(next) = self.aac_run(pos, end).or_else(|| self.pcm_run(pos, end)) {
+            let known = self.known_gap(pos, end).or_else(|| self.aac_run(pos, end));
+            if let Some(next) = known {
                 pos = next;
                 continue;
             }
-            match self.search(pos, end) {
-                Some(next) => {
-                    self.gap(pos, next);
-                    pos = next;
-                }
-                None => {
-                    self.out.cut = cut;
-                    if !cut && !self.out.runs.is_empty() {
-                        self.pcm_tail(pos, end);
-                        if let Some(start) = self.aac_before(pos, end) {
-                            let skipped = start.saturating_sub(pos);
-                            self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
-                        }
-                    }
-                    break;
-                }
+            if let Some(next) = self.search(pos, end)? {
+                self.gap(pos, next);
+                pos = next;
+                continue;
             }
+            self.out.limited |= self.reader.spent();
+            self.out.cut = cut;
+            if !cut {
+                self.pcm_tail(pos, end);
+            }
+            if !cut
+                && !self.out.runs.is_empty()
+                && let Some(start) = self.aac_before(pos, end)
+            {
+                let skipped = start.saturating_sub(pos);
+                self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
+            }
+            break;
         }
         Ok(())
     }
 
+    /// Notes when the sound found so far is ahead of the video, or behind
+    /// it, further than in the reference.
+    fn compare_clocks(&mut self, extra: i64) {
+        let (least, most) = self.reference.layout.lead;
+        if self.audio.is_none() || !self.reference.steady || least > most {
+            return;
+        }
+        let frames = to_u64(self.out.video_sizes.len());
+        let clock = &self.reference.clock;
+        // The two clocks of a camera may differ by a little.
+        let elapsed = clock.video(frames).checked_div(2000).unwrap_or(0);
+        let slack = SLACK.saturating_add(extra).saturating_add(elapsed);
+        let lead = clock.lead(frames, self.all_sound);
+        self.out.drifts |= lead < least.saturating_sub(slack) || lead > most.saturating_add(slack);
+    }
+
     fn push_video(&mut self, offset: u64, sample: &Sample) {
+        if self.sound > 0 {
+            self.compare_clocks(0);
+            if self.aac().is_some() && !self.reference.layout.usual_sound(self.sound) {
+                // Damage can make frames of sound run together.
+                self.out.unsure = self.out.unsure.saturating_add(1);
+            }
+        }
+        self.sound = 0;
+        if self.record {
+            self.out.video_places.push((offset, sample.size));
+        }
         self.video.accept(sample);
         let picture = &sample.picture;
         if !picture.follows(&mut self.last_number) {
             self.out.jumps = self.out.jumps.saturating_add(1);
         }
-        if self.slicing.is_some_and(|usual| usual != sample.addresses) {
+        let slicing = self.reference.slicing.as_ref();
+        if slicing.is_some_and(|usual| *usual != sample.addresses) {
             self.out.sliced_otherwise = self.out.sliced_otherwise.saturating_add(1);
         }
         self.out.confirmed |= sample.confirms;
@@ -180,19 +305,21 @@ impl<'r> Walker<'r, '_, '_> {
         let number = i64::try_from(self.out.video_sizes.len()).unwrap_or(i64::MAX);
         let order = match picture.order {
             Order::Low { value, bits } => {
-                // The nearest number with these low bits to the last
-                // reference picture (H.264 8.2.1.1, H.265 8.3.1).
-                let range = 1i64.checked_shl(bits).unwrap_or(1);
-                let half = range >> 1;
-                let step = i64::from(value)
-                    .saturating_sub(self.last_order)
-                    .saturating_add(half)
-                    .rem_euclid(range)
-                    .saturating_sub(half);
-                self.last_order.saturating_add(step)
+                let near = nearest(self.last_order, value, bits);
+                // After damage the number may have gone round. Frames that
+                // seem to belong far back start a new count.
+                let step = self.reference.step.unwrap_or(2);
+                let back = step.saturating_mul(i64::try_from(WAITING).unwrap_or(0));
+                if self.skipped && near < self.last_order.saturating_sub(back) {
+                    self.restart();
+                    nearest(0, value, bits)
+                } else {
+                    near
+                }
             }
             Order::AsStored | Order::Unknown => number,
         };
+        self.skipped = false;
         self.out.order.push((self.epoch, order));
         if picture.reference {
             self.last_order = order;
@@ -217,7 +344,10 @@ impl<'r> Walker<'r, '_, '_> {
     }
 
     fn push_run(&mut self, audio: bool, offset: u64, samples: u32, bytes: u64) {
-        self.out.end = offset.saturating_add(bytes);
+        if audio {
+            self.sound = self.sound.saturating_add(u64::from(samples));
+            self.all_sound = self.all_sound.saturating_add(u64::from(samples));
+        }
         if let Some(last) = self.out.runs.last_mut()
             && last.audio == audio
             && last.offset.saturating_add(last.bytes) == offset
@@ -235,12 +365,16 @@ impl<'r> Walker<'r, '_, '_> {
         });
     }
 
-    fn aac(&self) -> Option<(&'r Audio, &'r Aac)> {
-        let audio = self.audio?;
-        match &audio.sound {
-            Sound::Aac { aac, .. } => Some((audio, aac)),
+    fn aac(&self) -> Option<&'r Aac> {
+        match &self.audio?.sound {
+            Sound::Aac { aac, .. } => Some(aac),
             Sound::Pcm { .. } => None,
         }
+    }
+
+    fn pcm(&self) -> bool {
+        self.audio
+            .is_some_and(|audio| matches!(audio.sound, Sound::Pcm { .. }))
     }
 
     /// The size of the AAC frame at `pos`.
@@ -250,23 +384,106 @@ impl<'r> Walker<'r, '_, '_> {
             return None;
         };
         let left = usize::try_from(end.saturating_sub(pos)).unwrap_or(usize::MAX);
-        let frame = aac.frame(self.reader.peek(pos, aac.max_len().min(left)));
-        let len = frame.as_ref().map_or(8, |frame| to_u64(frame.len));
-        self.reader.spend(len);
+        let (frame, read) = aac.frame(self.reader.peek(pos, aac.max_len().min(left)));
+        self.reader.spend(to_u64(read).max(1));
         let frame = frame.filter(|frame| shapes.contains(&frame.shape))?;
         u32::try_from(frame.len).ok()
     }
 
     /// Whether a stretch of `count` AAC frames is one the camera writes.
     fn usual(&self, count: usize) -> bool {
-        self.aac()
-            .is_some_and(|(audio, _)| audio.runs.iter().any(|run| run.0 == to_u64(count)))
+        self.reference.layout.rank(to_u64(count)).is_some()
+    }
+
+    /// Recognises a gap that has the same parts as one in the reference and
+    /// ends where video starts or the data ends, and returns its end.
+    fn known_gap(&mut self, pos: u64, end: u64) -> Option<u64> {
+        if self.sound > 0 || !(self.others || self.pcm()) {
+            return None;
+        }
+        let gaps = &self.reference.layout.gaps;
+        for cut in [false, true] {
+            for gap in gaps {
+                let Some((next, frames)) = self.measure(gap, pos, end) else {
+                    continue;
+                };
+                let fits = match self.video.sample_at(self.reader, next, end) {
+                    Found::Sample(_) => !cut,
+                    Found::Cut => cut,
+                    Found::Nothing => cut && next == end,
+                };
+                if fits {
+                    self.take(gap, pos, &frames);
+                    return Some(next);
+                }
+            }
+        }
+        None
+    }
+
+    /// Where a gap like `gap` that starts at `pos` ends, and the sizes of
+    /// the AAC frames in it.
+    fn measure(&mut self, gap: &[Piece], pos: u64, end: u64) -> Option<(u64, Vec<u32>)> {
+        // Louder than anything in a short reference is still possible.
+        let largest = self
+            .audio
+            .map_or(0, |audio| audio.largest.saturating_mul(2));
+        let compressed = self.aac().is_some();
+        let mut at = pos;
+        let mut frames = Vec::new();
+        for piece in gap {
+            match *piece {
+                Piece::Sound { samples, .. } if compressed => {
+                    for _ in 0..samples {
+                        let size = self.aac_frame(at, end).filter(|&size| size <= largest)?;
+                        frames.push(size);
+                        at = at.checked_add(u64::from(size))?;
+                    }
+                }
+                Piece::Sound { bytes, .. } | Piece::Other(bytes) => at = at.checked_add(bytes)?,
+            }
+            if at > end {
+                return None;
+            }
+        }
+        Some((at, frames))
+    }
+
+    /// Takes the sound out of a gap that was measured.
+    fn take(&mut self, gap: &[Piece], pos: u64, frames: &[u32]) {
+        let mut at = pos;
+        let mut left = frames;
+        for piece in gap {
+            match *piece {
+                Piece::Other(bytes) => {
+                    self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(bytes);
+                    at = at.saturating_add(bytes);
+                }
+                Piece::Sound { samples, .. } if self.aac().is_some() => {
+                    let count = usize::try_from(samples).unwrap_or(usize::MAX);
+                    let (now, later) = left.split_at_checked(count).unwrap_or((left, &[]));
+                    self.push_aac(at, now);
+                    at = now
+                        .iter()
+                        .fold(at, |at, &size| at.saturating_add(u64::from(size)));
+                    left = later;
+                }
+                Piece::Sound { samples, bytes } => {
+                    let samples = u32::try_from(samples).unwrap_or(u32::MAX);
+                    if self.record {
+                        self.out.audio_places.push((at, bytes));
+                    }
+                    self.push_run(true, at, samples, bytes);
+                    at = at.saturating_add(bytes);
+                }
+            }
+        }
     }
 
     /// Takes the AAC frames from `pos` on, up to the next video frame, and
     /// returns where they end.
     fn aac_run(&mut self, start: u64, end: u64) -> Option<u64> {
-        let max = to_u64(self.aac()?.1.max_len());
+        let max = to_u64(self.aac()?.max_len());
         let mut pos = start;
         let mut sizes = Vec::new();
         let ended = loop {
@@ -298,85 +515,84 @@ impl<'r> Walker<'r, '_, '_> {
 
     fn push_aac(&mut self, offset: u64, sizes: &[u32]) {
         self.out.audio_sizes.extend_from_slice(sizes);
-        let bytes = sizes
-            .iter()
-            .fold(0u64, |sum, &size| sum.saturating_add(u64::from(size)));
-        let count = u32::try_from(sizes.len()).unwrap_or(u32::MAX);
-        self.push_run(true, offset, count, bytes);
-    }
-
-    fn pcm(&self) -> Option<(&Audio, u32)> {
-        let audio = self.audio?;
-        match &audio.sound {
-            Sound::Pcm { frame } => Some((audio, *frame)),
-            Sound::Aac { .. } => None,
+        let mut at = offset;
+        for &size in sizes {
+            if self.record {
+                self.out.audio_places.push((at, u64::from(size)));
+            }
+            at = at.saturating_add(u64::from(size));
         }
+        // Louder than anything in a short reference is still possible.
+        let largest = self
+            .audio
+            .map_or(0, |audio| audio.largest.saturating_mul(2));
+        if sizes.iter().any(|&size| size > largest) {
+            self.out.unsure = self.out.unsure.saturating_add(1);
+        }
+        let count = u32::try_from(sizes.len()).unwrap_or(u32::MAX);
+        self.push_run(true, offset, count, at.saturating_sub(offset));
     }
 
-    /// Takes uncompressed sound at `pos` when a video frame follows after a
-    /// stretch as long as the camera writes them, and returns its end.
-    fn pcm_run(&mut self, pos: u64, end: u64) -> Option<u64> {
-        let sizes: Vec<u64> = self.pcm()?.0.runs.iter().map(|run| run.1).collect();
-        let next = sizes
-            .into_iter()
-            .filter_map(|size| pos.checked_add(size))
-            .find(|&next| {
-                next < end
-                    && !matches!(self.video.sample_at(self.reader, next, end), Found::Nothing)
-            })?;
-        self.push_pcm(pos, next).then_some(next)
-    }
-
-    /// Takes `from..to` as uncompressed sound when it holds whole frames.
-    fn push_pcm(&mut self, from: u64, to: u64) -> bool {
-        let bytes = to.saturating_sub(from);
-        let Some((_, frame)) = self.pcm() else {
-            return false;
-        };
-        let samples = bytes
-            .checked_div(u64::from(frame))
-            .and_then(|samples| u32::try_from(samples).ok())
-            .filter(|&n| n > 0 && u64::from(n).checked_mul(u64::from(frame)) == Some(bytes));
-        let Some(samples) = samples else {
-            return false;
-        };
-        self.push_run(true, from, samples, bytes);
-        true
-    }
-
-    /// Uncompressed sound at the very end, where no video follows: only
-    /// right after video, and only when nothing else could be there.
+    /// Takes uncompressed sound at the very end, where no video follows:
+    /// only right after video, and only when nothing else could be there.
     fn pcm_tail(&mut self, pos: u64, end: u64) {
-        let Some((audio, frame)) = self.pcm() else {
+        let Some(Sound::Pcm { frame }) = self.audio.map(|audio| &audio.sound) else {
             return;
         };
-        let longest = audio.runs.iter().map(|run| run.1).max().unwrap_or(0);
+        let longest = self.reference.layout.longest_sound;
         let mut left = end.saturating_sub(pos);
         if left > longest && left <= longest.saturating_add(HEADER) {
             // The rest is a frame too short to be recognised.
             left = longest;
         }
-        let extra = left.checked_rem(u64::from(frame)).unwrap_or(0);
-        let left = left.saturating_sub(extra);
+        let frame = u64::from(*frame);
+        let samples = left.checked_div(frame).unwrap_or(0);
         let after_video = self.out.runs.last().is_some_and(|run| !run.audio);
-        if !self.others && left <= longest && pos == self.out.end && after_video {
-            self.push_pcm(pos, pos.saturating_add(left));
+        if self.others || left > longest || self.sound > 0 || !after_video || samples == 0 {
+            return;
+        }
+        if let Ok(count) = u32::try_from(samples) {
+            self.push_run(true, pos, count, samples.saturating_mul(frame));
+            self.out.last_sound = true;
         }
     }
 
     /// The next video frame after `pos`.
-    fn search(&mut self, pos: u64, end: u64) -> Option<u64> {
-        let to = pos.saturating_add(self.max_gap).min(end);
+    fn search(&mut self, pos: u64, end: u64) -> Result<Option<u64>, Error> {
+        let near = pos.saturating_add(self.max_gap);
         let mut at = pos.saturating_add(1);
-        while at < to && !self.reader.spent() {
-            if let Found::Sample(sample) = self.video.sample_at(self.reader, at, end)
-                && self.plausible_after(at.saturating_add(sample.size), end)
-            {
-                return Some(at);
+        while at < end && !self.reader.spent() {
+            self.tell(at, end)?;
+            // The length of a unit is never zero, so in a row of zeros only
+            // the last three can belong to one.
+            let zeros = self.reader.window(at);
+            let zeros = zeros.iter().take_while(|&&byte| byte == 0).count();
+            at = at.saturating_add(to_u64(zeros.saturating_sub(3)));
+            if let Found::Sample(sample) = self.video.sample_at(self.reader, at, end) {
+                let next = at.saturating_add(sample.size);
+                // After a long way, chance finds are likely, and so are
+                // single frames of older recordings.
+                if (at < near && self.plausible_after(next, end)) || self.followed(next, end) {
+                    return Ok(Some(at));
+                }
             }
             at = at.saturating_add(1);
         }
-        None
+        Ok(None)
+    }
+
+    /// Whether another frame follows at `pos`, right away or after a gap as
+    /// the reference has them.
+    fn followed(&mut self, pos: u64, end: u64) -> bool {
+        let gaps = &self.reference.layout.gaps;
+        std::iter::once(&Vec::new()).chain(gaps).any(|gap| {
+            self.measure(gap, pos, end).is_some_and(|(next, _)| {
+                matches!(
+                    self.video.sample_at(self.reader, next, end),
+                    Found::Sample(_)
+                )
+            })
+        })
     }
 
     /// Whether what is at `pos`, after a frame found by searching, speaks
@@ -385,7 +601,7 @@ impl<'r> Walker<'r, '_, '_> {
         // Data that cannot be recognised may follow any frame.
         pos >= end
             || self.others
-            || self.pcm().is_some()
+            || self.pcm()
             || (self.audio.is_none() && self.reader.peek(pos, 8).iter().all(|&b| b == 0))
             || !matches!(self.video.sample_at(self.reader, pos, end), Found::Nothing)
             || self.aac_frame(pos, end).is_some()
@@ -393,31 +609,30 @@ impl<'r> Walker<'r, '_, '_> {
 
     /// Accounts for `from..to`, which lies between frames and holds no video.
     fn gap(&mut self, from: u64, to: u64) {
-        let len = to.saturating_sub(from);
-        if let Some((audio, _)) = self.pcm() {
-            let longest = audio.runs.iter().map(|run| run.1).max().unwrap_or(0);
-            if !self.others && len <= longest.saturating_mul(2) && self.push_pcm(from, to) {
-                return;
-            }
-        }
         let start = self.aac_before(from, to).unwrap_or(to);
         let skipped = start.saturating_sub(from);
-        // Tracks other than video and sound are expected to be in between.
         self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
-        if !self.others || len > self.usual_gap {
-            self.out.skips = self.out.skips.saturating_add(1);
-            self.restart();
-            self.last_number = None;
+        // Only what the reference also has between its frames is no damage.
+        match self.reference.layout.fit(self.sound, skipped) {
+            Fit::Known => {}
+            Fit::Possible => self.out.unsure = self.out.unsure.saturating_add(1),
+            Fit::Unknown => {
+                self.out.skips = self.out.skips.saturating_add(1);
+                if skipped <= self.max_gap {
+                    self.out.damaged_bytes = self.out.damaged_bytes.saturating_add(skipped);
+                }
+                self.out.skipped_at.push(self.out.video_sizes.len());
+                self.skipped = true;
+                self.last_number = None;
+            }
         }
     }
 
     /// Takes sound that ends exactly at `to` and starts somewhere after
     /// `from`, and returns where it starts.
     fn aac_before(&mut self, from: u64, to: u64) -> Option<u64> {
-        let (audio, _) = self.aac()?;
-        if to.saturating_sub(from) > MAX_TAIL_SEARCH {
-            return None;
-        }
+        self.aac()?;
+        let from = from.max(to.saturating_sub(TAIL_SEARCH));
         // A wrong start can fall into step with the real frames. Of the
         // starts that work, the one that gives the most usual number of
         // frames is right, and the last of those, because a wrong start
@@ -430,9 +645,7 @@ impl<'r> Walker<'r, '_, '_> {
             let Some(sizes) = self.aac_chain(at, to) else {
                 continue;
             };
-            let count = to_u64(sizes.len());
-            let place = audio.runs.iter().position(|run| run.0 == count);
-            if let Some(place) = place
+            if let Some(place) = self.reference.layout.rank(to_u64(sizes.len()))
                 && best.as_ref().is_none_or(|best| place <= best.0)
             {
                 best = Some((place, at, sizes));
@@ -454,5 +667,32 @@ impl<'r> Walker<'r, '_, '_> {
             pos = pos.saturating_add(u64::from(size));
         }
         Some(sizes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_that_wait_for_others_are_no_holes() {
+        // I, then P and B in turn: 0, 2, 1, 4, 3 ... in steps of 2, cut off
+        // at every place.
+        let order: Vec<(u32, i64)> = (0..90i64)
+            .map(|n| if n == 0 { 0 } else { n + n % 2 - (n + 1) % 2 })
+            .map(|shown| (0, shown * 2))
+            .collect();
+        for len in 40..order.len() {
+            assert_eq!(even_step(&order[..len]), Some(2), "{len}");
+            assert_eq!(holes(&order[..len], 2, &[]), 0, "{len}");
+        }
+        let mut lost = order.clone();
+        lost.remove(30);
+        assert_eq!(holes(&lost, 2, &[]), 1);
+        assert_eq!(holes(&lost, 2, &[30]), 0);
+        assert_eq!(holes(&lost, 2, &[10, 50]), 1);
+        let mut twice = order.clone();
+        twice.insert(30, order[30]);
+        assert_eq!(holes(&twice, 2, &[]), 1);
     }
 }

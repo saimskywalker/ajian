@@ -30,6 +30,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A reader that may handle each byte of `source` a bounded number of
+    /// times.
+    pub(crate) fn bounded(source: &'a dyn ReadAt) -> Self {
+        let budget = source.size().saturating_mul(32).saturating_add(4 << 20);
+        Self::new(source, budget)
+    }
+
     pub(crate) fn size(&self) -> u64 {
         self.size
     }

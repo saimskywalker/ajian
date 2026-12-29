@@ -1,18 +1,24 @@
 //! What a healthy recording from the same camera tells about a broken one.
 
+use std::ops::ControlFlow;
+
+use ajian_io::ReadAt;
+
 use crate::Error;
 use crate::aac::Aac;
 use crate::boxes::{Bx, be16, be32, find, leading};
-use crate::index::{Movie, Track, pcm_frame};
+use crate::index::{Movie, Track, common_time, pcm_frame};
+use crate::layout::{Clock, Layout};
 use crate::nal::{Sample, Video};
 use crate::reader::Reader;
+use crate::walk::{Walked, even_step, walk};
 
 /// How many samples of each track are studied.
 const STUDY: usize = 1000;
-/// How many chunks of each track are studied.
-const STUDY_CHUNKS: usize = 4096;
-/// How many different sizes of a stretch of sound are remembered.
-const MAX_RUNS: usize = 64;
+/// About how many bytes of the reference are searched as if it had no index.
+const TRIAL: u64 = 64 << 20;
+/// How many samples of each track the trial compares.
+const TRIAL_SAMPLES: usize = 1 << 17;
 
 /// How the sound can be found.
 pub(crate) enum Sound {
@@ -21,8 +27,8 @@ pub(crate) enum Sound {
         aac: Aac,
         shapes: Vec<Vec<(u32, u32)>>,
     },
-    /// By the space between video frames, which must fit whole sample
-    /// frames of this many bytes.
+    /// By the space between video frames, which must be as long as in the
+    /// reference. One moment of sound has this many bytes.
     Pcm { frame: u32 },
 }
 
@@ -30,8 +36,6 @@ pub(crate) enum Sound {
 pub(crate) struct Audio {
     pub(crate) track: usize,
     pub(crate) sound: Sound,
-    /// How many samples, and how many bytes, lie between two video chunks.
-    pub(crate) runs: Vec<(u64, u64)>,
     /// The largest AAC frame to expect.
     pub(crate) largest: u32,
 }
@@ -45,8 +49,15 @@ pub(crate) struct Reference {
     pub(crate) audio: Option<Result<Audio, &'static str>>,
     /// Whether there are tracks besides one video and one sound track.
     pub(crate) others: bool,
-    /// The most bytes between two stretches of video.
-    pub(crate) max_gap: u64,
+    /// What lies between the frames.
+    pub(crate) layout: Layout,
+    pub(crate) clock: Clock,
+    /// Whether searching the reference itself found just what its index
+    /// says.
+    pub(crate) proved: bool,
+    /// By how much the display order rises from one frame to the next shown,
+    /// when it is always the same.
+    pub(crate) step: Option<i64>,
     /// How long most frames last.
     pub(crate) frame_time: u32,
     /// How long all frames last, and how many there are.
@@ -65,7 +76,11 @@ fn bad(reason: &str) -> Error {
 }
 
 impl Reference {
-    pub(crate) fn learn(movie: Movie, reader: &mut Reader<'_>) -> Result<Self, Error> {
+    pub(crate) fn learn(
+        movie: Movie,
+        source: &dyn ReadAt,
+        reader: &mut Reader<'_>,
+    ) -> Result<Self, Error> {
         let mut videos = Vec::new();
         let mut sounds = Vec::new();
         let mut other_video = None;
@@ -104,21 +119,28 @@ impl Reference {
         if samples.is_empty() || !most(samples.len(), known.len(), 95) {
             return Err(bad("its own video frames do not have the expected form"));
         }
-        let (runs, max_gap) = layout(&movie, video_track, sounds.first().copied());
         let audio = sounds.first().and_then(|&number| {
             let track = movie.tracks.get(number)?;
             let sound = if sounds.len() > 1 {
                 Err("the camera records several sound tracks")
+            } else if !track.one_description() {
+                Err("the settings of the sound change within the reference")
             } else {
                 sound(track, reader)
             };
             Some(sound.map(|sound| Audio {
                 track: number,
                 sound,
-                runs,
                 largest: largest(track),
             }))
         });
+        if !movie
+            .tracks
+            .get(video_track)
+            .is_some_and(Track::one_description)
+        {
+            return Err(bad("the settings of its video change within the file"));
+        }
 
         let track = movie.tracks.get(video_track);
         let times = track.map(|track| track.table.times.as_slice());
@@ -126,20 +148,129 @@ impl Reference {
         let slicing = samples.first().map(|first| first.addresses.clone());
         let slicing = slicing.filter(|slicing| samples.iter().all(|s| &s.addresses == slicing));
         let total = track.map_or(0, |track| track.table.duration());
-        Ok(Self {
+        let mut reference = Self {
+            layout: Layout::default(),
+            clock: Clock::new(&movie, video_track, None),
+            proved: true,
+            step: None,
             video_track,
             video,
             audio,
             others,
-            max_gap,
             frame_time,
             total_time: (total, count),
             steady: usual.saturating_mul(100) >= count.saturating_mul(98),
             slicing,
             numbered: jumps(&samples).saturating_mul(20) <= samples.len(),
             movie,
-        })
+        };
+        reference.prove(source)?;
+        Ok(reference)
     }
+
+    /// The sound track, when its samples can be found.
+    fn sound_track(&self) -> Option<usize> {
+        let audio = self.audio.as_ref()?.as_ref().ok()?;
+        Some(audio.track)
+    }
+
+    fn study(&mut self) {
+        let sound = self.sound_track();
+        self.layout = Layout::learn(&self.movie, self.video_track, sound, TRIAL);
+        self.clock = Clock::new(&self.movie, self.video_track, sound);
+    }
+
+    /// Searches the first part of the reference as if it had no index, and
+    /// compares what is found with what the index says. What does not work
+    /// here is not used, and what works only nearly is remembered as a doubt.
+    fn prove(&mut self, source: &dyn ReadAt) -> Result<(), Error> {
+        self.study();
+        let mut walked = self.trial(source)?;
+        if let Some(Ok(audio)) = &self.audio {
+            let part = |track: usize| self.truth(track);
+            let truth = part(audio.track);
+            let found = &walked.audio_places;
+            let right = common(found, &truth);
+            if *found != truth {
+                self.proved = false;
+                if !most(right, truth.len(), 98) || !most(right, found.len(), 98) {
+                    self.audio = Some(Err(
+                        "in the reference itself it cannot be told from other data",
+                    ));
+                    self.study();
+                    walked = self.trial(source)?;
+                }
+            }
+        }
+        let truth = self.truth(self.video_track);
+        let right = common(&walked.video_places, &truth);
+        if !most(right, truth.len(), 95) || !most(right, walked.video_places.len(), 95) {
+            return Err(bad("its own video cannot be found again without its index"));
+        }
+        self.proved &= walked.video_places == truth
+            && walked.skips == 0
+            && walked.unsure == 0
+            && !walked.limited;
+        self.numbered &= walked.jumps == 0;
+        self.step = even_step(&walked.order);
+        Ok(())
+    }
+
+    fn trial(&self, source: &dyn ReadAt) -> Result<Walked, Error> {
+        let mut reader = Reader::bounded(source);
+        let walked = walk(
+            self,
+            &mut reader,
+            &[self.layout.studied],
+            TRIAL_SAMPLES,
+            true,
+            &mut |_| ControlFlow::Continue(()),
+        );
+        match reader.error.take() {
+            Some(error) => Err(Error::Read(error)),
+            None => Ok(walked?.0),
+        }
+    }
+
+    /// The samples of `track` in the part that is tried, or the chunks of
+    /// uncompressed sound.
+    fn truth(&self, track: usize) -> Vec<(u64, u64)> {
+        let Some(track) = self.movie.tracks.get(track) else {
+            return Vec::new();
+        };
+        let pcm = track.entry().as_ref().and_then(pcm_frame).is_some();
+        let mut places = if pcm {
+            let chunks = track.table.chunks.iter().take(TRIAL_SAMPLES);
+            chunks.map(|chunk| (chunk.offset, chunk.bytes)).collect()
+        } else {
+            track.table.samples(TRIAL_SAMPLES)
+        };
+        let (start, end) = self.layout.studied;
+        places.retain(|&(at, len)| at >= start && at.saturating_add(len) <= end);
+        places.sort_unstable();
+        if pcm {
+            join(&mut places);
+        }
+        places
+    }
+}
+
+/// Joins places that touch.
+fn join(places: &mut Vec<(u64, u64)>) {
+    places.dedup_by(|next, last| {
+        let touch = last.0.saturating_add(last.1) == next.0;
+        if touch {
+            last.1 = last.1.saturating_add(next.1);
+        }
+        touch
+    });
+}
+
+/// How many entries of the sorted list `a` are in the sorted list `b`.
+fn common(a: &[(u64, u64)], b: &[(u64, u64)]) -> usize {
+    a.iter()
+        .filter(|place| b.binary_search(place).is_ok())
+        .count()
 }
 
 /// Whether `part` is at least `percent` of `all`.
@@ -154,73 +285,6 @@ fn jumps(samples: &[Sample]) -> usize {
         .iter()
         .filter(|sample| !sample.picture.follows(&mut last))
         .count()
-}
-
-/// The most common duration, how many samples have it, and how many samples
-/// there are.
-pub(crate) fn common_time(times: &[(u32, u32)]) -> (u32, u64, u64) {
-    let mut sorted: Vec<(u32, u64)> = times.iter().map(|&(n, t)| (t, u64::from(n))).collect();
-    sorted.sort_unstable();
-    let mut best = (0, 0);
-    let mut total = 0u64;
-    for group in sorted.chunk_by(|a, b| a.0 == b.0) {
-        let count = group
-            .iter()
-            .fold(0u64, |sum, entry| sum.saturating_add(entry.1));
-        total = total.saturating_add(count);
-        if let Some(first) = group.first()
-            && count > best.1
-        {
-            best = (first.0, count);
-        }
-    }
-    (best.0, best.1, total)
-}
-
-/// How sound lies between the video: the sizes its stretches have, as
-/// samples and bytes, most common first; and the most bytes between video.
-fn layout(movie: &Movie, video: usize, audio: Option<usize>) -> (Vec<(u64, u64)>, u64) {
-    let mut chunks = Vec::new();
-    let mut limit = u64::MAX;
-    for (number, track) in movie.tracks.iter().enumerate() {
-        if let Some(last) = track.table.chunks.get(STUDY_CHUNKS) {
-            limit = limit.min(last.offset);
-        }
-        for chunk in track.table.chunks.iter().take(STUDY_CHUNKS) {
-            chunks.push((chunk.offset, chunk.bytes, chunk.samples, number));
-        }
-    }
-    chunks.retain(|chunk| chunk.0 < limit);
-    chunks.sort_unstable();
-    let mut runs = Vec::new();
-    let mut max_gap = 0u64;
-    let mut video_end = None;
-    for group in chunks.chunk_by(|a, b| a.3 == b.3) {
-        let Some(&(offset, _, _, track)) = group.first() else {
-            continue;
-        };
-        let sum = |value: fn(&(u64, u64, u32, usize)) -> u64| {
-            group
-                .iter()
-                .fold(0u64, |sum, chunk| sum.saturating_add(value(chunk)))
-        };
-        if track == video {
-            if let Some(end) = video_end {
-                max_gap = max_gap.max(offset.saturating_sub(end));
-            }
-            video_end = group.last().map(|last| last.0.saturating_add(last.1));
-        } else if Some(track) == audio {
-            runs.push((sum(|chunk| u64::from(chunk.2)), sum(|chunk| chunk.1)));
-        }
-    }
-    runs.sort_unstable();
-    let mut common: Vec<(usize, (u64, u64))> = runs
-        .chunk_by(|a, b| a == b)
-        .filter_map(|group| Some((group.len(), *group.first()?)))
-        .collect();
-    common.sort_unstable_by(|a, b| b.cmp(a));
-    common.truncate(MAX_RUNS);
-    (common.into_iter().map(|(_, run)| run).collect(), max_gap)
 }
 
 /// The largest of the first samples of `track`, with a quarter to spare.
@@ -246,6 +310,7 @@ fn sound(track: &Track, reader: &mut Reader<'_>) -> Result<Sound, &'static str> 
     for (offset, size) in track.table.samples(STUDY) {
         let frame = aac
             .frame(reader.peek(offset, aac.max_len()))
+            .0
             .filter(|frame| u64::try_from(frame.len) == Ok(size))
             .ok_or("the camera writes AAC in a way that cannot be followed")?;
         if !shapes.contains(&frame.shape) {
@@ -259,7 +324,7 @@ fn sound(track: &Track, reader: &mut Reader<'_>) -> Result<Sound, &'static str> 
 }
 
 /// The `AudioSpecificConfig` in an `mp4a` sample entry.
-fn aac_config<'a>(entry: &Bx<'a>) -> Option<&'a [u8]> {
+pub(crate) fn aac_config<'a>(entry: &Bx<'a>) -> Option<&'a [u8]> {
     let fields = match be16(entry.body, 8)? {
         1 => 44,
         2 => 64,

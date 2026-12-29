@@ -100,10 +100,33 @@ pub struct Spec {
     pub slices: u32,
     /// Parameter sets before every keyframe.
     pub sets_inside: bool,
+    /// The number of the picture parameter set the frames use. Only 0 is in
+    /// the index; others come with `sets_inside`.
+    pub pps_id: u32,
+    /// Every frame ends with a unit of a high type, and every group with an
+    /// end of sequence.
+    pub trailing_units: bool,
+    /// Offsets are 64 bits long.
+    pub long_offsets: bool,
     pub frame_num_bits: u32,
     /// Bytes of a third, unknown track after every video chunk.
     pub other: usize,
+    /// How much more some chunks of that track have, up to this.
+    pub other_varies: usize,
+    /// Only every so many chunks of video have one.
+    pub other_every: usize,
+    pub other_place: Place,
+    /// Frames last 1000 or 1300 ticks in turn.
+    pub uneven: bool,
     pub seed: u64,
+}
+
+/// Where the unknown track lies between the video chunks.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    BeforeSound,
+    AfterSound,
+    Around,
 }
 
 pub const SPEC: Spec = Spec {
@@ -115,8 +138,15 @@ pub const SPEC: Spec = Spec {
     b_frames: false,
     slices: 1,
     sets_inside: false,
+    pps_id: 0,
+    trailing_units: false,
+    long_offsets: false,
     frame_num_bits: 4,
     other: 0,
+    other_varies: 0,
+    other_every: 1,
+    other_place: Place::BeforeSound,
+    uneven: false,
     seed: 1,
 };
 
@@ -140,9 +170,9 @@ fn avc_sps(spec: &Spec) -> Vec<u8> {
     nal(&[0x67], &b.bytes())
 }
 
-fn avc_pps() -> Vec<u8> {
+fn avc_pps(id: u32) -> Vec<u8> {
     let mut b = Bits::default();
-    b.ue(0)
+    b.ue(id)
         .ue(0)
         .u(1, 1)
         .u(1, 0)
@@ -182,9 +212,15 @@ fn hevc_sps(spec: &Spec) -> Vec<u8> {
     nal(&[0x42, 1], &b.bytes())
 }
 
-fn hevc_pps() -> Vec<u8> {
+fn hevc_pps(id: u32) -> Vec<u8> {
     let mut b = Bits::default();
-    b.ue(0).ue(0).u(1, 0).u(1, 0).u(3, 0).u(8, 0x55).align(true);
+    b.ue(id)
+        .ue(0)
+        .u(1, 0)
+        .u(1, 0)
+        .u(3, 0)
+        .u(8, 0x55)
+        .align(true);
     nal(&[0x44, 1], &b.bytes())
 }
 
@@ -210,7 +246,8 @@ fn frame(
             Codec::Avc => {
                 let blocks = (spec.width / 16) * (spec.height / 16);
                 b.ue(blocks / spec.slices * slice);
-                b.ue(if key { 7 } else { 5 + u32::from(b_frame) }).ue(0);
+                b.ue(if key { 7 } else { 5 + u32::from(b_frame) })
+                    .ue(spec.pps_id);
                 b.u(spec.frame_num_bits, frame_num % (1 << spec.frame_num_bits));
                 if key {
                     b.ue(0);
@@ -247,7 +284,7 @@ fn frame(
                 if key {
                     b.u(1, 0);
                 }
-                b.ue(0);
+                b.ue(spec.pps_id);
                 if slice > 0 {
                     let blocks = spec.width.div_ceil(64) * spec.height.div_ceil(64);
                     b.u((blocks - 1).ilog2() + 1, blocks / spec.slices * slice);
@@ -314,11 +351,21 @@ pub struct Made {
     pub delays: Vec<u32>,
 }
 
+/// `times` in turn for `count` samples.
+fn stts(count: usize, times: &[u32]) -> Vec<u8> {
+    if let [each] = times {
+        return words(&[0, 1, count as u32, *each]);
+    }
+    let mut list = vec![0, count as u32];
+    list.extend((0..count).flat_map(|i| [1, times[i % times.len()]]));
+    words(&list)
+}
+
 fn stbl(
     stsd: Vec<u8>,
     samples: &[(usize, usize)],
     per_chunk: usize,
-    each: u32,
+    times: &[u32],
     extra: &[u8],
 ) -> Vec<u8> {
     let fixed = samples.windows(2).all(|p| p[0].1 == p[1].1);
@@ -345,7 +392,7 @@ fn stbl(
         b"stbl",
         &[
             stsd,
-            bx(b"stts", &words(&[0, 1, samples.len() as u32, each])),
+            bx(b"stts", &stts(samples.len(), times)),
             extra.to_vec(),
             bx(b"stsc", &words(&runs)),
             bx(b"stsz", &sizes),
@@ -353,6 +400,33 @@ fn stbl(
         ]
         .concat(),
     )
+}
+
+/// The same boxes with `co64` in place of `stco`.
+fn with_long_offsets(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let word = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+        let size = word(at) as usize;
+        let body = &data[at + 8..at + size];
+        out.extend(match &data[at + 4..at + 8] {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                let kind: [u8; 4] = data[at + 4..at + 8].try_into().unwrap();
+                bx(&kind, &with_long_offsets(body))
+            }
+            b"stco" => {
+                let entries = body[8..].chunks(4).flat_map(|c| [&[0; 4][..], c].concat());
+                bx(
+                    b"co64",
+                    &[&body[..8], &entries.collect::<Vec<_>>()].concat(),
+                )
+            }
+            _ => data[at..at + size].to_vec(),
+        });
+        at += size;
+    }
+    out
 }
 
 fn trak(
@@ -404,8 +478,8 @@ pub fn make(spec: &Spec) -> Made {
     // Groups of 12 frames: I, then P and B in turn when there are B-frames.
     let mut frame_num = 0;
     let sets: Vec<Vec<u8>> = match spec.codec {
-        Codec::Avc => vec![avc_sps(spec), avc_pps()],
-        Codec::Hevc => vec![hevc_sps(spec), hevc_pps()],
+        Codec::Avc => vec![avc_sps(spec), avc_pps(0), avc_pps(spec.pps_id)],
+        Codec::Hevc => vec![hevc_sps(spec), hevc_pps(0), hevc_pps(spec.pps_id)],
     };
     for number in 0..spec.frames {
         let place = number % 12;
@@ -424,18 +498,37 @@ pub fn make(spec: &Spec) -> Made {
         }
         let at = start + media.len();
         if key && spec.sets_inside {
-            media.extend(sets.concat());
+            media.extend([&sets[0][..], &sets[2]].concat());
         }
         media.extend(frame(spec, number, key, b_frame, frame_num, shown as u32));
+        if spec.trailing_units {
+            let (unit, end) = match spec.codec {
+                Codec::Avc => (nal(&[24], &[7; 20]), nal(&[10], &[])),
+                Codec::Hevc => (nal(&[62 << 1, 1], &[7; 20]), nal(&[36 << 1, 1], &[])),
+            };
+            media.extend(unit);
+            if place == 11 {
+                media.extend(end);
+            }
+        }
         // The next picture counts on from the last one others refer to.
         if !b_frame {
             frame_num += 1;
         }
         video.push((at, start + media.len() - at));
         if (number + 1) % PER_CHUNK == 0 || number + 1 == spec.frames {
-            if spec.other > 0 {
-                other.push((start + media.len(), spec.other));
-                media.extend(noise(spec.other, spec.seed + 77 + number as u64));
+            let chunk = number / PER_CHUNK;
+            let mut unknown = |media: &mut Vec<u8>, salt: u64| {
+                if spec.other == 0 || !chunk.is_multiple_of(spec.other_every) {
+                    return;
+                }
+                let more = (chunk * 7919 + salt as usize * 101) % (spec.other_varies + 1);
+                let seed = spec.seed + 77 + number as u64 + (salt << 20);
+                other.push((start + media.len(), spec.other + more));
+                media.extend(noise(spec.other + more, seed));
+            };
+            if spec.other_place != Place::AfterSound {
+                unknown(&mut media, 0);
             }
             match spec.audio {
                 Audio::None => {}
@@ -457,6 +550,9 @@ pub fn make(spec: &Spec) -> Made {
                     sound.push((start + media.len(), 333));
                     media.extend(noise(333, spec.seed + number as u64));
                 }
+            }
+            if spec.other_place != Place::BeforeSound {
+                unknown(&mut media, 1);
             }
         }
     }
@@ -497,7 +593,12 @@ pub fn make(spec: &Spec) -> Made {
         list.extend(delays.iter().flat_map(|d| [1, d * TICKS]));
         extra.extend(bx(b"ctts", &words(&list)));
     }
-    let length = spec.frames as u32 * TICKS;
+    let times: &[u32] = if spec.uneven {
+        &[TICKS, TICKS * 13 / 10]
+    } else {
+        &[TICKS]
+    };
+    let length = (0..spec.frames).map(|i| times[i % times.len()]).sum();
     let mut traks = trak(
         1,
         b"vide",
@@ -505,7 +606,7 @@ pub fn make(spec: &Spec) -> Made {
         length,
         (spec.width, spec.height),
         if spec.b_frames { TICKS } else { 0 },
-        stbl(entry, &video, PER_CHUNK, TICKS, &extra),
+        stbl(entry, &video, PER_CHUNK, times, &extra),
     );
     match spec.audio {
         Audio::None => {}
@@ -516,7 +617,7 @@ pub fn make(spec: &Spec) -> Made {
             ]);
             esds.extend([5, 2, 0x11, 0x90, 6, 1, 2]);
             let entry = sample_entry(b"mp4a", audio_fields(), &bx(b"esds", &esds));
-            let table = stbl(entry, &sound, AAC_PER_CHUNK, 1024, &[]);
+            let table = stbl(entry, &sound, AAC_PER_CHUNK, &[1024], &[]);
             traks.extend(trak(
                 2,
                 b"soun",
@@ -529,7 +630,7 @@ pub fn make(spec: &Spec) -> Made {
         }
         Audio::Pcm => {
             let entry = sample_entry(b"sowt", audio_fields(), &[]);
-            let table = stbl(entry, &sound, PCM_PER_CHUNK, 1, &[]);
+            let table = stbl(entry, &sound, PCM_PER_CHUNK, &[1], &[]);
             traks.extend(trak(
                 2,
                 b"soun",
@@ -542,19 +643,22 @@ pub fn make(spec: &Spec) -> Made {
         }
         Audio::Opus => {
             let entry = sample_entry(b"Opus", audio_fields(), &[]);
-            let table = stbl(entry, &sound, 1, 1600, &[]);
+            let table = stbl(entry, &sound, 1, &[1600], &[]);
             traks.extend(trak(2, b"soun", 48_000, length, (0, 0), 0, table));
         }
     }
     if spec.other > 0 {
         let entry = sample_entry(b"gpmd", vec![0; 8], &[]);
-        let table = stbl(entry, &other, 1, TICKS, &[]);
+        let table = stbl(entry, &other, 1, &[TICKS], &[]);
         traks.extend(trak(3, b"meta", TIMESCALE, length, (0, 0), 0, table));
     }
     let mut mvhd = words(&[0, 0, 0, 1000, length / 30, 0x10000]);
     mvhd.resize(96, 0);
     mvhd.extend(words(&[4]));
-    let moov = bx(b"moov", &[bx(b"mvhd", &mvhd), traks].concat());
+    let mut moov = bx(b"moov", &[bx(b"mvhd", &mvhd), traks].concat());
+    if spec.long_offsets {
+        moov = with_long_offsets(&moov);
+    }
     let end = start + media.len();
     let data = [ftyp, bx(b"mdat", &media), moov.clone()].concat();
     Made {

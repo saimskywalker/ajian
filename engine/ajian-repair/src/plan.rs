@@ -6,20 +6,24 @@ use std::ops::ControlFlow;
 use ajian_formats::Measure;
 use ajian_io::ReadAt;
 
+use crate::aac::Aac;
 use crate::boxes::{dig, put32};
-use crate::index::{Chunk, Edit, Movie, Sizes, Table, Track, pcm_frame, rescale};
+use crate::index::{Chunk, Edit, Movie, Sizes, Table, Track, common_time, pcm_frame, rescale};
 use crate::locate::{self, Parts};
 use crate::nal::{Video, any_video};
 use crate::reader::{Reader, to_u64};
-use crate::reference::{Audio, Reference, Sound, common_time};
+use crate::reference::{Audio, Reference, Sound, aac_config};
 use crate::report::{Guess, Method, Report, SoundReport, VideoReport};
-use crate::walk::{Walked, walk};
+use crate::walk::{Walked, holes, walk};
 use crate::{Error, Limits, Progress, Stage};
 
 /// How much is copied at a time.
 const COPY: usize = 1 << 20;
 /// Normal speed in an edit list.
 const NORMAL: u32 = 0x1_0000;
+/// How many frames at the start must fail before an index counts as that of
+/// another recording.
+const LEAD_IN: usize = 3;
 /// The most frames a decoder may hold back to put them in display order.
 const MAX_DELAY: usize = 16;
 
@@ -40,14 +44,6 @@ pub struct Plan {
 type Visit<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Result<(), Error>;
 type OnProgress<'a> = &'a mut dyn FnMut(Progress) -> ControlFlow<()>;
 
-/// A reader that may handle each byte of `source` a bounded number of times.
-fn bounded(source: &dyn ReadAt) -> Reader<'_> {
-    Reader::new(
-        source,
-        source.size().saturating_mul(32).saturating_add(4 << 20),
-    )
-}
-
 impl Plan {
     /// Works out how to repair the recording in `broken`. Only reads.
     pub fn new(
@@ -56,18 +52,25 @@ impl Plan {
         limits: &Limits,
         progress: &mut dyn FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Self, Error> {
-        let mut reader = bounded(broken);
+        let mut reader = Reader::bounded(broken);
         let parts = locate::locate(&mut reader, limits.max_index, limits.max_samples);
         fail_on_read_error(&mut reader)?;
         let mut parts = parts?;
         if let Some(movie) = parts.movie.take()
-            && let Some(plan) = keep_index(broken, &mut reader, &parts, movie, limits.max_samples)?
+            && let Some(plan) = keep_index(
+                broken,
+                &mut reader,
+                &parts,
+                movie,
+                limits.max_samples,
+                progress,
+            )?
         {
             fail_on_read_error(&mut reader)?;
             return Ok(plan);
         }
         let reference = reference.ok_or(Error::ReferenceNeeded)?;
-        let mut good = bounded(reference);
+        let mut good = Reader::bounded(reference);
         let good_parts = locate::locate(&mut good, limits.max_index, limits.max_samples);
         fail_on_read_error(&mut good)?;
         let good_parts = good_parts.map_err(|error| match error {
@@ -77,15 +80,30 @@ impl Plan {
         let movie = good_parts.movie.ok_or_else(|| {
             Error::UnusableReference("it has no readable index itself".to_owned())
         })?;
-        let learned = Reference::learn(movie, &mut good);
+        let learned = Reference::learn(movie, reference, &mut good);
         fail_on_read_error(&mut good)?;
         let learned = learned?;
 
         let max_samples = usize::try_from(limits.max_samples).unwrap_or(usize::MAX);
-        let walked = walk(&learned, &mut reader, &parts.media, max_samples, progress);
+        // The search for an index must not take from the work allowed here.
+        let mut reader = Reader::bounded(broken);
+        let walked = walk(
+            &learned,
+            &mut reader,
+            &parts.media,
+            max_samples,
+            false,
+            progress,
+        );
         fail_on_read_error(&mut reader)?;
         let (walked, video) = walked?;
-        matches_reference(&learned, &walked, &video, &mut bounded(broken), &parts)?;
+        matches_reference(
+            &learned,
+            &walked,
+            &video,
+            &mut Reader::bounded(broken),
+            &parts,
+        )?;
         let head = if parts.ftyp.is_empty() {
             good_parts.ftyp
         } else {
@@ -167,7 +185,7 @@ impl Plan {
         {
             return failed("its structure is not whole");
         }
-        let mut reader = bounded(output);
+        let mut reader = Reader::bounded(output);
         let start = to_u64(self.head.len()).saturating_add(self.report.used_bytes);
         let index = locate::read(&mut reader, start, to_u64(self.index.len()));
         fail_on_read_error(&mut reader)?;
@@ -215,6 +233,46 @@ fn measure(source: &dyn ReadAt) -> Measure {
         })
 }
 
+/// What following the samples of one track told.
+#[derive(Default)]
+struct Checked {
+    /// Samples that do not hold together, and those of them with good ones
+    /// after them.
+    bad: u64,
+    damaged: u64,
+    /// The first of the bad ones at the end.
+    trailing: Option<u64>,
+    /// Where the last good one ends.
+    good_until: Option<u64>,
+}
+
+impl Checked {
+    fn add(&mut self, offset: u64, end: u64, holds: bool) {
+        if holds {
+            self.damaged = self.bad;
+            self.trailing = None;
+            self.good_until = Some(end);
+        } else {
+            self.bad = self.bad.saturating_add(1);
+            self.trailing.get_or_insert(offset);
+        }
+    }
+}
+
+/// Whether `from..to` holds nothing but zeros.
+fn zeros(reader: &mut Reader<'_>, from: u64, to: u64) -> bool {
+    let mut at = from;
+    while at < to {
+        let left = usize::try_from(to.saturating_sub(at)).unwrap_or(usize::MAX);
+        let piece = reader.peek(at, left.min(64 << 10));
+        if piece.is_empty() || piece.iter().any(|&byte| byte != 0) {
+            return false;
+        }
+        at = at.saturating_add(to_u64(piece.len()));
+    }
+    true
+}
+
 /// Repairs a recording that has a readable index. `Ok(None)` when the index
 /// does not fit the media, so that it is no better than none.
 fn keep_index(
@@ -223,13 +281,18 @@ fn keep_index(
     parts: &Parts,
     mut movie: Movie,
     max_samples: u64,
+    progress: OnProgress<'_>,
 ) -> Result<Option<Plan>, Error> {
     let size = reader.size();
-    let before: u64 = movie.tracks.iter().map(|t| t.table.sizes.count()).sum();
+    let counts = |movie: &Movie| -> Vec<u64> {
+        let tracks = movie.tracks.iter();
+        tracks.map(|track| track.table.sizes.count()).collect()
+    };
+    let before = counts(&movie);
     for track in &movie.tracks {
         let entry = track.entry();
-        let kind = entry.map_or([0; 4], |entry| entry.kind);
-        if matches!(&kind, b"encv" | b"enca") {
+        let kinds = track.descriptions();
+        if kinds.iter().any(|bx| matches!(&bx.kind, b"encv" | b"enca")) {
             return Err(Error::Unsupported("it is encrypted".to_owned()));
         }
         if matches!(track.table.sizes, Sizes::Fixed { written: 1, .. })
@@ -243,10 +306,8 @@ fn keep_index(
     }
     let chunks = movie.tracks.iter().flat_map(|track| &track.table.chunks);
     let last = chunks.map(|c| c.offset.saturating_add(c.bytes)).max();
-    if last.is_some_and(|last| last <= size) && matches!(measure(broken), Measure::Complete { .. })
-    {
-        return Err(Error::NothingToRepair);
-    }
+    let whole = last.is_some_and(|last| last <= size)
+        && matches!(measure(broken), Measure::Complete { .. });
     for track in &mut movie.tracks {
         track.table.cut(1, size);
     }
@@ -255,6 +316,24 @@ fn keep_index(
     // data. The frames at the end that do not hold together are dropped.
     let mut limit = size;
     let mut damaged = 0u64;
+    let mut told = None;
+    let mut tell = |offset: u64| {
+        if told.is_some_and(|told| offset.abs_diff(told) < 8 << 20) {
+            return Ok(());
+        }
+        told = Some(offset);
+        let report = Progress {
+            stage: Stage::Reading,
+            done: offset,
+            total: size,
+        };
+        match progress(report) {
+            ControlFlow::Break(()) => Err(Error::Cancelled),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    };
+    // Where the last video frame that holds together ends.
+    let mut good_until = None;
     for track in &movie.tracks {
         let video = track
             .entry()
@@ -263,29 +342,83 @@ fn keep_index(
         if track.table.sizes.count() > max_samples {
             return Ok(None);
         }
-        let mut trailing = None;
-        let mut broken_here = 0u64;
         let samples = track.table.samples(usize::MAX);
-        for &(offset, size) in &samples {
-            let sound = size == 0 || video.chains(reader, offset, offset.saturating_add(size));
+        let mut state = Checked::default();
+        for (number, &(offset, size)) in samples.iter().enumerate() {
+            tell(offset)?;
+            let end = offset.saturating_add(size);
+            let holds = size == 0 || video.chains(reader, offset, end);
             if reader.spent() {
                 return Ok(None);
             }
-            if sound {
-                damaged = damaged.saturating_add(broken_here);
-                broken_here = 0;
-                trailing = None;
-            } else {
-                broken_here = broken_here.saturating_add(1);
-                trailing.get_or_insert(offset);
+            state.add(offset, end, holds);
+            if state.good_until.is_none() && number.saturating_add(1) >= LEAD_IN.min(samples.len())
+            {
+                // The index of another recording, left on the card.
+                return Ok(None);
             }
         }
-        if let Some(offset) = trailing {
-            limit = limit.min(offset);
-        }
-        if damaged.saturating_mul(2) > to_u64(samples.len()) {
+        damaged = damaged.saturating_add(state.damaged);
+        limit = state.trailing.map_or(limit, |offset| limit.min(offset));
+        good_until = good_until.max(state.good_until);
+        if state.damaged.saturating_mul(2) > to_u64(samples.len()) {
             return Ok(None);
         }
+    }
+
+    // The same for sound, as far as its frames can be recognised.
+    let mut unchecked = false;
+    for track in &movie.tracks {
+        if &track.handler != b"soun" || track.table.sizes.count() == 0 {
+            continue;
+        }
+        let aac = track.entry().and_then(|entry| {
+            let compressed = &entry.kind == b"mp4a" && track.table.sizes.count() <= max_samples;
+            Aac::new(aac_config(&entry).filter(|_| compressed)?)
+        });
+        let Some(aac) = aac else {
+            unchecked = true;
+            continue;
+        };
+        let samples = track.table.samples(usize::MAX);
+        let mut state = Checked::default();
+        for &(offset, size) in &samples {
+            tell(offset)?;
+            let (frame, read) = aac.frame(reader.peek(offset, aac.max_len()));
+            reader.spend(to_u64(read));
+            if reader.spent() {
+                break;
+            }
+            let holds = frame.is_some_and(|frame| to_u64(frame.len) == size);
+            state.add(offset, offset.saturating_add(size), holds);
+        }
+        // Some encoders use parts of AAC that are not understood here.
+        if reader.spent() || state.bad.saturating_mul(2) > to_u64(samples.len()) {
+            unchecked = true;
+            continue;
+        }
+        damaged = damaged.saturating_add(state.damaged);
+        match state.trailing {
+            Some(offset) if Some(offset) >= good_until => limit = limit.min(offset),
+            Some(_) => damaged = damaged.saturating_add(state.bad.saturating_sub(state.damaged)),
+            None => {}
+        }
+    }
+    // Zeros right before the first bad frame were never written either.
+    if limit < size
+        && let Some(from) = good_until.filter(|&from| from < limit)
+        && zeros(reader, from, limit)
+    {
+        limit = from;
+    }
+    if whole && limit == size {
+        return Err(if damaged == 0 {
+            Error::NothingToRepair
+        } else {
+            Error::Unsupported(format!(
+                "its index is whole, but {damaged} of its samples are damaged"
+            ))
+        });
     }
     let scale = movie.timescale;
     for track in &mut movie.tracks {
@@ -307,7 +440,13 @@ fn keep_index(
     if used == 0 || used > size {
         return Ok(None);
     }
-    let after: u64 = movie.tracks.iter().map(|t| t.table.sizes.count()).sum();
+    let after = counts(&movie);
+    let mut counted = movie.tracks.iter().zip(before.iter().zip(&after));
+    if counted
+        .any(|(track, (&before, &after))| &track.handler == b"vide" && before > 0 && after == 0)
+    {
+        return Ok(None);
+    }
 
     let mut report = Report {
         method: Method::KeptIndex,
@@ -320,13 +459,19 @@ fn keep_index(
         damaged_places: damaged,
         skipped_bytes: 0,
         tail_bytes: 0,
-        last_frame_cut: after < before,
+        last_frame_cut: after != before,
         stopped_early: false,
         guesses: Vec::new(),
         output_bytes: 0,
     };
     report.skipped_bytes = report.media_bytes.saturating_sub(used);
-    for track in &movie.tracks {
+    if unchecked {
+        report.guesses.push(Guess::SoundNotChecked);
+    }
+    if movie.tracks.iter().any(Track::has_details) {
+        report.guesses.push(Guess::DetailsLeftOut);
+    }
+    for (track, &recorded) in movie.tracks.iter().zip(&before) {
         let samples = track.table.sizes.count();
         let duration_ms = rescale(track.table.duration(), track.timescale, 1000);
         let Some(entry) = track.entry() else { continue };
@@ -345,10 +490,18 @@ fn keep_index(
                 height: size(26),
             });
         } else if &track.handler == b"soun" && report.sound == SoundReport::NotRecorded {
-            report.sound = SoundReport::Found {
-                codec: codec_name(&entry.kind),
-                samples,
-                duration_ms,
+            report.sound = if samples > 0 {
+                SoundReport::Found {
+                    codec: codec_name(&entry.kind),
+                    samples,
+                    duration_ms,
+                }
+            } else if recorded > 0 {
+                SoundReport::NotFound {
+                    reason: "all of it lies in the part that is missing".to_owned(),
+                }
+            } else {
+                SoundReport::NotRecorded
             };
         }
     }
@@ -410,8 +563,7 @@ fn matches_reference(
         );
     }
     let used: u64 = walked.runs.iter().map(|run| run.bytes).sum();
-    let explained = reference.others || matches!(reference.audio, Some(Err(_)));
-    if !explained && walked.skipped_bytes > used {
+    if walked.damaged_bytes > used {
         return mismatch("less than half of the recording can be read with it".to_owned());
     }
     Ok(())
@@ -435,8 +587,17 @@ fn build(
         frame_time,
         total_time,
         steady,
+        proved,
+        numbered,
+        step,
         ..
     } = reference;
+    // Frames that are not there although nothing between the others looks
+    // damaged.
+    let missing = step
+        .map_or(0, |step| holes(&walked.order, step, &walked.skipped_at))
+        .max(if numbered { to_u64(walked.jumps) } else { 0 });
+    let damaged = walked.skips.saturating_add(missing);
     let chunks = |audio: bool| -> Vec<Chunk> {
         walked
             .runs
@@ -446,6 +607,7 @@ fn build(
                 offset: run.offset,
                 samples: run.samples,
                 bytes: run.bytes,
+                entry: 1,
             })
             .collect()
     };
@@ -468,6 +630,9 @@ fn build(
         }
         Some(Ok(audio)) => {
             let track = movie.tracks.get(audio.track).ok_or_else(lost)?;
+            if starts_late(track) {
+                guesses.push(Guess::SoundStart);
+            }
             let track = new_sound(track, &audio, sound_chunks, &mut walked, movie.timescale);
             sound = SoundReport::Found {
                 codec: track
@@ -486,24 +651,26 @@ fn build(
     let mut each = frame_time;
     if steady {
         guesses.push(Guess::ConstantFrameRate);
-    } else if let Some(sound) = sound_track.as_ref().filter(|_| walked.skips == 0) {
+    } else {
+        let clean = damaged == 0 && walked.unsure == 0;
+        let (length, scale, count) = match sound_track.as_ref().filter(|_| clean) {
+            Some(sound) => {
+                guesses.push(Guess::FrameRateFromSound);
+                (sound.table.duration(), sound.timescale, u64::from(frames))
+            }
+            None => {
+                guesses.push(Guess::AverageFrameRate);
+                (total_time.0, track.timescale, total_time.1)
+            }
+        };
         // A finer time scale keeps the rounding of one frame from adding up.
         if let Some(finer) = track.timescale.checked_mul(1000) {
             track.timescale = finer;
         }
-        let length = rescale(sound.table.duration(), sound.timescale, track.timescale);
-        each = length
-            .checked_div(u64::from(frames))
-            .and_then(|each| u32::try_from(each).ok())
-            .ok_or_else(lost)?;
-        guesses.push(Guess::FrameRateFromSound);
-    } else {
-        let (total, count) = total_time;
-        each = total
+        each = rescale(length, scale, track.timescale)
             .checked_div(count)
             .and_then(|each| u32::try_from(each).ok())
             .ok_or_else(lost)?;
-        guesses.push(Guess::AverageFrameRate);
     }
     let each = each.max(1);
 
@@ -552,7 +719,17 @@ fn build(
     if others {
         guesses.push(Guess::OtherTracksLeftOut);
     }
-    if walked.skips > 0 && sound_track.is_some() {
+    if !proved {
+        guesses.push(Guess::ReferenceUneven);
+    }
+    if walked.last_sound {
+        guesses.push(Guess::LastSound);
+    }
+    if walked.unsure > 0 {
+        guesses.push(Guess::UnusualGaps);
+    }
+    let doubt = damaged > 0 || walked.unsure > 0 || walked.drifts;
+    if doubt && sound_track.is_some() {
         guesses.push(Guess::SoundMayDrift);
     }
 
@@ -577,7 +754,7 @@ fn build(
         sound,
         media_bytes,
         used_bytes,
-        damaged_places: walked.skips,
+        damaged_places: damaged,
         skipped_bytes: walked.skipped_bytes,
         tail_bytes: media_bytes
             .saturating_sub(used_bytes)
@@ -589,6 +766,13 @@ fn build(
     };
     movie.tracks = std::iter::once(track).chain(sound_track).collect();
     finish(movie, head, report, false)
+}
+
+/// Whether the track starts with nothing, so that it begins later than the
+/// others.
+fn starts_late(track: &Track) -> bool {
+    let first = track.edits.first();
+    first.is_some_and(|edit| edit.start.is_none() && edit.duration > 0)
 }
 
 /// The new sound track, modelled on the reference's.

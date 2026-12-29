@@ -73,9 +73,18 @@ pub(crate) struct Sample {
     pub(crate) picture: Picture,
     /// The first block of every slice.
     pub(crate) addresses: Vec<u32>,
-    /// Whether it carries a sequence parameter set equal to the reference's.
+    /// Whether it carries parameter sets that are byte for byte the
+    /// reference's, both kinds, and no others.
     pub(crate) confirms: bool,
     pps: Vec<NewPps>,
+}
+
+/// How the parameter sets in a sample compare with the reference's.
+#[derive(Default)]
+struct Equal {
+    sps: bool,
+    pps: bool,
+    differs: bool,
 }
 
 /// What is at a place in the media.
@@ -92,6 +101,8 @@ pub(crate) enum Found {
 #[derive(Debug, Clone)]
 pub(crate) struct Video {
     sets: Sets,
+    /// The parameter sets as they are written, header included.
+    raw: Vec<Vec<u8>>,
     len_size: usize,
     /// NAL unit types that occur. Empty while they are being learned.
     kinds: Vec<u8>,
@@ -112,6 +123,7 @@ impl Video {
     /// is `entry`. `None` when it is not H.264 or H.265 or is not sound.
     pub(crate) fn new(kind: [u8; 4], entry: &[u8]) -> Option<Self> {
         let kids = leading(entry.get(78..)?);
+        let mut raw = Vec::new();
         let config = |name: &[u8; 4]| crate::boxes::find(&kids, name);
         let (sets, len_size) = match &kind {
             b"avc1" | b"avc3" => {
@@ -121,12 +133,14 @@ impl Video {
                 for _ in 0..config.get(5)? & 0x1F {
                     let nal = set(config, &mut at)?;
                     sets.sps.push(h264::Sps::read(&nal)?);
+                    raw.push(nal);
                 }
                 let count = *config.get(at)?;
                 at = at.checked_add(1)?;
                 for _ in 0..count {
                     let nal = set(config, &mut at)?;
                     sets.pps.push(h264::Pps::read(&nal)?);
+                    raw.push(nal);
                 }
                 (Sets::Avc(sets), config.get(4)?)
             }
@@ -143,8 +157,9 @@ impl Video {
                         match kind {
                             33 => sets.sps.push(h265::Sps::read(&nal)?),
                             34 => sets.pps.push(h265::Pps::read(&nal)?),
-                            _ => {}
+                            _ => continue,
                         }
+                        raw.push(nal);
                     }
                 }
                 (Sets::Hevc(sets), config.get(21)?)
@@ -158,6 +173,7 @@ impl Video {
         let len_size = usize::from(len_size & 3).checked_add(1)?;
         (known && len_size >= 3).then_some(Self {
             sets,
+            raw,
             len_size,
             kinds: Vec::new(),
             starts: Vec::new(),
@@ -232,12 +248,13 @@ impl Video {
         }
         // The slices themselves are checked closely enough to allow the
         // ordinary types a short reference may not have.
-        let slices: &[u8] = if self.hevc() {
-            &[0, 1, 19, 20, 21]
+        let (slices, ends): (&[u8], &[u8]) = if self.hevc() {
+            (&[0, 1, 19, 20, 21], &[36, 37])
         } else {
-            &[1, 5]
+            (&[1, 5], &[10, 11])
         };
         kinds.extend_from_slice(slices);
+        kinds.extend_from_slice(ends);
         // Where some samples start with a slice, any may.
         if starts.iter().any(|kind| slices.contains(kind)) {
             starts.extend_from_slice(slices);
@@ -260,19 +277,25 @@ impl Video {
         let kind = if self.hevc() {
             // No forbidden bit, the base layer, and a temporal layer.
             let second = *header.get(1)?;
-            if first & 0x81 != 0 || second >> 3 != 0 || second & 7 == 0 || first >> 1 > 40 {
+            if first & 0x81 != 0 || second >> 3 != 0 || second & 7 == 0 {
                 return None;
             }
             first >> 1
         } else {
-            if first & 0x80 != 0 || !(1..=23).contains(&(first & 0x1F)) {
+            if first & 0x80 != 0 || first & 0x1F == 0 {
                 return None;
             }
             first & 0x1F
         };
-        let smallest = if self.hevc() { 3 } else { 2 };
+        // The end of a sequence or stream is a header and nothing else.
+        let fits = match (self.hevc(), kind) {
+            (true, 36 | 37) => len == 2,
+            (true, _) => len >= 3,
+            (false, 10 | 11) => len == 1,
+            (false, _) => len >= 2,
+        };
         let body = pos.checked_add(to_u64(self.len_size))?;
-        (len >= smallest).then_some((kind, body, len))
+        fits.then_some((kind, body, len))
     }
 
     /// What starts at `pos`, in media that ends at `end`.
@@ -280,13 +303,15 @@ impl Video {
         let mut at = pos;
         let mut sample: Option<Sample> = None;
         let mut pps = Vec::new();
-        let mut confirms = false;
+        let mut equal = Equal::default();
         for _ in 0..MAX_UNITS {
             // Where the sample may already be whole, anything that is not
             // clearly part of it ends it.
             let done = |sample: Option<Sample>| match sample {
                 Some(mut sample) => {
                     sample.size = at.saturating_sub(pos);
+                    sample.confirms = equal.sps && equal.pps && !equal.differs;
+                    sample.pps.clone_from(&pps);
                     Found::Sample(Box::new(sample))
                 }
                 None => Found::Nothing,
@@ -308,7 +333,7 @@ impl Video {
             let head_len = usize::try_from(len).map_or(HEAD, |len| len.min(HEAD));
             reader.spend(to_u64(head_len));
             let head = unescape(reader.peek(body, head_len), HEAD);
-            let unit = match self.unit(kind, &head, &mut pps, &mut confirms) {
+            let unit = match self.unit(kind, &head, &pps) {
                 Some(unit) => unit,
                 None => return done(sample),
             };
@@ -332,6 +357,14 @@ impl Video {
                     _ => done(sample),
                 };
             }
+            if self.is_set(kind) {
+                match self.raw.iter().any(|raw| raw == &head) {
+                    true if kind == self.sps_kind() => equal.sps = true,
+                    true => equal.pps = true,
+                    false => equal.differs = true,
+                }
+                pps.extend(self.new_pps(kind, &head));
+            }
             if let Unit::Slice(slice) = unit {
                 match &mut sample {
                     Some(sample) => sample.addresses.push(slice.address),
@@ -340,8 +373,8 @@ impl Video {
                             size: 0,
                             picture: slice,
                             addresses: vec![slice.address],
-                            confirms,
-                            pps: std::mem::take(&mut pps),
+                            confirms: false,
+                            pps: Vec::new(),
                         });
                     }
                 }
@@ -353,13 +386,7 @@ impl Video {
 
     /// Reads a NAL unit of type `kind` from its unescaped start. `None` when
     /// it cannot be part of this recording.
-    fn unit(
-        &mut self,
-        kind: u8,
-        head: &[u8],
-        pps: &mut Vec<NewPps>,
-        confirms: &mut bool,
-    ) -> Option<Unit> {
+    fn unit(&mut self, kind: u8, head: &[u8], pps: &[NewPps]) -> Option<Unit> {
         match &self.sets {
             Sets::Avc(sets) => match kind {
                 1 | 5 => {
@@ -375,18 +402,17 @@ impl Video {
                 7 => {
                     let sps = h264::Sps::read(head)?;
                     if sets.sps.contains(&sps) {
-                        *confirms = true;
                         return Some(Unit::Before);
                     }
                     self.conflict.get_or_insert((sps.width, sps.height));
                     None
                 }
                 8 => {
-                    pps.push(NewPps::Avc(h264::Pps::read(head)?));
+                    h264::Pps::read(head)?;
                     Some(Unit::Before)
                 }
                 6 | 9 | 13..=18 => Some(Unit::Before),
-                10..=12 | 19..=23 => Some(Unit::After),
+                10..=12 | 19..=31 => Some(Unit::After),
                 // Data partitions: no camera writes them.
                 _ => None,
             },
@@ -404,20 +430,38 @@ impl Video {
                 33 => {
                     let sps = h265::Sps::read(head)?;
                     if sets.sps.contains(&sps) {
-                        *confirms = true;
                         return Some(Unit::Before);
                     }
                     self.conflict.get_or_insert((sps.width, sps.height));
                     None
                 }
                 34 => {
-                    pps.push(NewPps::Hevc(h265::Pps::read(head)?));
+                    h265::Pps::read(head)?;
                     Some(Unit::Before)
                 }
-                32 | 35 | 39 => Some(Unit::Before),
-                36..=38 | 40 => Some(Unit::After),
+                32 | 35 | 39 | 41..=44 | 48..=55 => Some(Unit::Before),
+                36..=38 | 40 | 45..=47 | 56..=63 => Some(Unit::After),
                 _ => None,
             },
+        }
+    }
+
+    /// The NAL unit type of a sequence parameter set.
+    fn sps_kind(&self) -> u8 {
+        if self.hevc() { 33 } else { 7 }
+    }
+
+    /// Whether `kind` is a sequence or picture parameter set.
+    fn is_set(&self, kind: u8) -> bool {
+        kind == self.sps_kind() || kind == self.sps_kind().saturating_add(1)
+    }
+
+    /// The picture parameter set in `head`, when `kind` says it is one.
+    fn new_pps(&self, kind: u8, head: &[u8]) -> Option<NewPps> {
+        match (self.hevc(), kind) {
+            (false, 8) => h264::Pps::read(head).map(NewPps::Avc),
+            (true, 34) => h265::Pps::read(head).map(NewPps::Hevc),
+            _ => None,
         }
     }
 

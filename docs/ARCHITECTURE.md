@@ -274,12 +274,25 @@ For an MP4 or MOV without a usable index:
   Display order comes from the picture order count, so B-frames get a `ctts`.
 - AAC in an MP4 has no frame markers. A frame's end is found by reading its
   syntax to the last bit, Huffman codes included, without computing sound.
-  Uncompressed sound is what lies between two frames in the sizes the
-  reference uses.
-- Each method first has to find the frames of the reference, whose index says
-  where they are. Sound that fails there is reported as not found.
+  Uncompressed sound is what lies between two frames, only where the space is
+  exactly as long as one in the reference; the last stretch, which has no
+  frame after it, is taken with a remark in the report.
+- Before anything is repaired, the first 64 MiB of the reference are searched
+  as if it had no index, and what is found is compared with its index. Sound
+  that is not found again is reported as not found; video that is not found
+  again makes the reference unusable; small differences are in the report.
+- The search also learns what lies between the frames of the reference: how
+  much sound, and how many bytes of other tracks. Anything else in the
+  recording is left out and reported as damage or as a doubt. Frame numbers or
+  a display order with holes, where the reference has none, count as damage
+  too, and sound that runs ahead of the picture or behind it is reported.
 - A recording that still has its index (cut-off download, `mdat` size never
   written) needs no reference: the index is cut to the media that is there.
+  Every video frame, and every AAC frame of a kind that can be followed, is
+  checked first. An index that does not fit is not used.
+- The new file has a name that ends in `.part` until it has passed its check.
+- Nothing is decoded, so damage inside a frame that leaves its form intact is
+  not seen (step 4).
 - What the media cannot prove is listed in the report. The main one: H.264
   and H.265 files that keep their parameter sets only in the index do not say
   their picture size, so a reference with another size may go unnoticed until

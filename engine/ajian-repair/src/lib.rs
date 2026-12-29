@@ -15,8 +15,11 @@
 //!   NAL unit lengths and slice headers, AAC frames by their own syntax,
 //!   and uncompressed sound by the space it leaves between frames.
 //!
-//! Every method is first proved on the reference, whose index says where
-//! things are. A method that fails there is not used on the recording.
+//! Every method is first proved on the reference: its first part is searched
+//! as if it had no index, and what is found is compared with the index. A
+//! method that fails there is not used on the recording. What lies between
+//! the frames of the recording must look as it does in the reference, or it
+//! counts as damage; whatever stays doubtful is in the [`Report`].
 //!
 //! The input is only ever read. The output is a new file; an existing file
 //! is never overwritten. After writing, the output is read back, compared
@@ -45,6 +48,7 @@ mod boxes;
 mod h264;
 mod h265;
 mod index;
+mod layout;
 mod locate;
 mod nal;
 mod plan;
@@ -170,7 +174,8 @@ impl From<ajian_io::Error> for Error {
 /// `reference` is a healthy recording from the same camera and settings. It
 /// may be left out; when it turns out to be needed the answer is
 /// [`Error::ReferenceNeeded`]. `output` must not exist. `progress` is called
-/// often and can stop the repair. On any error there is no output file.
+/// often and can stop the repair. On any error there is no output file: until
+/// it has passed its check, the new file has a name that ends in `.part`.
 pub fn repair_file(
     broken: &Path,
     reference: Option<&Path>,
@@ -185,26 +190,57 @@ pub fn repair_file(
     }
     let good = reference.as_ref().map(|file| -> &dyn ReadAt { file });
     let plan = Plan::new(&source, good, limits, progress)?;
-    // `create_new` makes sure that neither the input nor the reference, nor
-    // anything else, is opened here under another name.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::AlreadyExists => Error::OutputExists(output.to_path_buf()),
-            _ => Error::Write(error),
-        })?;
+    let (mut file, partial) = create_partial(output)?;
     let outcome = plan
         .write(&source, &mut file, progress)
         .and_then(|()| file.flush().map_err(Error::Write))
         .and_then(|()| file.sync_all().map_err(Error::Write))
-        .and_then(|()| plan.check(&source, &ImageFile::open(output)?, progress));
+        .and_then(|()| plan.check(&source, &ImageFile::open(&partial)?, progress));
     drop(file);
-    if let Err(error) = outcome {
-        // Best effort: the error that matters is the one already in hand.
-        let _ = fs::remove_file(output);
-        return Err(error);
+    let outcome = outcome.and_then(|()| publish(&partial, output));
+    // Best effort: the outcome that matters is already in hand.
+    let _ = fs::remove_file(&partial);
+    outcome.map(|()| plan.report().clone())
+}
+
+/// Creates a new file next to `output`, so that a repair that is killed
+/// leaves nothing under the final name.
+fn create_partial(output: &Path) -> Result<(fs::File, PathBuf), Error> {
+    let process = std::process::id();
+    for number in 0..1000 {
+        let path = output.with_file_name(format!(".ajian-{process}-{number}.part"));
+        // `create_new` makes sure that neither the input nor the reference,
+        // nor anything else, is opened here under another name.
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Write(error)),
+        }
     }
-    Ok(plan.report().clone())
+    Err(Error::Write(io::ErrorKind::AlreadyExists.into()))
+}
+
+/// Gives the finished file its final name, unless something has it already.
+fn publish(partial: &Path, output: &Path) -> Result<(), Error> {
+    let failed = |error: io::Error| match error.kind() {
+        io::ErrorKind::AlreadyExists => Error::OutputExists(output.to_path_buf()),
+        _ => Error::Write(error),
+    };
+    match fs::hard_link(partial, output) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(failed(error)),
+        Err(_) => {}
+    }
+    // Cards and sticks often have a file system without links. The name is
+    // taken with an empty file first, because a rename would replace a file
+    // that appeared in the meantime.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(failed)?;
+    fs::rename(partial, output).map_err(|error| {
+        let _ = fs::remove_file(output);
+        Error::Write(error)
+    })
 }

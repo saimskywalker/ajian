@@ -78,8 +78,27 @@ pub enum Guess {
     /// codes. They are not in the repaired file.
     OtherTracksLeftOut,
     /// Part of the recording is damaged, so from there on sound and picture
-    /// may be out of step.
+    /// may be out of step. Also said when nothing looks damaged, but sound
+    /// and picture do not advance together as they do in the reference.
     SoundMayDrift,
+    /// What lies between some frames is unlike anything in the reference.
+    /// Something may be missing or wrong there.
+    UnusualGaps,
+    /// Searching the reference itself does not find exactly what its index
+    /// says, so a few samples may be missing or wrong here too.
+    ReferenceUneven,
+    /// In the reference the sound starts later than the picture. Here both
+    /// start together, because the recording does not say when.
+    SoundStart,
+    /// The recording's own index held details about its samples, such as
+    /// which ones others depend on, that are not in the repaired file.
+    DetailsLeftOut,
+    /// The last stretch of uncompressed sound is known only by its place
+    /// after the last frame. It may be noise.
+    LastSound,
+    /// The sound is where the recording's own index says, but its form does
+    /// not allow a check, so parts may be missing or noise.
+    SoundNotChecked,
 }
 
 impl fmt::Display for Guess {
@@ -96,12 +115,26 @@ impl fmt::Display for Guess {
             Self::NoKeyframe => "the first frame is marked as a place to start",
             Self::Rotation => "the picture is turned as in the reference",
             Self::OtherTracksLeftOut => "tracks besides video and sound are left out",
-            Self::SoundMayDrift => "sound and picture may be out of step after damaged parts",
+            Self::SoundMayDrift => "sound and picture may be out of step in places",
+            Self::UnusualGaps => {
+                "some data between the frames is unlike the reference's; \
+                 something may be missing there"
+            }
+            Self::ReferenceUneven => {
+                "the reference itself is not found again exactly, \
+                 so a few samples may be missing or wrong"
+            }
+            Self::SoundStart => "sound starts with the picture; in the reference it starts later",
+            Self::DetailsLeftOut => "some details about the samples are left out of the index",
+            Self::LastSound => "the last moment of sound is known only by its place",
+            Self::SoundNotChecked => "the sound could not be checked for damage",
         })
     }
 }
 
-/// What a repair found and did.
+/// What a repair found and did. It is about where frames and sound are:
+/// nothing is decoded, so damage inside a single frame of video or sound that
+/// leaves its form intact is not seen and not reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     /// How the new index was made.

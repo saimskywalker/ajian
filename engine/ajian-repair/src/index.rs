@@ -45,6 +45,8 @@ pub(crate) struct Chunk {
     pub(crate) offset: u64,
     pub(crate) samples: u32,
     pub(crate) bytes: u64,
+    /// Which of the track's sample descriptions it uses, counted from 1.
+    pub(crate) entry: u32,
 }
 
 /// The sample table of one track.
@@ -71,7 +73,6 @@ impl Table {
         let written = be32(stsz, 4)?;
         let count = be32(stsz, 8)?;
         *samples_left = samples_left.checked_sub(match (written, unit) {
-            // Sound without compression costs nothing per sample.
             (1.., _) => 0,
             _ => u64::from(count),
         })?;
@@ -122,8 +123,12 @@ impl Table {
             None => (find(&kids, b"co64")?, 8),
         };
         let stsc = find(&kids, b"stsc")?;
+        // Sound without compression costs nothing per sample, but its chunks
+        // do.
+        *samples_left = samples_left.checked_sub(u64::from(be32(offsets, 4)?))?;
+        let descriptions = be32(find(&kids, b"stsd")?, 4)?;
         let mut runs = entries(stsc, 8, be32(stsc, 4)?, 12)?.peekable();
-        let mut per_chunk = 0u32;
+        let (mut per_chunk, mut description) = (0u32, 0u32);
         let mut chunks = Vec::new();
         let mut sample = 0u64;
         for (number, entry) in (1u32..).zip(entries(offsets, 8, be32(offsets, 4)?, width)?) {
@@ -131,6 +136,7 @@ impl Table {
                 && be32(run, 0)? <= number
             {
                 per_chunk = be32(run, 4)?;
+                description = be32(run, 8)?;
                 runs.next();
             }
             let offset = if width == 4 {
@@ -141,10 +147,14 @@ impl Table {
             let to = sample.checked_add(u64::from(per_chunk))?;
             let bytes = sizes.bytes(sample, to)?;
             offset.checked_add(bytes)?;
+            if !(1..=descriptions).contains(&description) {
+                return None;
+            }
             chunks.push(Chunk {
                 offset,
                 samples: per_chunk,
                 bytes,
+                entry: description,
             });
             sample = to;
         }
@@ -314,18 +324,19 @@ impl Table {
             list(out, b"stss", sync)?;
         }
         put(out, b"stsc", |out| {
-            let mut runs: Vec<(u32, u32)> = Vec::new();
+            let mut runs: Vec<(u32, u32, u32)> = Vec::new();
             for (number, chunk) in (1u32..).zip(&self.chunks) {
-                if runs.last().is_none_or(|last| last.1 != chunk.samples) {
-                    runs.push((number, chunk.samples));
+                let last = runs.last();
+                if last.is_none_or(|last| (last.1, last.2) != (chunk.samples, chunk.entry)) {
+                    runs.push((number, chunk.samples, chunk.entry));
                 }
             }
             put32(out, 0);
             put32(out, u32::try_from(runs.len()).ok()?);
-            for (first, samples) in runs {
+            for (first, samples, entry) in runs {
                 put32(out, first);
                 put32(out, samples);
-                put32(out, 1);
+                put32(out, entry);
             }
             Some(())
         })?;
@@ -422,6 +433,40 @@ impl Track {
             timescale: Some(timescale).filter(|&scale| scale > 0)?,
             edits: read_edits(template).unwrap_or_default(),
             table,
+        })
+    }
+
+    /// The type and body of every sample description.
+    pub(crate) fn descriptions(&self) -> Vec<Bx<'_>> {
+        dig(&self.template, &[b"mdia", b"minf", b"stbl", b"stsd"])
+            .and_then(|stsd| stsd.get(8..))
+            .map(leading)
+            .unwrap_or_default()
+    }
+
+    /// Whether all chunks use the first sample description.
+    pub(crate) fn one_description(&self) -> bool {
+        self.table.chunks.iter().all(|chunk| chunk.entry == 1)
+    }
+
+    /// Whether the sample table holds boxes that are not written again, such
+    /// as sample groups and dependencies.
+    pub(crate) fn has_details(&self) -> bool {
+        let stbl = dig(&self.template, &[b"mdia", b"minf", b"stbl"]);
+        stbl.map(leading).unwrap_or_default().iter().any(|kid| {
+            !matches!(
+                &kid.kind,
+                b"stsd"
+                    | b"stts"
+                    | b"ctts"
+                    | b"stss"
+                    | b"stsc"
+                    | b"stsz"
+                    | b"stco"
+                    | b"co64"
+                    | b"free"
+                    | b"skip"
+            )
         })
     }
 
@@ -686,4 +731,25 @@ fn times(
     number(out, duration)?;
     out.extend_from_slice(rest);
     Some(())
+}
+
+/// The most common duration, how many samples have it, and how many samples
+/// there are.
+pub(crate) fn common_time(times: &[(u32, u32)]) -> (u32, u64, u64) {
+    let mut sorted: Vec<(u32, u64)> = times.iter().map(|&(n, t)| (t, u64::from(n))).collect();
+    sorted.sort_unstable();
+    let mut best = (0, 0);
+    let mut total = 0u64;
+    for group in sorted.chunk_by(|a, b| a.0 == b.0) {
+        let count = group
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.1));
+        total = total.saturating_add(count);
+        if let Some(first) = group.first()
+            && count > best.1
+        {
+            best = (first.0, count);
+        }
+    }
+    (best.0, best.1, total)
 }
