@@ -603,9 +603,19 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// When the file at `path` was last changed, in seconds since 1970-01-01 UTC.
+/// When the session at `path` was last changed, in seconds since 1970-01-01
+/// UTC. After a crash its last changes are still in the log beside it. An
+/// empty log says nothing: opening the session is enough to make one.
 fn last_change(path: &Path) -> Option<i64> {
-    let changed = std::fs::metadata(path).ok()?.modified().ok()?;
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    let mut changed = std::fs::metadata(path).ok()?.modified().ok()?;
+    if let Ok(log) = std::fs::metadata(Path::new(&log))
+        && log.len() > 0
+        && let Ok(later) = log.modified()
+    {
+        changed = changed.max(later);
+    }
     i64::try_from(changed.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
 }
 

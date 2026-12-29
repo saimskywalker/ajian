@@ -748,6 +748,9 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         // Kept however the scan ended.
         note_unreadable(job, &mut session, device.unreadable());
     }
+    // This too. Without it the time of the file says when, so failing to
+    // store it does not make a failed scan.
+    let _ = session.set_ended(now());
     if input.gone() {
         // What was found so far is stored; the session is not finished.
         return Err(DISCONNECTED.to_owned());
@@ -778,7 +781,6 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
     if finished {
         session.checkpoint(FINISHED_STAGE, 1).map_err(text)?;
     }
-    session.set_ended(now()).map_err(text)?;
     Ok(finished)
 }
 
@@ -834,6 +836,7 @@ mod tests {
         assert_eq!(device::is_open(&session), Some(false));
         let stored = Session::open(&session).unwrap();
         assert_eq!(stored.checkpoint_of(FINISHED_STAGE).unwrap(), None);
+        assert!(stored.ended().unwrap().is_some());
         drop(stored);
         let _ = fs::remove_dir_all(&folder);
     }
