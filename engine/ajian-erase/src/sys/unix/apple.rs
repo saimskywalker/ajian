@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
 
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 
 use crate::report::{Obstacle, Remains};
@@ -24,9 +25,8 @@ pub(super) const TREES: &[&str] = &[
     "/private/etc",
     "/private/var",
 ];
-/// The last two are where programs and tests keep temporary files.
-pub(super) const ITSELF: &[&str] = &[
-    "/private",
+/// Places for users' own files, some of them inside the folders above.
+pub(super) const OPEN: &[&str] = &[
     "/Volumes",
     "/private/tmp",
     "/private/var/tmp",
@@ -34,6 +34,9 @@ pub(super) const ITSELF: &[&str] = &[
 ];
 pub(super) const HOMES: &[&str] = &["/Users"];
 pub(super) const IN_HOME: &[&str] = &["Library"];
+
+/// `O_SEARCH` from <sys/fcntl.h>: pass through a folder without reading it.
+pub(super) const PASS_THROUGH: OFlags = OFlags::from_bits_retain(0x4000_0000);
 
 // From <sys/stat.h>.
 const UF_IMMUTABLE: u32 = 0x0000_0002;
@@ -61,8 +64,8 @@ pub(super) fn flags(stat: &rustix::fs::Stat) -> (Option<Obstacle>, bool) {
 }
 
 /// macOS has no bind mounts; the volume number is enough.
-pub(super) fn mount_id(_at: impl AsFd, _name: &OsStr) -> u64 {
-    0
+pub(super) fn mount_id(_at: impl AsFd, _name: &OsStr) -> Option<u64> {
+    Some(0)
 }
 
 /// `fsync` on macOS leaves the data in the drive's cache; `F_FULLFSYNC`

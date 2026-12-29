@@ -6,18 +6,21 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_STANDARD_INFO, FileDispositionInfo, FileIdInfo, FileRenameInfo, FileStandardInfo,
+    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileStandardInfo,
     FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SetFileInformationByHandle,
 };
 
 use super::Id;
@@ -146,8 +149,46 @@ pub(super) fn rename(file: &File, to: &Path) -> io::Result<()> {
     })
 }
 
+/// The full path the open file or folder has right now, links resolved, in
+/// the same form that `std::fs::canonicalize` gives.
+pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
+    // The longest path Windows knows, with room for its prefix.
+    let mut path = vec![0u16; 33_000];
+    // SAFETY: an open handle and a live buffer with its length in characters.
+    // Flags 0: a normalized path with a drive letter.
+    let length =
+        unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), 33_000, 0) };
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    let path = path.get(..length).ok_or(io::ErrorKind::InvalidFilename)?;
+    Ok(OsString::from_wide(path).into())
+}
+
 /// Marks the open file for deletion; it goes when the handle is closed.
-pub(super) fn delete(file: &File) -> io::Result<()> {
+///
+/// A folder with the read-only attribute is deleted too: on folders it only
+/// marks a special look. Windows before 10 and some filesystems cannot do
+/// that and get the plain call.
+pub(super) fn delete(file: &File, folder: bool) -> io::Result<()> {
+    if folder {
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        // SAFETY: an open handle and a live structure of the class's type.
+        let done = check(unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfoEx,
+                std::ptr::from_ref(&info).cast(),
+                size_of_value(&info),
+            )
+        });
+        if done.is_ok() {
+            return Ok(());
+        }
+    }
     let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: an open handle and a live structure of the class's type.
     check(unsafe {

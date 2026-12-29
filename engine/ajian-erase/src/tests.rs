@@ -1,54 +1,83 @@
-//! The guard, with folders made for the test standing in for the home and
-//! system folders. Nothing here erases anything.
+//! What the public functions do not show: the guard with folders made for the
+//! test standing in for the home and system folders, the limits of a plan,
+//! and single steps of an erase. Everything is in a fresh temporary folder.
 
 use std::fs;
 use std::path::PathBuf;
 
+use crate::erase::meaningless_name;
 use crate::guard::{Guard, Reach};
-use crate::plan::{Options, Plan, looks_synced, plan_with};
+use crate::plan::{Plan, PlanError, Room, looks_synced, plan_with};
 use crate::report::Obstacle;
+use crate::sys::{Dir, look};
 
-/// A folder of its own for one test, removed when dropped.
-struct TempDir(PathBuf);
+const ROOM: Room = Room {
+    entries: 100,
+    path_bytes: 100_000,
+};
+
+/// A new folder of its own for one test, removed when dropped.
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("ajian-erase-unit-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
+    pub(crate) fn empty() -> Self {
+        let path = std::env::temp_dir().join(format!("ajian-erase-{}", meaningless_name()));
+        // Fails when it exists, so it is ours and new.
+        fs::create_dir(&path).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+
+    /// With a small disk of its own.
+    fn new() -> Self {
+        let dir = Self::empty();
         for folder in [
             "disk/system/bin",
+            "disk/system/shared",
+            "disk/system/service",
             "disk/users/me/photos",
             "disk/users/me/.ajian/sessions",
             "disk/users/other",
         ] {
-            fs::create_dir_all(path.join(folder)).unwrap();
+            fs::create_dir_all(dir.at(folder)).unwrap();
         }
-        fs::write(path.join("disk/system/bin/tool"), b"tool").unwrap();
-        fs::write(path.join("disk/users/me/photos/a.jpg"), b"photo").unwrap();
-        fs::write(path.join("disk/users/me/.ajian/sessions/1.db"), b"db").unwrap();
-        Self(path)
+        for file in [
+            "disk/system/bin/tool",
+            "disk/system/shared/a.txt",
+            "disk/system/service/a.txt",
+            "disk/users/me/photos/a.jpg",
+            "disk/users/me/.ajian/sessions/1.db",
+        ] {
+            fs::write(dir.at(file), b"contents").unwrap();
+        }
+        dir
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(crate) fn at(&self, path: &str) -> PathBuf {
         self.0.join(path)
     }
 
     /// Plans with this folder's own home, system and app data.
-    fn plan(&self, path: &str) -> Plan {
-        let home = self.at("disk/users/me");
-        let mut guard = Guard::new(&home, &[home.join(".ajian")]);
-        let system = Reach::Tree(Obstacle::SystemFolder);
-        guard.add(&self.at("disk/system"), system);
-        guard.add(&self.at("disk/users"), Reach::Homes);
-        plan_with(&[self.at(path)], &Options::default(), guard)
+    fn plan_as(&self, home: &str, path: &str) -> Plan {
+        let app_data = self.at("disk/users/me/.ajian");
+        let mut guard = Guard::new(&self.at(home), &[app_data]).unwrap();
+        for (path, reach) in [
+            ("disk/system", Reach::Tree(Obstacle::SystemFolder)),
+            ("disk/system/shared", Reach::Open),
+            ("disk/users", Reach::Homes),
+        ] {
+            assert!(guard.add(&self.at(path), reach).unwrap());
+        }
+        plan_with(&[self.at(path)], guard, ROOM)
     }
 
     fn refusal(&self, path: &str) -> Obstacle {
-        let plan = self.plan(path);
-        assert_eq!(plan.items().count(), 0, "{path} was planned");
-        plan.skipped()[0].why.clone()
+        refusal(&self.plan_as("disk/users/me", path))
     }
+}
+
+fn refusal(plan: &Plan) -> Obstacle {
+    assert_eq!(plan.items().count(), 0, "{plan:?}");
+    plan.skipped()[0].why.clone()
 }
 
 impl Drop for TempDir {
@@ -59,59 +88,203 @@ impl Drop for TempDir {
 
 #[test]
 fn protected_folders_and_what_encloses_them_are_refused() {
-    let dir = TempDir::new("guard");
-    assert_eq!(dir.refusal("disk/users/me"), Obstacle::HomeFolder);
-    assert_eq!(dir.refusal("disk/users/other"), Obstacle::HomeFolder);
-    assert_eq!(dir.refusal("disk/users"), Obstacle::SystemFolder);
-    assert_eq!(dir.refusal("disk/system"), Obstacle::SystemFolder);
-    assert_eq!(dir.refusal("disk/system/bin/tool"), Obstacle::SystemFolder);
-    assert_eq!(dir.refusal("disk"), Obstacle::HoldsProtected);
-    assert_eq!(dir.refusal("disk/users/me/.ajian"), Obstacle::AppData);
-    assert_eq!(
-        dir.refusal("disk/users/me/.ajian/sessions/1.db"),
-        Obstacle::AppData
-    );
-    // Other spellings of the same folders.
-    assert_eq!(dir.refusal("disk/users/me/photos/.."), Obstacle::HomeFolder);
-    assert_eq!(
-        dir.refusal("disk/users/me/../../system/bin"),
-        Obstacle::SystemFolder
-    );
+    let dir = TempDir::new();
+    for (path, why) in [
+        ("disk/users/me", Obstacle::HomeFolder),
+        ("disk/users/other", Obstacle::HomeFolder),
+        ("disk/users", Obstacle::SystemFolder),
+        ("disk/system", Obstacle::SystemFolder),
+        ("disk/system/bin/tool", Obstacle::SystemFolder),
+        ("disk/system/shared", Obstacle::SystemFolder),
+        ("disk", Obstacle::HoldsProtected),
+        ("disk/users/me/.ajian", Obstacle::AppData),
+        ("disk/users/me/.ajian/sessions/1.db", Obstacle::AppData),
+        // Other spellings of the same folders.
+        ("disk/users/me/photos/..", Obstacle::HomeFolder),
+        ("disk/users/me/../../system/bin", Obstacle::SystemFolder),
+    ] {
+        assert_eq!(dir.refusal(path), why, "{path}");
+    }
 }
 
 #[test]
 fn what_is_in_the_home_folder_can_be_chosen() {
-    let dir = TempDir::new("home");
-    let plan = dir.plan("disk/users/me/photos");
-    assert_eq!(plan.items().count(), 2);
-    assert_eq!(plan.skipped(), []);
+    let dir = TempDir::new();
+    for path in ["disk/users/me/photos", "disk/system/shared/a.txt"] {
+        let plan = dir.plan_as("disk/users/me", path);
+        assert!(plan.items().count() > 0, "{path}");
+        assert_eq!(plan.skipped(), []);
+    }
+}
+
+#[test]
+fn a_home_inside_a_system_folder_does_not_open_it() {
+    let dir = TempDir::new();
+    let plan = dir.plan_as("disk/system/service", "disk/system/service/a.txt");
+    assert_eq!(refusal(&plan), Obstacle::SystemFolder);
 }
 
 #[test]
 fn app_data_inside_a_chosen_folder_is_left_out() {
-    let dir = TempDir::new("appdata");
-    fs::create_dir_all(dir.at("disk/users/me/work")).unwrap();
-    fs::rename(
-        dir.at("disk/users/me/.ajian"),
-        dir.at("disk/users/me/work/ajian"),
-    )
-    .unwrap();
+    let dir = TempDir::new();
     let home = dir.at("disk/users/me");
-    let guard = Guard::new(&home, &[home.join("work/ajian")]);
-    let plan = plan_with(&[home.join("work")], &Options::default(), guard);
-    assert_eq!(plan.items().count(), 1);
+    let work = home.join("photos");
+    fs::rename(home.join(".ajian"), work.join("ajian")).unwrap();
+    let guard = Guard::new(&home, &[work.join("ajian")]).unwrap();
+    let plan = plan_with(&[work], guard, ROOM);
+    assert_eq!(plan.items().count(), 2);
     assert_eq!(plan.skipped()[0].why, Obstacle::AppData);
 }
 
+#[test]
+fn a_guard_that_cannot_protect_is_an_error() {
+    let dir = TempDir::new();
+    let home = dir.at("disk/users/me");
+    let missing = dir.at("disk/users/nobody");
+    let error = Guard::new(&missing, &[]).unwrap_err();
+    assert_eq!(error, PlanError::HomeUnknown);
+    // App data that was never written has nothing to protect.
+    assert!(Guard::new(&home, &[home.join("not yet")]).is_ok());
+    // An empty path is a mistake of the caller.
+    let error = Guard::new(&home, &[PathBuf::new()]).unwrap_err();
+    assert!(matches!(error, PlanError::Unprotected { .. }));
+}
+
+#[cfg(unix)]
+#[test]
+fn app_data_that_cannot_be_looked_at_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let home = dir.at("disk/users/me");
+    let closed = dir.at("disk/users/me/.ajian");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let administrator = fs::read_dir(&closed).is_ok();
+    let guard = Guard::new(&home, &[closed.join("sessions")]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    if !administrator {
+        assert!(matches!(guard, Err(PlanError::Unprotected { .. })));
+    }
+}
+
 /// The disks of a Mac do not tell `Users` from `users`, and neither may the
-/// guard.
+/// guard, or the plan when both are chosen.
 #[cfg(target_os = "macos")]
 #[test]
-fn another_case_does_not_get_around_the_guard() {
-    let dir = TempDir::new("case");
-    if dir.at("DISK").exists() {
-        assert_eq!(dir.refusal("disk/users/ME"), Obstacle::HomeFolder);
-        assert_eq!(dir.refusal("disk/SYSTEM/bin"), Obstacle::SystemFolder);
+fn another_case_is_the_same_folder() {
+    let dir = TempDir::new();
+    if !dir.at("DISK").exists() {
+        return;
+    }
+    assert_eq!(dir.refusal("disk/users/ME"), Obstacle::HomeFolder);
+    assert_eq!(dir.refusal("disk/SYSTEM/bin"), Obstacle::SystemFolder);
+
+    let photos = dir.at("disk/users/me/photos");
+    let guard = Guard::new(&dir.at("disk/users/me"), &[]).unwrap();
+    let chosen = [
+        dir.at("disk/users/me/PHOTOS/a.jpg"),
+        photos.join("A.JPG"),
+        dir.at("disk/users/me/Photos"),
+        photos,
+    ];
+    let plan = plan_with(&chosen, guard, ROOM);
+    assert_eq!(plan.items().count(), 2, "{plan:?}");
+    assert_eq!(plan.skipped(), []);
+}
+
+#[test]
+fn a_plan_that_would_grow_too_big_is_refused_whole() {
+    let dir = TempDir::new();
+    let few = dir.at("disk/users/me/few");
+    let many = dir.at("disk/users/me/many");
+    fs::create_dir_all(many.join("sub")).unwrap();
+    fs::create_dir(&few).unwrap();
+    fs::write(few.join("a"), b"a").unwrap();
+    for number in 0..10 {
+        fs::write(many.join(format!("sub/{number}")), b"x").unwrap();
+    }
+    let guard = || Guard::new(&dir.at("disk/users/me"), &[]).unwrap();
+    let plan = |entries, path_bytes| {
+        let room = Room {
+            entries,
+            path_bytes,
+        };
+        plan_with(&[&few, &many], guard(), room)
+    };
+    let all = plan(14, 100_000);
+    assert_eq!((all.items().count(), all.skipped().len()), (14, 0));
+    for short in [plan(13, 100_000), plan(100, 200)] {
+        // The first folder fits; of the second one, nothing is planned.
+        let paths: Vec<_> = short.items().map(|item| item.path.clone()).collect();
+        assert!(paths.iter().all(|path| path.starts_with(&few)), "{paths:?}");
+        let last = short.skipped().last().unwrap();
+        assert_eq!((&last.path, &last.why), (&many, &Obstacle::TooMany));
+    }
+}
+
+#[test]
+fn an_unknown_mount_is_not_the_same_mount() {
+    let dir = TempDir::empty();
+    let folder = look(&dir.0).unwrap();
+    let with = |mount| {
+        let mut stat = folder.clone();
+        stat.mount = mount;
+        stat
+    };
+    let check = |own, above| with(own).check_volume(&with(above));
+    assert_eq!(check(Some(1), Some(1)), Ok(()));
+    assert_eq!(check(Some(1), Some(2)), Err(Obstacle::MountPoint));
+    assert_eq!(check(None, None), Err(Obstacle::MountUnknown));
+    assert_eq!(check(Some(1), None), Err(Obstacle::MountUnknown));
+    let mut elsewhere = folder.clone();
+    elsewhere.id.volume ^= 1;
+    assert_eq!(elsewhere.check_volume(&folder), Err(Obstacle::MountPoint));
+}
+
+#[test]
+fn what_cannot_be_deleted_gets_its_name_back() {
+    let dir = TempDir::empty();
+    fs::create_dir(dir.at("full")).unwrap();
+    fs::write(dir.at("full/a.txt"), b"a").unwrap();
+    let (open, _) = Dir::open(&dir.0).unwrap();
+    let seen = open.look("full".as_ref()).unwrap();
+    let failure = open
+        .discard("full".as_ref(), None, &seen, &meaningless_name())
+        .unwrap_err();
+    assert_eq!(failure.left_as, None, "{failure:?}");
+    assert_eq!(fs::read(dir.at("full/a.txt")).unwrap(), b"a");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn giving_a_name_back_replaces_nothing() {
+    let dir = TempDir::empty();
+    fs::write(dir.at("renamed"), b"old").unwrap();
+    fs::write(dir.at("name"), b"new").unwrap();
+    let (open, _) = Dir::open(&dir.0).unwrap();
+    assert!(!open.put_back("renamed".as_ref(), "name".as_ref()));
+    assert_eq!(fs::read(dir.at("renamed")).unwrap(), b"old");
+    assert_eq!(fs::read(dir.at("name")).unwrap(), b"new");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_is_not_opened_through_a_link_in_any_part() {
+    let dir = TempDir::empty();
+    fs::create_dir_all(dir.at("real/sub/deep")).unwrap();
+    std::os::unix::fs::symlink(dir.at("real"), dir.at("link")).unwrap();
+    let (open, above) = Dir::open(&dir.at("real/sub/deep")).unwrap();
+    // What it reports to have passed is what is there.
+    assert_eq!(open.stat().unwrap().id, above[0]);
+    let expected: Vec<_> = dir
+        .at("real/sub/deep")
+        .ancestors()
+        .map(|path| look(path).unwrap().id)
+        .collect();
+    assert_eq!(above, expected);
+    for path in ["link", "link/sub", "link/sub/deep"] {
+        let refused = Dir::open(&dir.at(path)).unwrap_err();
+        assert_eq!(refused, Obstacle::Changed, "{path}");
     }
 }
 

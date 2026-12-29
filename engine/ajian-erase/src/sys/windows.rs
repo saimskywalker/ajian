@@ -1,9 +1,15 @@
 //! Windows.
 //!
-//! Files and folders are opened as themselves, never through a link, and
-//! renamed and deleted by handle. An open [`Dir`] does not share the right to
-//! delete, so nobody can rename or replace a folder while it is worked in,
-//! and the paths below it stay true.
+//! Files and folders are opened as themselves, never through a link in the
+//! last part of the path, and renamed and deleted by handle.
+//!
+//! An open folder does not share the right to delete, so it cannot be moved
+//! away. That is not enough: an empty folder can be turned into a junction
+//! where it is, and a path through it then leads elsewhere. So everything
+//! that is opened by path is asked for the path it really has
+//! (`GetFinalPathNameByHandleW`), and refused when that is not the open
+//! folder's path plus the name. Once something in a folder is open, the
+//! folder is not empty and stays what it is.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -11,7 +17,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
 use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -22,7 +28,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE,
 };
 
-use super::{Id, Kind, Stat};
+use super::{Id, Kind, NotDiscarded, Stat};
 use crate::guard::Reach;
 use crate::report::{Obstacle, Remains};
 
@@ -30,7 +36,7 @@ mod ffi;
 
 const AS_ITSELF: u32 = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
 
-/// An open folder. The handle keeps it in place; see the module's note.
+/// An open folder and the path it really has. See the module's note.
 #[derive(Debug)]
 pub(crate) struct Dir {
     path: PathBuf,
@@ -38,24 +44,35 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
-    /// Opens a folder; fails when the last part of `path` is a link.
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let handle = OpenOptions::new()
-            .access_mode(GENERIC_READ)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(AS_ITSELF)
-            .open(path)?;
-        if describe(&handle, path)?.kind != Kind::Folder {
-            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    /// Opens a folder by its full path, refusing a link in any part. Also
+    /// returns what is really on the way: this folder first, the root last.
+    pub(crate) fn open(path: &Path) -> Result<(Self, Vec<Id>), Obstacle> {
+        let dir = Self::open_exact(path.to_path_buf())?;
+        // While this folder is held open, none above it can be renamed,
+        // deleted or turned into a junction.
+        let mut chain = vec![dir.stat()?.id];
+        for above in path.ancestors().skip(1) {
+            let handle = as_itself(FILE_READ_ATTRIBUTES).open(above)?;
+            check_path(&handle, above)?;
+            chain.push(describe(&handle, above)?.id);
         }
-        Ok(Self {
-            path: path.to_path_buf(),
-            handle,
-        })
+        check_path(&dir.handle, path)?;
+        Ok((dir, chain))
     }
 
-    pub(crate) fn open_dir(&self, name: &OsStr) -> io::Result<Self> {
-        Self::open(&self.path.join(name))
+    pub(crate) fn open_dir(&self, name: &OsStr) -> Result<Self, Obstacle> {
+        Self::open_exact(self.path.join(name))
+    }
+
+    fn open_exact(path: PathBuf) -> Result<Self, Obstacle> {
+        let handle = as_itself(GENERIC_READ)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)?;
+        check_path(&handle, &path)?;
+        if describe(&handle, &path)?.kind != Kind::Folder {
+            return Err(Obstacle::Changed);
+        }
+        Ok(Self { path, handle })
     }
 
     pub(crate) fn stat(&self) -> io::Result<Stat> {
@@ -63,15 +80,30 @@ impl Dir {
     }
 
     /// Describes `name` itself, also when it is a link.
-    pub(crate) fn look(&self, name: &OsStr) -> io::Result<Stat> {
-        look(&self.path.join(name))
+    pub(crate) fn look(&self, name: &OsStr) -> Result<Stat, Obstacle> {
+        let path = self.path.join(name);
+        let handle = as_itself(FILE_READ_ATTRIBUTES).open(&path)?;
+        check_path(&handle, &path)?;
+        Ok(describe(&handle, &path)?)
     }
 
-    /// The names in the folder, in a fixed order.
-    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
-        let mut names = fs::read_dir(&self.path)?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
+    /// The names in the folder, in a fixed order; [`Obstacle::TooMany`] when
+    /// there are more than `limit`.
+    ///
+    /// Windows lists by path. Should the folder be a junction for just that
+    /// moment, the names are wrong, but only names: each is then looked up
+    /// and opened with its real path checked.
+    pub(crate) fn names(&self, limit: usize) -> Result<Vec<OsString>, Obstacle> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            if names.len() >= limit {
+                return Err(Obstacle::TooMany);
+            }
+            names.push(entry?.file_name());
+        }
+        if self.stat()?.kind != Kind::Folder {
+            return Err(Obstacle::Changed);
+        }
         names.sort();
         Ok(names)
     }
@@ -81,49 +113,51 @@ impl Dir {
         true
     }
 
-    /// The read-only attribute is seen by [`look`] already.
+    /// The read-only attribute is seen by [`Dir::look`] already.
     pub(crate) fn may_write(&self, _name: &OsStr) -> bool {
         true
     }
 
     /// Opens a file for writing and deleting, for this program alone. Fails
     /// when another program has it open.
-    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        OpenOptions::new()
-            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+    pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, Obstacle> {
+        let path = self.path.join(name);
+        let file = as_itself(GENERIC_READ | GENERIC_WRITE | DELETE)
             .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.path.join(name))
+            .open(&path)?;
+        check_path(&file, &path)?;
+        Ok(file)
     }
 
     /// Renames `name` to `new_name` and deletes it, both by handle: `held`
-    /// when the caller has it open, else one opened and checked here.
+    /// when the caller has it open, else one opened and checked here. The
+    /// open handle keeps this folder what it is, so the new path is in it.
     pub(crate) fn discard(
         &self,
         name: &OsStr,
         held: Option<File>,
         expected: &Stat,
         new_name: &str,
-    ) -> Result<(), Obstacle> {
+    ) -> Result<(), NotDiscarded> {
         let path = self.path.join(name);
         let handle = match held {
             Some(file) => file,
-            None => OpenOptions::new()
-                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            None => as_itself(DELETE | FILE_READ_ATTRIBUTES)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(AS_ITSELF)
                 .open(&path)?,
         };
+        check_path(&handle, &path)?;
         if describe(&handle, &path)?.id != expected.id {
-            return Err(Obstacle::Changed);
+            return Err(Obstacle::Changed.into());
         }
         ffi::rename(&handle, &self.path.join(new_name))?;
-        if let Err(error) = ffi::delete(&handle) {
-            // Best effort: the error in hand is the one that matters.
-            let _ = ffi::rename(&handle, &path);
-            return Err(error.into());
-        }
-        Ok(())
+        ffi::delete(&handle, expected.kind == Kind::Folder).map_err(|error| NotDiscarded {
+            why: error.into(),
+            // This rename never replaces anything.
+            left_as: ffi::rename(&handle, &path)
+                .is_err()
+                .then(|| new_name.to_owned()),
+        })
     }
 
     /// Windows does not flush a folder for a program without administrator
@@ -156,32 +190,76 @@ impl Dir {
     }
 }
 
-/// Describes `path` itself, without following a link in its last part.
-pub(crate) fn look(path: &Path) -> io::Result<Stat> {
-    let handle = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
+/// Options that open a file or folder and never what a link points to.
+fn as_itself(access: u32) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(AS_ITSELF)
-        .open(path)?;
-    describe(&handle, path)
+        .custom_flags(AS_ITSELF);
+    options
 }
 
-/// Describes an open file. It cannot be a volume mount point, so the path is
-/// not needed.
+/// Whether the open file or folder really is at `path`, and not somewhere
+/// that a junction on the way led to.
+fn check_path(handle: &File, path: &Path) -> Result<(), Obstacle> {
+    if ffi::final_path(handle)? == path {
+        Ok(())
+    } else {
+        Err(Obstacle::Changed)
+    }
+}
+
+/// Splits a chosen path into its real folder and its real name, so that short
+/// names and other spellings come out the same. If the path ends in a link,
+/// it is the link's own name; the plan must see that.
+pub(crate) fn resolve(path: &Path) -> Result<(PathBuf, OsString), Obstacle> {
+    let path = std::path::absolute(path)?;
+    // `file.txt:name` is a stream inside a file.
+    let names_stream = path.components().any(|part| match part {
+        Component::Normal(name) => name.to_string_lossy().contains(':'),
+        _ => false,
+    });
+    if names_stream {
+        return Err(Obstacle::NotAFile);
+    }
+    let handle = as_itself(FILE_READ_ATTRIBUTES).open(path)?;
+    let real = ffi::final_path(&handle)?;
+    match (real.parent(), real.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent.to_owned(), name.to_owned())),
+        _ => Err(Obstacle::FilesystemRoot),
+    }
+}
+
+/// Describes `path` itself, without following a link in its last part.
+pub(crate) fn look(path: &Path) -> io::Result<Stat> {
+    describe(&as_itself(FILE_READ_ATTRIBUTES).open(path)?, path)
+}
+
+/// Describes an open file. If it is a link after all, that is no longer the
+/// file from the plan, and which kind of link does not matter.
 pub(crate) fn stat_of(file: &File) -> io::Result<Stat> {
     describe(file, Path::new(""))
 }
 
 fn describe(handle: &File, path: &Path) -> io::Result<Stat> {
     let info = ffi::info(handle)?;
+    // Without a number there is nothing to recognise a file by. Only the root
+    // of a FAT volume has none, and that is never erased.
+    let is_root = path.has_root() && path.parent().is_none();
+    if info.id.file == 0 && !is_root {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let has = |attributes: u32| info.attributes & attributes != 0;
     let file_type = handle.metadata()?.file_type();
     let kind = if has(FILE_ATTRIBUTE_REPARSE_POINT) {
         if file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file() {
             // A junction and a mounted volume differ only in the target.
-            let to_volume = fs::read_link(path)
-                .is_ok_and(|target| target.to_string_lossy().contains("Volume{"));
-            if to_volume { Kind::Mount } else { Kind::Link }
+            match fs::read_link(path) {
+                Ok(target) if target.to_string_lossy().contains("Volume{") => Kind::Mount,
+                Ok(_) => Kind::Link,
+                Err(_) => Kind::Special,
+            }
         } else {
             // Deduplicated, archived, or kept by a cloud service.
             Kind::Special
@@ -197,17 +275,19 @@ fn describe(handle: &File, path: &Path) -> io::Result<Stat> {
     let blocked = if cloud_only {
         Some(Obstacle::CloudOnly)
     } else if kind == Kind::File && has(FILE_ATTRIBUTE_READONLY) {
-        // On folders the attribute means something else.
+        // On folders the attribute only marks a special look.
         Some(Obstacle::ReadOnly)
     } else {
         None
     };
     Ok(Stat {
         id: info.id,
-        mount: 0,
+        // Other volumes are links here, so one volume is one mount.
+        mount: Some(0),
         kind,
         size: info.size,
         modified: (info.modified, 0),
+        changed: (0, 0),
         links: info.links,
         allocated: info.allocated,
         compressed: has(FILE_ATTRIBUTE_COMPRESSED),
@@ -267,4 +347,64 @@ pub(crate) fn protected(home: &Path) -> Vec<(PathBuf, Reach)> {
 /// Recycle Bin sit at the top of a volume and carry the system attribute.
 pub(crate) fn is_system_entry(parent: &Path, seen: &Stat) -> bool {
     parent.parent().is_none() && seen.system
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempDir;
+
+    /// The state after an open folder was turned into a junction where it is:
+    /// the handle is the junction itself, and paths through it lead away.
+    #[test]
+    fn an_open_folder_that_became_a_junction_leads_nowhere() {
+        let dir = TempDir::empty();
+        fs::create_dir_all(dir.at("victim/sub")).unwrap();
+        fs::write(dir.at("victim/a.txt"), b"keep").unwrap();
+        let plain = |path: PathBuf| {
+            path.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(plain(dir.at("d")))
+            .arg(plain(dir.at("victim")))
+            .status();
+        assert!(made.unwrap().success());
+
+        // Opening a path that ends in a junction or runs through one.
+        for path in ["d", r"d\sub"] {
+            assert_eq!(Dir::open(&dir.at(path)).unwrap_err(), Obstacle::Changed);
+        }
+
+        let path = dir.at("d");
+        let handle = as_itself(GENERIC_READ).open(&path).unwrap();
+        let open = Dir { path, handle };
+        // The path does work, so this is what the checks are up against.
+        assert_eq!(fs::read(dir.at(r"d\a.txt")).unwrap(), b"keep");
+        let file = OsStr::new("a.txt");
+        let changed = Some(Obstacle::Changed);
+        assert_eq!(open.look(file).err(), changed);
+        assert_eq!(open.open_file(file).err(), changed);
+        assert_eq!(open.open_dir(OsStr::new("sub")).err(), changed);
+        assert_eq!(open.names(10).err(), changed);
+        let seen = look(&dir.at(r"victim\a.txt")).unwrap();
+        let failure = open.discard(file, None, &seen, "new").unwrap_err();
+        assert_eq!((Some(failure.why), failure.left_as), (changed, None));
+        assert_eq!(fs::read(dir.at(r"victim\a.txt")).unwrap(), b"keep");
+        fs::remove_dir(dir.at("d")).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_not_given_back() {
+        let dir = TempDir::empty();
+        fs::write(dir.at("renamed"), b"old").unwrap();
+        fs::write(dir.at("name"), b"new").unwrap();
+        let handle = as_itself(DELETE).open(dir.at("renamed")).unwrap();
+        assert!(ffi::rename(&handle, &dir.at("name")).is_err());
+        drop(handle);
+        assert_eq!(fs::read(dir.at("name")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.at("renamed")).unwrap(), b"old");
+    }
 }

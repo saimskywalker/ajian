@@ -11,11 +11,11 @@ mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    Dir, data_ranges, file_doubts, is_system_entry, look, protected, stat_of, sync,
+    Dir, data_ranges, file_doubts, is_system_entry, look, protected, resolve, stat_of, sync,
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    Dir, data_ranges, file_doubts, is_system_entry, look, protected, stat_of, sync,
+    Dir, data_ranges, file_doubts, is_system_entry, look, protected, resolve, stat_of, sync,
 };
 
 /// A file or folder, whatever it is called: the volume and its number there.
@@ -42,12 +42,17 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone)]
 pub(crate) struct Stat {
     pub(crate) id: Id,
-    /// Tells mounts of the same volume apart; zero where it is unknown.
-    pub(crate) mount: u64,
+    /// Tells mounts of the same volume apart. `None` when the system does not
+    /// say.
+    pub(crate) mount: Option<u64>,
     pub(crate) kind: Kind,
     pub(crate) size: u64,
     /// Modification time, in the system's own units.
     pub(crate) modified: (i64, i64),
+    /// When anything about it last changed (Unix; zero elsewhere). Programs
+    /// cannot set this one, so it also gives away a new file that was given
+    /// the number of an old one.
+    pub(crate) changed: (i64, i64),
     pub(crate) links: u64,
     /// Bytes of storage set aside for the contents.
     pub(crate) allocated: u64,
@@ -60,19 +65,50 @@ pub(crate) struct Stat {
 }
 
 impl Stat {
+    /// On FAT volumes a Mac gives an empty file another number every time it
+    /// is looked up, so the number of one says nothing. There are no contents
+    /// to lose in it.
+    pub(crate) fn is_empty_file(&self) -> bool {
+        self.kind == Kind::File && self.size == 0
+    }
+
     /// The same file with the same contents, as far as the system can tell.
     pub(crate) fn unchanged(&self, planned: &Self) -> bool {
-        // On FAT volumes a Mac gives an empty file another number every time
-        // it is looked up. There are no contents to lose in one.
-        let empty = self.kind == Kind::File && self.size == 0;
-        (self.id == planned.id || empty && self.id.volume == planned.id.volume)
+        (self.id == planned.id || self.is_empty_file() && self.id.volume == planned.id.volume)
             && self.kind == planned.kind
             && self.size == planned.size
             && self.modified == planned.modified
+            && self.changed == planned.changed
             && self.links == planned.links
     }
 
-    pub(crate) fn same_volume(&self, folder: &Self) -> bool {
-        self.id.volume == folder.id.volume && self.mount == folder.mount
+    /// Whether this is on the same volume as the folder it is in, and reached
+    /// through the same mount. Not knowing is a no.
+    pub(crate) fn check_volume(&self, folder: &Self) -> Result<(), Obstacle> {
+        if self.id.volume != folder.id.volume {
+            return Err(Obstacle::MountPoint);
+        }
+        match (self.mount, folder.mount) {
+            (Some(own), Some(above)) if own == above => Ok(()),
+            (Some(_), Some(_)) => Err(Obstacle::MountPoint),
+            _ => Err(Obstacle::MountUnknown),
+        }
+    }
+}
+
+/// A rename and delete that failed.
+#[derive(Debug)]
+pub(crate) struct NotDiscarded {
+    pub(crate) why: Obstacle,
+    /// The new name it still has, when the old one could not be given back.
+    pub(crate) left_as: Option<String>,
+}
+
+impl<E: Into<Obstacle>> From<E> for NotDiscarded {
+    fn from(why: E) -> Self {
+        Self {
+            why: why.into(),
+            left_as: None,
+        }
     }
 }

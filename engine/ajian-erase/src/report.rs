@@ -1,6 +1,7 @@
 //! The words the plan and the result are told in.
 
 use std::io;
+use std::path::PathBuf;
 
 /// What an item is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +35,16 @@ pub enum Obstacle {
     ChosenLink,
     /// A device, pipe, socket or another thing that is not a file.
     NotAFile,
-    /// The contents have other names too, and overwriting shared contents
-    /// was not asked for ([`crate::Options::overwrite_hard_links`]).
+    /// The contents have other names too (hard links), perhaps outside the
+    /// chosen folder. Overwriting would destroy them there as well.
     HardLinked {
         /// How many names the contents have.
         names: u64,
     },
+    /// The system does not say whether another volume starts here.
+    MountUnknown,
+    /// More files and folders than one plan can hold; choose fewer at a time.
+    TooMany,
     /// The contents are only in the cloud, not on this computer.
     CloudOnly,
     /// Read-only, or in a folder that does not allow changes.
@@ -140,7 +145,11 @@ pub enum Outcome {
         /// Why.
         why: Obstacle,
         /// True when the contents were already overwritten, in part or whole,
-        /// before it failed: the file is there but its contents are lost.
+        /// or cut off, before it failed: the file is there but its contents
+        /// are lost.
         contents_lost: bool,
+        /// Where it is now, when it was already renamed and could not be
+        /// given its old name back.
+        left_as: Option<PathBuf>,
     },
 }

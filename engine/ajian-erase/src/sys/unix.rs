@@ -1,22 +1,22 @@
 //! macOS and Linux.
 //!
-//! Everything below a chosen folder is reached through its open parent
-//! (`openat` and friends) and never through a path, so replacing a folder by
-//! a link while an erase runs leads nowhere.
+//! A chosen folder is opened one path part at a time, and everything below it
+//! is reached through its open parent (`openat` and friends), never through a
+//! path. Replacing any folder by a link while an erase runs leads nowhere.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, SeekFrom};
+use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, RenameFlags, SeekFrom};
 use rustix::io::Errno;
 
-use super::{Id, Kind, Stat};
+use super::{Id, Kind, NotDiscarded, Stat};
 use crate::guard::Reach;
 use crate::report::{Obstacle, Remains};
 
@@ -36,20 +36,31 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
-    /// Opens a folder; fails when the last part of `path` is a link.
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        Self::open_at(rustix::fs::CWD, path.as_os_str())
+    /// Opens a folder by its full path, one part at a time from the root, so
+    /// that a link in any part is refused and not followed. Also returns what
+    /// was really opened on the way: this folder first, the root last.
+    pub(crate) fn open(path: &Path) -> Result<(Self, Vec<Id>), Obstacle> {
+        // Folders above need not be readable, only passable.
+        let mut at = open_folder(rustix::fs::CWD, OsStr::new("/"), os::PASS_THROUGH)?;
+        let mut chain = vec![stat_fd(&at)?.id];
+        for part in path.components() {
+            match part {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    at = open_folder(&at, name, os::PASS_THROUGH)?;
+                    chain.push(stat_fd(&at)?.id);
+                }
+                _ => return Err(Obstacle::Changed),
+            }
+        }
+        chain.reverse();
+        let fd = open_folder(&at, OsStr::new("."), OFlags::RDONLY)?;
+        Ok((Self { fd }, chain))
     }
 
-    pub(crate) fn open_dir(&self, name: &OsStr) -> io::Result<Self> {
-        Self::open_at(&self.fd, name)
-    }
-
-    fn open_at(at: impl AsFd, name: &OsStr) -> io::Result<Self> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(Self {
-            fd: rustix::fs::openat(at, name, flags, Mode::empty())?,
-        })
+    pub(crate) fn open_dir(&self, name: &OsStr) -> Result<Self, Obstacle> {
+        let fd = open_folder(&self.fd, name, OFlags::RDONLY)?;
+        Ok(Self { fd })
     }
 
     pub(crate) fn stat(&self) -> io::Result<Stat> {
@@ -57,23 +68,28 @@ impl Dir {
     }
 
     /// Describes `name` itself, also when it is a link.
-    pub(crate) fn look(&self, name: &OsStr) -> io::Result<Stat> {
-        look_at(&self.fd, name)
+    pub(crate) fn look(&self, name: &OsStr) -> Result<Stat, Obstacle> {
+        Ok(look_at(&self.fd, name)?)
     }
 
-    /// The names in the folder, in a fixed order. macOS keeps extra data in
-    /// `._name` files on some volumes and deletes them along with `name`, so
-    /// those come first.
-    pub(crate) fn names(&self) -> io::Result<Vec<OsString>> {
+    /// The names in the folder, in a fixed order; [`Obstacle::TooMany`] when
+    /// there are more than `limit`. macOS keeps extra data in `._name` files
+    /// on some volumes and deletes them along with `name`, so those come
+    /// first.
+    pub(crate) fn names(&self, limit: usize) -> Result<Vec<OsString>, Obstacle> {
         let mut names = Vec::new();
-        for entry in rustix::fs::Dir::read_from(&self.fd)? {
-            let entry = entry?;
+        for entry in rustix::fs::Dir::read_from(&self.fd).map_err(io::Error::from)? {
+            let entry = entry.map_err(io::Error::from)?;
             let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                names.push(OsStr::from_bytes(name).to_owned());
+            if name == b"." || name == b".." {
+                continue;
             }
+            if names.len() >= limit {
+                return Err(Obstacle::TooMany);
+            }
+            names.push(OsStr::from_bytes(name).to_owned());
         }
-        names.sort_by_key(|name| (!name.as_bytes().starts_with(b"._"), name.clone()));
+        names.sort_by_cached_key(|name| (!name.as_bytes().starts_with(b"._"), name.clone()));
         Ok(names)
     }
 
@@ -93,10 +109,10 @@ impl Dir {
 
     /// Opens a file for writing. Does not follow a link, and does not wait
     /// if the name has become a pipe.
-    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<File> {
+    pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, Obstacle> {
         let flags =
             OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty())?;
+        let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(swapped)?;
         Ok(File::from(fd))
     }
 
@@ -109,12 +125,12 @@ impl Dir {
         held: Option<File>,
         expected: &Stat,
         new_name: &str,
-    ) -> Result<(), Obstacle> {
+    ) -> Result<(), NotDiscarded> {
         if self.look(name)?.id != expected.id {
-            return Err(Obstacle::Changed);
+            return Err(Obstacle::Changed.into());
         }
-        let new_name = OsStr::new(new_name);
-        rustix::fs::renameat(&self.fd, name, &self.fd, new_name).map_err(io::Error::from)?;
+        let new = OsStr::new(new_name);
+        rustix::fs::renameat(&self.fd, name, &self.fd, new).map_err(io::Error::from)?;
         // FAT volumes on a Mac number a file by its first block or its place
         // in the folder, so an emptied or renamed file has a new number. The
         // open file knows it; without one, the number must be the same.
@@ -122,13 +138,20 @@ impl Dir {
             Some(file) => stat_of(file).map_err(Obstacle::from),
             None => Ok(expected.clone()),
         }
-        .and_then(|renamed| self.remove_renamed(new_name, &renamed));
-        if outcome.is_err() && self.look(name).is_err() {
-            // Best effort: the error in hand is the one that matters.
-            let _ = rustix::fs::renameat(&self.fd, new_name, &self.fd, name);
-        }
+        .and_then(|renamed| self.remove_renamed(new, &renamed));
         drop(held);
-        outcome
+        outcome.map_err(|why| NotDiscarded {
+            why,
+            left_as: (!self.put_back(new, name)).then(|| new_name.to_owned()),
+        })
+    }
+
+    /// Gives a renamed entry its name back. False when something else has
+    /// that name by now, or when the filesystem cannot promise not to replace
+    /// it.
+    pub(crate) fn put_back(&self, new_name: &OsStr, name: &OsStr) -> bool {
+        let flags = RenameFlags::NOREPLACE;
+        rustix::fs::renameat_with(&self.fd, new_name, &self.fd, name, flags).is_ok()
     }
 
     fn remove_renamed(&self, name: &OsStr, expected: &Stat) -> Result<(), Obstacle> {
@@ -151,6 +174,36 @@ impl Dir {
     /// What the filesystem and the drive under this folder may keep.
     pub(crate) fn volume_doubts(&self) -> BTreeSet<Remains> {
         os::volume_doubts(&self.fd)
+    }
+}
+
+/// Opens a folder, never a link to one.
+fn open_folder(at: impl AsFd, name: &OsStr, access: OFlags) -> Result<OwnedFd, Obstacle> {
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::openat(at, name, flags, Mode::empty()).map_err(swapped)
+}
+
+/// These errors mean a link, or something that is no folder or file, where
+/// there was one a moment ago.
+fn swapped(error: Errno) -> Obstacle {
+    match error {
+        Errno::LOOP | Errno::NOTDIR | Errno::NXIO => Obstacle::Changed,
+        error => io::Error::from(error).into(),
+    }
+}
+
+/// Splits a chosen path into its real folder and its name. The name itself is
+/// not resolved: if it is a link, the plan must see that.
+pub(crate) fn resolve(path: &Path) -> Result<(PathBuf, OsString), Obstacle> {
+    let path = std::path::absolute(path)?;
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        return Ok((fs::canonicalize(parent)?, name.to_owned()));
+    }
+    // `/`, or a path that ends in `..`.
+    let real = fs::canonicalize(path)?;
+    match (real.parent(), real.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent.to_owned(), name.to_owned())),
+        _ => Err(Obstacle::FilesystemRoot),
     }
 }
 
@@ -181,7 +234,7 @@ pub(crate) fn stat_of(file: &File) -> io::Result<Stat> {
     clippy::cast_possible_truncation,
     trivial_numeric_casts
 )]
-fn describe(stat: &rustix::fs::Stat, mount: u64) -> Stat {
+fn describe(stat: &rustix::fs::Stat, mount: Option<u64>) -> Stat {
     let (blocked, compressed) = os::flags(stat);
     Stat {
         id: Id {
@@ -197,6 +250,7 @@ fn describe(stat: &rustix::fs::Stat, mount: u64) -> Stat {
         },
         size: stat.st_size as u64,
         modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+        changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
         links: stat.st_nlink as u64,
         allocated: (stat.st_blocks as u64).saturating_mul(512),
         compressed,
@@ -237,12 +291,10 @@ pub(crate) fn data_ranges(file: &File, size: u64) -> Option<Vec<Range<u64>>> {
 
 /// The folders that may not be erased on this system.
 pub(crate) fn protected(home: &Path) -> Vec<(PathBuf, Reach)> {
-    let tree = |path: &&str| (PathBuf::from(path), Reach::Tree(Obstacle::SystemFolder));
-    let itself = |path: &&str| (PathBuf::from(path), Reach::Itself(Obstacle::SystemFolder));
-    let homes = |path: &&str| (PathBuf::from(path), Reach::Homes);
-    let mut rules: Vec<_> = os::TREES.iter().map(tree).collect();
-    rules.extend(os::ITSELF.iter().map(itself));
-    rules.extend(os::HOMES.iter().map(homes));
+    let system = |path: &str| (PathBuf::from(path), Reach::Tree(Obstacle::SystemFolder));
+    let mut rules: Vec<_> = os::TREES.iter().map(|path| system(path)).collect();
+    rules.extend(os::OPEN.iter().map(|path| (path.into(), Reach::Open)));
+    rules.extend(os::HOMES.iter().map(|path| (path.into(), Reach::Homes)));
     rules.extend(
         os::IN_HOME
             .iter()

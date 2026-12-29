@@ -18,6 +18,9 @@
 //! the old name, which may stay readable in the folder or the filesystem's
 //! journal.
 //!
+//! A file with other names (hard links) is always left alone, because
+//! overwriting it would reach outside the chosen folder.
+//!
 //! Whole drives, partitions and free space are not handled here.
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]

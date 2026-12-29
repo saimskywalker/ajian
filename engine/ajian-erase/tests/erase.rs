@@ -11,6 +11,7 @@
 )]
 
 use std::fs::{self, File};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -22,9 +23,10 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("ajian-erase-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
+        // Random, and `create_dir` fails when it exists: ours and new.
+        let random = RandomState::new().hash_one(name);
+        let path = std::env::temp_dir().join(format!("ajian-erase-{name}-{random:016x}"));
+        fs::create_dir(&path).unwrap();
         Self(fs::canonicalize(path).unwrap())
     }
 
@@ -51,7 +53,7 @@ fn run(plan: &Plan) -> Report {
 }
 
 fn outcome<'a>(report: &'a Report, path: &Path) -> &'a Outcome {
-    let item = report.items.iter().find(|item| item.path == path);
+    let item = report.items.iter().find(|item| *item.path == *path);
     &item.expect("not in the report").outcome
 }
 
@@ -60,6 +62,7 @@ fn why_kept(report: &Report, path: &Path) -> Obstacle {
         Outcome::Kept {
             why,
             contents_lost: false,
+            left_as: None,
         } => why.clone(),
         other => panic!("{}: {other:?}", path.display()),
     }
@@ -82,7 +85,7 @@ fn a_plan_lists_and_touches_nothing_and_an_erase_removes_exactly_that() {
     assert_eq!(plan.items().count(), 5);
     assert_eq!(plan.total_bytes(), (3 << 20) + 6);
     assert_eq!(plan.skipped(), []);
-    assert_eq!(plan.phrase(), "LEBUR 5");
+    assert!(plan.phrase().starts_with("LEBUR 5 "));
     assert_eq!(fs::read(&small).unwrap(), b"secret");
     assert_eq!(fs::read(&big).unwrap(), vec![7; 3 << 20]);
 
@@ -101,7 +104,9 @@ fn the_wrong_phrase_touches_nothing() {
     let dir = TempDir::new("phrase");
     let file = dir.file("a.txt", b"still here");
     let plan = plan_of(&[&file]);
-    for typed in ["", "LEBUR", "LEBUR 2", "lebur 1", " LEBUR 1"] {
+    let phrase = plan.phrase();
+    let typed = ["", "LEBUR", "LEBUR 1", &phrase.to_lowercase(), &phrase[1..]];
+    for typed in typed {
         let result = erase(&plan, typed, &mut |_| ControlFlow::Continue(()));
         assert_eq!(result, Err(WrongPhrase));
     }
@@ -159,7 +164,6 @@ fn roots_home_and_system_folders_are_refused() {
             "/usr/bin",
             "/bin/ls",
             "/etc/hosts",
-            "/private",
             "/tmp",
             "/dev/null",
         ]
@@ -253,7 +257,25 @@ fn a_file_that_vanished_does_not_stop_the_rest() {
 }
 
 #[test]
-fn hard_links_need_an_opt_in() {
+fn the_phrase_belongs_to_one_plan() {
+    let dir = TempDir::new("which");
+    let one = dir.file("one.txt", b"same size");
+    let two = dir.file("two.txt", b"same size");
+    let phrase = plan_of(&[&one]).phrase();
+    assert_eq!(phrase, plan_of(&[&one]).phrase());
+    assert_ne!(phrase, plan_of(&[&two]).phrase());
+    // The same name with other contents is another plan too.
+    fs::remove_file(&one).unwrap();
+    fs::write(&one, b"other siz").unwrap();
+    let later = plan_of(&[&one]);
+    assert_ne!(phrase, later.phrase());
+    let result = erase(&later, &phrase, &mut |_| ControlFlow::Continue(()));
+    assert_eq!(result, Err(WrongPhrase));
+    assert_eq!(fs::read(&one).unwrap(), b"other siz");
+}
+
+#[test]
+fn a_file_with_other_names_is_left_alone() {
     let dir = TempDir::new("hardlink");
     let one = dir.file("d/one.txt", b"shared");
     let two = dir.0.join("d/two.txt");
@@ -261,24 +283,19 @@ fn hard_links_need_an_opt_in() {
     fs::hard_link(&one, &two).unwrap();
     fs::hard_link(&one, &outside).unwrap();
 
-    let plan_without = plan_of(&[&dir.0.join("d")]);
-    let why: Vec<_> = plan_without.skipped().iter().map(|s| &s.why).collect();
+    let direct = plan_of(&[&outside]);
+    assert_eq!(direct.items().count(), 0);
+    let plan = plan_of(&[&dir.0.join("d")]);
+    let why: Vec<_> = plan.skipped().iter().map(|s| &s.why).collect();
     assert_eq!(why, [&Obstacle::HardLinked { names: 3 }; 2]);
-    run(&plan_without);
-    assert_eq!(fs::read(&outside).unwrap(), b"shared");
-    assert_eq!(fs::read(&one).unwrap(), b"shared");
-
-    let options = Options {
-        overwrite_hard_links: true,
-        ..Options::default()
-    };
-    let plan_with = plan(&[dir.0.join("d")], &options).unwrap();
-    let report = run(&plan_with);
-    assert!(overwritten(outcome(&report, &one)));
-    assert!(overwritten(outcome(&report, &two)), "{report:?}");
-    assert!(!dir.0.join("d").exists());
-    // As the option says: the contents are gone under every name.
-    assert_eq!(fs::read(&outside).unwrap(), b"");
+    let report = run(&plan);
+    assert_eq!(
+        why_kept(&report, &dir.0.join("d")),
+        Obstacle::FolderNotEmpty
+    );
+    for name in [&one, &two, &outside] {
+        assert_eq!(fs::read(name).unwrap(), b"shared");
+    }
 }
 
 #[test]
@@ -332,7 +349,8 @@ fn stopping_keeps_the_rest() {
         *outcome(&report, &second),
         Outcome::Kept {
             why: Obstacle::Stopped,
-            contents_lost: true
+            contents_lost: true,
+            left_as: None,
         }
     );
     assert!(second.exists());
@@ -398,6 +416,56 @@ fn a_junction_is_removed_and_not_followed() {
 
 #[cfg(windows)]
 #[test]
+fn a_stream_cannot_be_chosen() {
+    let dir = TempDir::new("choosestream");
+    let file = dir.file("a.txt", b"x");
+    fs::write(dir.0.join("a.txt:hidden"), b"more").unwrap();
+    for name in ["a.txt:hidden", "a.txt::$DATA"] {
+        let plan = plan_of(&[&dir.0.join(name)]);
+        assert_eq!(plan.items().count(), 0);
+        assert_eq!(plan.skipped()[0].why, Obstacle::NotAFile, "{name}");
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"x");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_with_the_read_only_attribute_is_removed() {
+    let dir = TempDir::new("rofolder");
+    dir.file("d/a.txt", b"x");
+    let folder = dir.0.join("d");
+    let mut permissions = fs::metadata(&folder).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&folder, permissions).unwrap();
+    let report = run(&plan_of(&[&folder]));
+    assert_eq!(*outcome(&report, &folder), Outcome::FolderRemoved);
+    assert!(!folder.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_path_through_a_junction_is_planned_at_its_real_place() {
+    let dir = TempDir::new("through");
+    let real = dir.file("real/a.txt", b"x");
+    let junction = dir.0.join("way");
+    let plain = |path: &Path| {
+        path.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned()
+    };
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(plain(&junction))
+        .arg(plain(real.parent().unwrap()))
+        .status();
+    assert!(made.unwrap().success());
+    let plan = plan_of(&[&junction.join("A.TXT")]);
+    let paths: Vec<_> = plan.items().map(|item| item.path.to_path_buf()).collect();
+    assert_eq!(paths, [real]);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_named_stream_is_reported() {
     let dir = TempDir::new("stream");
     let file = dir.file("a.txt", b"x");
@@ -412,7 +480,7 @@ fn a_named_stream_is_reported() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use ajian_erase::ItemKind;
+    use ajian_erase::{ItemKind, Progress};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -475,6 +543,96 @@ mod unix {
         let report = run(&plan);
         assert_eq!(why_kept(&report, &planned), Obstacle::Changed);
         assert_eq!(fs::read(&victim).unwrap(), b"victim!");
+    }
+
+    #[test]
+    fn a_folder_further_up_swapped_for_a_link_leads_nowhere() {
+        let dir = TempDir::new("swapabove");
+        let planned = dir.file("up/mid/d/a.txt", b"planned");
+        let plan = plan_of(&[&planned]);
+        // Through the link it is even the same file.
+        fs::rename(dir.0.join("up"), dir.0.join("aside")).unwrap();
+        symlink(dir.0.join("aside"), dir.0.join("up")).unwrap();
+        assert_eq!(why_kept(&run(&plan), &planned), Obstacle::Changed);
+        assert_eq!(fs::read(&planned).unwrap(), b"planned");
+    }
+
+    #[test]
+    fn a_new_file_that_looks_the_same_is_not_the_same() {
+        let dir = TempDir::new("reused");
+        let file = dir.file("a.txt", b"one");
+        let plan = plan_of(&[&file]);
+        let date = fs::metadata(&file).unwrap().modified().unwrap();
+        // The same number even: written over in place, with the old date.
+        fs::write(&file, b"two").unwrap();
+        let open = File::options().write(true).open(&file).unwrap();
+        open.set_modified(date).unwrap();
+        drop(open);
+        assert_eq!(why_kept(&run(&plan), &file), Obstacle::Changed);
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+    }
+
+    /// Runs the plan and calls `then` once, when `done` says so.
+    fn run_with(plan: &Plan, done: impl Fn(Progress) -> bool, then: impl Fn()) -> Report {
+        let mut waiting = true;
+        erase(plan, &plan.phrase(), &mut |progress| {
+            if waiting && done(progress) {
+                waiting = false;
+                then();
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_that_can_no_longer_be_deleted_is_reported_as_lost() {
+        let dir = TempDir::new("lost");
+        dir.file("d/a.txt", b"a");
+        let full = dir.file("d/b.txt", b"contents");
+        // Nothing but a hole: cut off without a single write.
+        let hole = dir.0.join("d/c.bin");
+        File::create(&hole).unwrap().set_len(1 << 20).unwrap();
+        let folder = dir.0.join("d");
+        let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        let plan = plan_of(&[&folder]);
+        let report = run_with(&plan, |progress| progress.items_done == 1, || mode(0o555));
+        let administrator = File::create(folder.join("probe")).is_ok();
+        mode(0o755);
+        if administrator {
+            return;
+        }
+        for file in [&full, &hole] {
+            let Outcome::Kept {
+                contents_lost: true,
+                left_as: None,
+                ..
+            } = outcome(&report, file)
+            else {
+                panic!("{report:?}");
+            };
+            assert!(file.exists());
+        }
+    }
+
+    #[test]
+    fn a_file_that_grows_meanwhile_is_not_deleted() {
+        let dir = TempDir::new("grows");
+        let file = dir.file("a.txt", b"contents");
+        let grow = || {
+            let mut open = File::options().append(true).open(&file).unwrap();
+            open.write_all(b"!").unwrap();
+        };
+        let report = run_with(&plan_of(&[&file]), |progress| progress.bytes_done > 0, grow);
+        assert_eq!(
+            *outcome(&report, &file),
+            Outcome::Kept {
+                why: Obstacle::Changed,
+                contents_lost: true,
+                left_as: None,
+            }
+        );
+        assert!(file.exists());
     }
 
     #[test]

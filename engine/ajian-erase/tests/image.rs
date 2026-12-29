@@ -14,6 +14,7 @@
 )]
 
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,8 +42,10 @@ struct Disk {
 
 impl Disk {
     fn new(name: &str, filesystem: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ajian-image-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        // Random, and `create_dir` fails when it exists: ours and new.
+        let random = RandomState::new().hash_one(name);
+        let dir = std::env::temp_dir().join(format!("ajian-image-{name}-{random:016x}"));
+        fs::create_dir(&dir).unwrap();
         fs::create_dir_all(dir.join("holder/mnt")).unwrap();
         let dir = fs::canonicalize(dir).unwrap();
         let mut disk = Self {
@@ -199,6 +202,10 @@ fn erased(name: &str, filesystem: &str) -> ((usize, usize), Vec<Remains>) {
     disk.attach();
 
     let planned = plan(&[&folder], &Options::default()).unwrap();
+    assert_eq!(planned.skipped(), []);
+    // A second look, as `ajian-dev erase --confirm` takes, is the same plan.
+    let again = plan(&[&folder], &Options::default()).unwrap();
+    assert_eq!(planned.phrase(), again.phrase());
     let report = erase(&planned, &planned.phrase(), &mut |_| {
         ControlFlow::Continue(())
     })

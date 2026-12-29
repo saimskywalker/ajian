@@ -4,13 +4,14 @@
 //! For development, scripts and the benchmark. It is not a product and is
 //! never shipped.
 
+use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ajian_core::restore::{dest_holds_source, restore};
 use ajian_core::{Flow, Namer, Progress, ScanOptions};
-use ajian_erase::{Obstacle, Outcome};
+use ajian_erase::Outcome;
 use ajian_io::ImageFile;
 use ajian_model::{FoundItem, State};
 
@@ -25,8 +26,20 @@ usage:
                                           erase for good, with the phrase that was shown";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some((command, rest)) = args.split_first()
+        && command == "erase"
+    {
+        return finish(erase_command(rest));
+    }
+    // Only paths to erase have to work with every name there is.
+    let Some(words) = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return finish(Err("an argument is not valid text".to_owned()));
+    };
     let outcome = match words.as_slice() {
         ["scan", image] => list(Path::new(image), false),
         ["list", image] => list(Path::new(image), true),
@@ -34,17 +47,15 @@ fn main() -> ExitCode {
         ["recover", image, folder, "--all"] | ["recover", "--all", image, folder] => {
             recover(Path::new(image), Path::new(folder), true)
         }
-        ["erase", "--confirm", phrase, paths @ ..] if !paths.is_empty() => {
-            erase(paths, Some(phrase))
-        }
-        ["erase", first, rest @ ..] if ![*first].iter().chain(rest).any(|p| p.starts_with('-')) => {
-            erase(words.get(1..).unwrap_or_default(), None)
-        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
+    finish(outcome)
+}
+
+fn finish(outcome: Result<(), String>) -> ExitCode {
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -156,13 +167,27 @@ fn recover(image: &Path, folder: &Path, all: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `erase <path>...` or `erase --confirm <phrase> <path>...`.
+fn erase_command(args: &[OsString]) -> Result<(), String> {
+    let (phrase, paths) = match args {
+        [flag, phrase, paths @ ..] if flag == "--confirm" => (phrase.to_str(), paths),
+        paths => (None, paths),
+    };
+    let is_flag = |path: &OsString| path.as_encoded_bytes().starts_with(b"-");
+    if paths.is_empty() || paths.iter().any(is_flag) {
+        return Err(USAGE.to_owned());
+    }
+    let confirmed = args.first().is_some_and(|flag| flag == "--confirm");
+    erase(paths, confirmed.then(|| phrase.unwrap_or_default()))
+}
+
 /// Shows what erasing `paths` would do, and does it when `phrase` is given
-/// and still fits.
-fn erase(paths: &[&str], phrase: Option<&str>) -> Result<(), String> {
+/// and still fits. Fails when anything chosen is left alone.
+fn erase(paths: &[OsString], phrase: Option<&str>) -> Result<(), String> {
     let plan = ajian_erase::plan(paths, &ajian_erase::Options::default())
         .map_err(|error| error.to_string())?;
     for skipped in plan.skipped() {
-        eprintln!("left alone: {}: {:?}", skipped.path.display(), skipped.why);
+        eprintln!("left alone: {}: {:?}", shown(&skipped.path), skipped.why);
     }
     for warning in plan.warnings() {
         eprintln!(
@@ -170,30 +195,43 @@ fn erase(paths: &[&str], phrase: Option<&str>) -> Result<(), String> {
             warning.remains, warning.files
         );
     }
-    let Some(phrase) = phrase else {
+    let mut left = plan.skipped().len();
+    if let Some(phrase) = phrase {
+        let report = ajian_erase::erase(&plan, phrase, &mut |_| ControlFlow::Continue(()))
+            .map_err(|error| error.to_string())?;
+        for item in &report.items {
+            println!("{:?}\t{}", item.outcome, shown(&item.path));
+            let kept = matches!(item.outcome, Outcome::Kept { .. });
+            left = left.saturating_add(usize::from(kept));
+        }
+    } else {
         for item in plan.items() {
-            println!("{:?}\t{}\t{}", item.kind, item.size, item.path.display());
+            println!("{:?}\t{}\t{}", item.kind, item.size, shown(&item.path));
         }
         eprintln!(
             "{} bytes; nothing was changed. To erase: --confirm \"{}\"",
             plan.total_bytes(),
             plan.phrase()
         );
-        return Ok(());
-    };
-    let report = ajian_erase::erase(&plan, phrase, &mut |_| ControlFlow::Continue(()))
-        .map_err(|error| error.to_string())?;
-    let mut kept = 0u64;
-    for item in &report.items {
-        println!("{:?}\t{}", item.outcome, item.path.display());
-        // A folder that stays because of something in it is not a failure of
-        // its own.
-        let failed =
-            matches!(&item.outcome, Outcome::Kept { why, .. } if *why != Obstacle::FolderNotEmpty);
-        kept = kept.saturating_add(u64::from(failed));
     }
-    if kept > 0 {
-        return Err(format!("{kept} items could not be erased"));
+    if left > 0 {
+        return Err(format!("{left} items are left alone"));
     }
     Ok(())
+}
+
+/// A path for the terminal. A file name can hold control characters, which
+/// could move the cursor, or turn the direction of the text, to show
+/// something else.
+fn shown(path: &Path) -> String {
+    let mut text = String::new();
+    for c in path.to_string_lossy().chars() {
+        let turns = matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || turns {
+            text.extend(c.escape_unicode());
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }

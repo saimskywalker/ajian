@@ -1,9 +1,11 @@
 //! The first step: look, list, touch nothing.
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::{fmt, fs};
+use std::sync::Arc;
+use std::{fmt, io};
 
 use crate::guard::Guard;
 use crate::report::{ItemKind, Obstacle, Remains};
@@ -12,23 +14,46 @@ use crate::sys::{self, Dir, Id, Kind, Stat};
 /// How many folders deep the engine goes. Each level keeps a folder open.
 const MAX_DEPTH: usize = 100;
 
+/// How much one plan can hold, so that a huge folder is refused instead of
+/// filling the memory, now or halfway through the erase.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Room {
+    /// Items, erased or skipped.
+    pub(crate) entries: usize,
+    /// Bytes of their paths.
+    pub(crate) path_bytes: usize,
+}
+
+impl Room {
+    /// Around 400 MB of memory when full.
+    const PLAN: Self = Self {
+        entries: 500_000,
+        path_bytes: 128 << 20,
+    };
+
+    fn take(&mut self, path: &Path) -> Result<(), Obstacle> {
+        let left = |room: usize, used: usize| room.checked_sub(used).ok_or(Obstacle::TooMany);
+        *self = Self {
+            entries: left(self.entries, 1)?,
+            path_bytes: left(self.path_bytes, path.as_os_str().len())?,
+        };
+        Ok(())
+    }
+}
+
 /// Choices for a plan.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Where the app keeps its own data: sessions, settings, logs. These are
     /// never erased.
     pub app_data: Vec<PathBuf>,
-    /// Also erase files that have other names (hard links). Overwriting
-    /// destroys the contents under **every** name, also outside the chosen
-    /// folders. Without this they are left alone and listed as skipped.
-    pub overwrite_hard_links: bool,
 }
 
 /// One thing the plan would erase.
 #[derive(Debug, Clone)]
 pub struct Item {
     /// The real path, with links in the folders above resolved.
-    pub path: PathBuf,
+    pub path: Arc<Path>,
     /// What it is.
     pub kind: ItemKind,
     /// The size of its contents in bytes; zero for folders and links.
@@ -101,23 +126,58 @@ impl Plan {
             .fold(0, |sum, item| sum.saturating_add(item.size))
     }
 
-    /// What the user has to type to confirm: `LEBUR` and the number of items.
+    /// What the user has to type to confirm: `LEBUR`, the number of items,
+    /// and a short code that is different for every other plan.
     #[must_use]
     pub fn phrase(&self) -> String {
-        format!("LEBUR {}", self.items().count())
+        // Guards against mix-ups, not against forgery: a `Plan` cannot be
+        // made outside this crate.
+        let mut code = DefaultHasher::new();
+        for item in self.items() {
+            let seen = &item.seen;
+            item.path.hash(&mut code);
+            match item.kind {
+                // Dates of a folder change with its contents, listed anyway.
+                ItemKind::Folder => (0u8, seen.id).hash(&mut code),
+                ItemKind::File if seen.is_empty_file() => {
+                    (1u8, seen.modified, seen.changed).hash(&mut code);
+                }
+                ItemKind::File | ItemKind::Link => {
+                    let dates = (seen.modified, seen.changed);
+                    (2u8, seen.id, seen.size, dates).hash(&mut code);
+                }
+            }
+        }
+        let code = code.finish() & 0xFF_FFFF;
+        format!("LEBUR {} {code:06X}", self.items().count())
     }
 }
 
 /// Why no plan could be made at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
     /// The home folder is unknown, so it cannot be protected.
     HomeUnknown,
+    /// Something that must never be erased cannot be looked at, so it could
+    /// not be recognised.
+    Unprotected {
+        /// What should be protected.
+        path: PathBuf,
+        /// What went wrong.
+        kind: io::ErrorKind,
+    },
 }
 
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the home folder is unknown, so it cannot be protected")
+        match self {
+            Self::HomeUnknown => {
+                f.write_str("the home folder is unknown, so it cannot be protected")
+            }
+            Self::Unprotected { path, kind } => {
+                write!(f, "{path:?} cannot be protected: {kind}")
+            }
+        }
     }
 }
 
@@ -132,14 +192,11 @@ pub fn plan<P: AsRef<Path>>(paths: &[P], options: &Options) -> Result<Plan, Plan
     let home = std::env::home_dir()
         .filter(|home| !home.as_os_str().is_empty())
         .ok_or(PlanError::HomeUnknown)?;
-    Ok(plan_with(
-        paths,
-        options,
-        Guard::new(&home, &options.app_data),
-    ))
+    let guard = Guard::new(&home, &options.app_data)?;
+    Ok(plan_with(paths, guard, Room::PLAN))
 }
 
-pub(crate) fn plan_with<P: AsRef<Path>>(paths: &[P], options: &Options, guard: Guard) -> Plan {
+pub(crate) fn plan_with<P: AsRef<Path>>(paths: &[P], guard: Guard, mut room: Room) -> Plan {
     let mut plan = Plan {
         targets: Vec::new(),
         guard,
@@ -148,7 +205,7 @@ pub(crate) fn plan_with<P: AsRef<Path>>(paths: &[P], options: &Options, guard: G
     };
     let mut chosen = Vec::new();
     for path in paths {
-        match resolve(path.as_ref()) {
+        match sys::resolve(path.as_ref()) {
             Ok(found) => chosen.push(found),
             Err(why) => plan.skipped.push(Skipped {
                 path: path.as_ref().to_path_buf(),
@@ -157,39 +214,32 @@ pub(crate) fn plan_with<P: AsRef<Path>>(paths: &[P], options: &Options, guard: G
         }
     }
     // Shortest first, so a folder comes before what is in it.
-    chosen.sort_by_cached_key(|(parent, name)| parent.join(name));
+    chosen.sort_by_cached_key(|(parent, name)| (parent.components().count(), parent.join(name)));
     chosen.dedup();
+    let mut planned = HashSet::new();
     for (parent, name) in chosen {
         let path = parent.join(&name);
-        // Already part of a chosen folder.
-        if plan
-            .targets
-            .iter()
-            .filter_map(|target| target.items.first())
-            .any(|top| path.starts_with(&top.path))
-        {
-            continue;
-        }
-        if let Err(why) = plan.add_target(options, parent, &name) {
-            plan.skipped.push(Skipped { path, why });
+        match plan.look_through(&planned, room, parent, &name) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                planned.extend(found.target.items.iter().filter_map(number));
+                room = found.room;
+                plan.targets.push(found.target);
+                plan.skipped.extend(found.skipped);
+                for (remains, files) in found.doubts {
+                    let all = plan.doubts.entry(remains).or_default();
+                    *all = all.saturating_add(files);
+                }
+            }
+            Err(why) => plan.skipped.push(Skipped { path, why }),
         }
     }
     plan
 }
 
-/// Splits a chosen path into its real folder and its name. The name itself is
-/// not resolved: if it is a link, the plan must see that.
-fn resolve(path: &Path) -> Result<(PathBuf, OsString), Obstacle> {
-    let path = std::path::absolute(path)?;
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        return Ok((fs::canonicalize(parent)?, name.to_owned()));
-    }
-    // `/`, `C:\`, or a path that ends in `..`.
-    let real = fs::canonicalize(path)?;
-    match (real.parent(), real.file_name()) {
-        (Some(parent), Some(name)) => Ok((parent.to_owned(), name.to_owned())),
-        _ => Err(Obstacle::FilesystemRoot),
-    }
+/// The number a planned item can be recognised by.
+fn number(item: &Item) -> Option<Id> {
+    (!item.seen.is_empty_file()).then_some(item.seen.id)
 }
 
 /// Whether the path runs through a folder that a sync service is known to
@@ -212,17 +262,40 @@ pub(crate) fn looks_synced(path: &Path) -> bool {
     })
 }
 
+/// What a chosen item came to.
+struct Found {
+    target: Target,
+    skipped: Vec<Skipped>,
+    doubts: BTreeMap<Remains, u64>,
+    /// What is left for the next one.
+    room: Room,
+}
+
 impl Plan {
-    fn add_target(
-        &mut self,
-        options: &Options,
+    /// Looks through one chosen item. `None` when an item chosen before
+    /// covers it, by the same or another spelling.
+    fn look_through(
+        &self,
+        planned: &HashSet<Id>,
+        room: Room,
         parent: PathBuf,
         name: &OsStr,
-    ) -> Result<(), Obstacle> {
-        let dir = Dir::open(&parent)?;
+    ) -> Result<Option<Found>, Obstacle> {
+        let path = parent.join(name);
+        let covered = |target: &Target| {
+            let top = target.items.first();
+            top.is_some_and(|top| path.starts_with(&top.path))
+        };
+        if self.targets.iter().any(covered) {
+            return Ok(None);
+        }
+        let (dir, above) = Dir::open(&parent)?;
         let folder = dir.stat()?;
         let seen = dir.look(name)?;
-        self.guard.chosen(seen.id, &parent)?;
+        if !seen.is_empty_file() && planned.contains(&seen.id) {
+            return Ok(None);
+        }
+        self.guard.chosen(seen.id, &above)?;
         if seen.kind == Kind::Link {
             return Err(Obstacle::ChosenLink);
         }
@@ -230,28 +303,32 @@ impl Plan {
             return Err(Obstacle::SystemFolder);
         }
         let mut walk = Walk {
-            options,
             guard: &self.guard,
             items: Vec::new(),
-            skipped: &mut self.skipped,
-            doubts: &mut self.doubts,
+            skipped: Vec::new(),
+            doubts: BTreeMap::new(),
+            room,
         };
-        walk.item(&dir, &folder, &parent, name, 0)?;
-        self.targets.push(Target {
-            parent,
-            parent_id: folder.id,
-            items: walk.items,
-        });
-        Ok(())
+        walk.item(&dir, &folder, name, path, seen, 0)?;
+        Ok(Some(Found {
+            target: Target {
+                parent,
+                parent_id: folder.id,
+                items: walk.items,
+            },
+            skipped: walk.skipped,
+            doubts: walk.doubts,
+            room: walk.room,
+        }))
     }
 }
 
 struct Walk<'a> {
-    options: &'a Options,
     guard: &'a Guard,
     items: Vec<Item>,
-    skipped: &'a mut Vec<Skipped>,
-    doubts: &'a mut BTreeMap<Remains, u64>,
+    skipped: Vec<Skipped>,
+    doubts: BTreeMap<Remains, u64>,
+    room: Room,
 }
 
 impl Walk<'_> {
@@ -260,22 +337,19 @@ impl Walk<'_> {
         &mut self,
         dir: &Dir,
         folder: &Stat,
-        folder_path: &Path,
         name: &OsStr,
+        path: PathBuf,
+        seen: Stat,
         depth: usize,
     ) -> Result<(), Obstacle> {
-        let seen = dir.look(name)?;
         self.guard.inside(seen.id)?;
-        if !seen.same_volume(folder) {
-            return Err(Obstacle::MountPoint);
-        }
+        seen.check_volume(folder)?;
         if let Some(why) = &seen.blocked {
             return Err(why.clone());
         }
         if !dir.may_change() {
             return Err(Obstacle::ReadOnly);
         }
-        let path = folder_path.join(name);
         let (kind, size) = match seen.kind {
             Kind::File => (ItemKind::File, seen.size),
             Kind::Folder => (ItemKind::Folder, 0),
@@ -296,25 +370,34 @@ impl Walk<'_> {
                 if opened.id != seen.id {
                     return Err(Obstacle::Changed);
                 }
-                let names = child.names()?;
+                let names = child.names(self.room.entries)?;
                 Some((child, opened, names))
             }
         };
+        self.room.take(&path)?;
         self.items.push(Item {
-            path: path.clone(),
+            path: Arc::from(path.as_path()),
             kind,
             size,
             depth,
             seen,
         });
-        if let Some((child, opened, names)) = children {
-            for name in names {
-                if let Err(why) = self.item(&child, &opened, &path, &name, depth.saturating_add(1))
-                {
-                    self.skipped.push(Skipped {
-                        path: path.join(&name),
-                        why,
-                    });
+        let Some((child, opened, names)) = children else {
+            return Ok(());
+        };
+        for name in names {
+            let below = path.join(&name);
+            let done = child.look(&name).and_then(|seen| {
+                let depth = depth.saturating_add(1);
+                self.item(&child, &opened, &name, below.clone(), seen, depth)
+            });
+            match done {
+                Ok(()) => {}
+                // Half a list would be a wrong list.
+                Err(Obstacle::TooMany) => return Err(Obstacle::TooMany),
+                Err(why) => {
+                    self.room.take(&below)?;
+                    self.skipped.push(Skipped { path: below, why });
                 }
             }
         }
@@ -328,7 +411,7 @@ impl Walk<'_> {
         path: &Path,
         seen: &Stat,
     ) -> Result<(), Obstacle> {
-        if seen.links > 1 && !self.options.overwrite_hard_links {
+        if seen.links > 1 {
             return Err(Obstacle::HardLinked { names: seen.links });
         }
         if !dir.may_write(name) {

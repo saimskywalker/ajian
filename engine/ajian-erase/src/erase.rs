@@ -1,17 +1,18 @@
 //! The second step: act on a plan, and only on it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::{ControlFlow, Range};
-use std::path::PathBuf;
-use std::{fmt, fs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::plan::{Item, Plan, Target, looks_synced};
 use crate::report::{ItemKind, Obstacle, Outcome, Remains};
-use crate::sys::{self, Dir, Id};
+use crate::sys::{self, Dir, NotDiscarded};
 
 /// How much is written at a time.
 const CHUNK: usize = 1 << 20;
@@ -20,7 +21,7 @@ const CHUNK: usize = 1 << 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Erased {
     /// Where it was.
-    pub path: PathBuf,
+    pub path: Arc<Path>,
     /// What it was.
     pub kind: ItemKind,
     /// The size of its contents.
@@ -76,8 +77,10 @@ pub fn erase(
         return Err(WrongPhrase);
     }
     let mut run = Run {
-        report: Vec::new(),
-        wiped: HashMap::new(),
+        // All the memory the report needs, before anything is touched; the
+        // paths are shared with the plan.
+        report: Vec::with_capacity(plan.items().count()),
+        zeros: vec![0; CHUNK],
         done: Progress::default(),
         stopped: false,
         progress,
@@ -97,14 +100,11 @@ pub fn erase(
 /// the same place and the item may still be erased.
 fn open_parent(plan: &Plan, target: &Target) -> Result<Dir, Obstacle> {
     let top = target.items.first().ok_or(Obstacle::Missing)?;
-    if fs::canonicalize(&target.parent)? != target.parent {
-        return Err(Obstacle::Changed);
-    }
-    let dir = Dir::open(&target.parent)?;
+    let (dir, above) = Dir::open(&target.parent)?;
     if dir.stat()?.id != target.parent_id {
         return Err(Obstacle::Changed);
     }
-    plan.guard.chosen(top.seen.id, &target.parent)?;
+    plan.guard.chosen(top.seen.id, &above)?;
     Ok(dir)
 }
 
@@ -112,13 +112,24 @@ fn kept(why: Obstacle) -> Outcome {
     Outcome::Kept {
         why,
         contents_lost: false,
+        left_as: None,
+    }
+}
+
+/// The outcome for an item that could not be deleted.
+fn not_discarded(item: &Item, failure: NotDiscarded, contents_lost: bool) -> Outcome {
+    let place = |name: String| -> PathBuf { item.path.with_file_name(name) };
+    Outcome::Kept {
+        why: failure.why,
+        contents_lost,
+        left_as: failure.left_as.map(place),
     }
 }
 
 struct Run<'a> {
     report: Vec<Erased>,
-    /// Contents already overwritten in this run, for files with more names.
-    wiped: HashMap<Id, Outcome>,
+    /// A chunk of zeros to write.
+    zeros: Vec<u8>,
     done: Progress,
     stopped: bool,
     progress: &'a mut dyn FnMut(Progress) -> ControlFlow<()>,
@@ -133,7 +144,7 @@ impl Run<'_> {
 
     fn finish(&mut self, item: &Item, outcome: Outcome) {
         self.report.push(Erased {
-            path: item.path.clone(),
+            path: Arc::clone(&item.path),
             kind: item.kind,
             size: item.size,
             outcome,
@@ -167,10 +178,8 @@ impl Run<'_> {
                     None => kept(Obstacle::FilesystemRoot),
                     Some(name) => match item.kind {
                         ItemKind::File => self.file(dir, name, item),
-                        ItemKind::Link => link(dir, name, item).unwrap_or_else(kept),
-                        ItemKind::Folder => {
-                            self.folder(dir, name, item, contents).unwrap_or_else(kept)
-                        }
+                        ItemKind::Link => link(dir, name, item),
+                        ItemKind::Folder => self.folder(dir, name, item, contents),
                     },
                 }
             };
@@ -180,179 +189,191 @@ impl Run<'_> {
         all_gone
     }
 
-    fn folder(
-        &mut self,
-        dir: &Dir,
-        name: &OsStr,
-        item: &Item,
-        contents: &[Item],
-    ) -> Result<Outcome, Obstacle> {
-        let opened = dir
-            .open_dir(name)
-            .map_err(Obstacle::from)
-            .and_then(|child| {
-                // A folder's size and dates change as it is emptied; what counts
-                // is that it is the same folder.
-                if child.stat()?.id == item.seen.id {
-                    Ok(child)
-                } else {
-                    Err(Obstacle::Changed)
-                }
-            });
+    fn folder(&mut self, dir: &Dir, name: &OsStr, item: &Item, contents: &[Item]) -> Outcome {
+        let opened = dir.open_dir(name).and_then(|child| {
+            // A folder's size and dates change as it is emptied; what counts
+            // is that it is the same folder.
+            if child.stat()?.id == item.seen.id {
+                Ok(child)
+            } else {
+                Err(Obstacle::Changed)
+            }
+        });
         let child = match opened {
             Ok(child) => child,
             Err(why) => {
                 self.keep_all(contents, &why);
-                return Err(why);
+                return kept(why);
             }
         };
-        if !self.level(&child, contents) {
-            return Err(Obstacle::FolderNotEmpty);
-        }
-        // Also things that appeared after the plan was made.
-        if !child.names()?.is_empty() {
-            return Err(Obstacle::FolderNotEmpty);
+        let all_gone = self.level(&child, contents);
+        // Nothing may be left, also nothing that came after the plan.
+        match child.names(0) {
+            Ok(_) if all_gone => {}
+            Ok(_) | Err(Obstacle::TooMany) => return kept(Obstacle::FolderNotEmpty),
+            Err(why) => return kept(why),
         }
         drop(child);
-        dir.discard(name, None, &item.seen, &meaningless_name())?;
-        // A folder has no contents to lose, so a missing flush is no doubt.
-        let _ = dir.sync();
-        Ok(Outcome::FolderRemoved)
+        match dir.discard(name, None, &item.seen, &meaningless_name()) {
+            Ok(()) => {
+                // A folder has no contents to lose, so a missing flush is no
+                // doubt.
+                let _ = dir.sync();
+                Outcome::FolderRemoved
+            }
+            Err(failure) => not_discarded(item, failure, false),
+        }
     }
 
     fn file(&mut self, dir: &Dir, name: &OsStr, item: &Item) -> Outcome {
-        if let Some(outcome) = self.wiped.get(&item.seen.id) {
-            // Another name of contents this run has already overwritten.
-            return match dir.discard(name, None, &item.seen, &meaningless_name()) {
-                Ok(()) => outcome.clone(),
-                Err(why) => kept(why),
-            };
-        }
-        let mut file = match open_checked(dir, name, item) {
+        let file = match open_checked(dir, name, item) {
             Ok(file) => file,
             Err(why) => return kept(why),
         };
-        let before = self.done.bytes_done;
-        let mut doubts = dir.volume_doubts();
-        doubts.extend(sys::file_doubts(&file));
+        let mut wipe = Wipe {
+            run: self,
+            file,
+            touched: false,
+            doubts: dir.volume_doubts(),
+        };
         if looks_synced(&item.path) {
-            doubts.insert(Remains::SyncedFolder);
+            wipe.doubts.insert(Remains::SyncedFolder);
         }
-        let outcome = self
-            .overwrite(&mut file, item, &mut doubts)
-            .and_then(|overwritten| {
-                file.set_len(0)?;
-                let now = sys::stat_of(&file)?;
-                dir.discard(name, Some(file), &now, &meaningless_name())?;
-                if !dir.sync().unwrap_or(false) {
-                    doubts.insert(Remains::NotFlushed);
-                }
-                let doubts: Vec<Remains> = doubts.iter().copied().collect();
-                Ok(match (overwritten, doubts.is_empty()) {
-                    (false, _) => Outcome::DeletedOnly(doubts),
-                    (true, true) => Outcome::Overwritten,
-                    (true, false) => Outcome::MayRemain(doubts),
-                })
-            });
-        match outcome {
-            Ok(outcome) => {
-                if item.seen.links > 1 {
-                    self.wiped.insert(item.seen.id, outcome.clone());
-                }
-                outcome
+        let overwritten = match wipe.contents(item) {
+            Ok(overwritten) => overwritten,
+            Err(why) => {
+                return Outcome::Kept {
+                    why,
+                    contents_lost: wipe.touched,
+                    left_as: None,
+                };
             }
-            Err(why) => Outcome::Kept {
-                why,
-                contents_lost: self.done.bytes_done != before,
-            },
+        };
+        let Wipe {
+            file,
+            touched,
+            mut doubts,
+            ..
+        } = wipe;
+        let discarded = sys::stat_of(&file)
+            .map_err(NotDiscarded::from)
+            .and_then(|now| dir.discard(name, Some(file), &now, &meaningless_name()));
+        if let Err(failure) = discarded {
+            return not_discarded(item, failure, touched);
+        }
+        if !dir.sync().unwrap_or(false) {
+            doubts.insert(Remains::NotFlushed);
+        }
+        let doubts: Vec<Remains> = doubts.into_iter().collect();
+        match (overwritten, doubts.is_empty()) {
+            (false, _) => Outcome::DeletedOnly(doubts),
+            (true, true) => Outcome::Overwritten,
+            (true, false) => Outcome::MayRemain(doubts),
         }
     }
+}
 
-    /// Overwrites the contents and flushes them to the drive. False when the
-    /// way the file is stored makes overwriting pointless.
-    fn overwrite(
-        &mut self,
-        file: &mut File,
-        item: &Item,
-        doubts: &mut BTreeSet<Remains>,
-    ) -> Result<bool, Obstacle> {
+/// A file whose contents are being destroyed.
+struct Wipe<'a, 'b> {
+    run: &'a mut Run<'b>,
+    file: File,
+    /// Set before the first change to the file. From then on its contents
+    /// count as lost, whatever happens.
+    touched: bool,
+    doubts: BTreeSet<Remains>,
+}
+
+impl Wipe<'_, '_> {
+    /// Overwrites the contents, flushes them to the drive and cuts the file
+    /// to zero length. False when the way the file is stored makes that
+    /// pointless; then the file is as it was.
+    fn contents(&mut self, item: &Item) -> Result<bool, Obstacle> {
         let size = item.size;
+        self.doubts.extend(sys::file_doubts(&self.file));
         if item.seen.compressed {
-            doubts.insert(Remains::Compressed);
+            self.doubts.insert(Remains::Compressed);
             return Ok(false);
         }
-        let mut allocated = sys::stat_of(file)?.allocated;
+        let mut allocated = sys::stat_of(&self.file)?.allocated;
         if allocated < size {
             // A new file may not have its blocks yet.
-            sys::sync(file)?;
-            allocated = sys::stat_of(file)?.allocated;
+            sys::sync(&self.file)?;
+            allocated = sys::stat_of(&self.file)?.allocated;
         }
+        let mut end = size;
         if allocated < size {
             // Writing into the holes would only take up space, perhaps more
             // than the drive has.
-            doubts.insert(Remains::Sparse);
-            match sys::data_ranges(file, size) {
-                Some(ranges) => {
-                    for range in ranges {
-                        self.zero(file, range)?;
-                    }
-                }
-                None => return Ok(false),
+            self.doubts.insert(Remains::Sparse);
+            let Some(ranges) = sys::data_ranges(&self.file, size) else {
+                return Ok(false);
+            };
+            for range in ranges {
+                self.zero(range, true)?;
             }
         } else {
-            self.zero(file, 0..size)?;
+            self.zero(0..size, true)?;
+            // Somebody else may be adding to it.
+            self.expect_size(size)?;
             // The rest of the last block can hold older contents.
-            if zeros(file, size..allocated, &mut |_| Ok(())).is_err() {
-                doubts.insert(Remains::BlockTail);
+            if self.zero(size..allocated, false).is_ok() {
+                end = allocated;
+            } else {
+                self.doubts.insert(Remains::BlockTail);
+                end = sys::stat_of(&self.file)?.size.min(allocated);
             }
         }
-        if !sys::sync(file)? {
-            doubts.insert(Remains::NotFlushed);
+        if !sys::sync(&self.file)? {
+            self.doubts.insert(Remains::NotFlushed);
         }
-        // Somebody else was still writing to it.
-        if sys::stat_of(file)?.size > size.max(allocated) {
-            return Err(Obstacle::Changed);
+        self.expect_size(end)?;
+        if end > 0 {
+            self.touched = true;
+            self.file.set_len(0)?;
+            self.expect_size(0)?;
         }
         Ok(true)
     }
 
-    fn zero(&mut self, file: &mut File, range: Range<u64>) -> Result<(), Obstacle> {
-        zeros(file, range, &mut |written| {
-            self.done.bytes_done = self.done.bytes_done.saturating_add(written);
-            self.tick();
-            if self.stopped {
-                return Err(Obstacle::Stopped);
-            }
+    fn expect_size(&self, size: u64) -> Result<(), Obstacle> {
+        if sys::stat_of(&self.file)?.size == size {
             Ok(())
-        })
+        } else {
+            Err(Obstacle::Changed)
+        }
     }
-}
 
-/// Writes zeros over `range`. One pass is enough (NIST SP 800-88), and zeros
-/// leave nothing that a later scan could take for a file.
-fn zeros(
-    file: &mut File,
-    range: Range<u64>,
-    wrote: &mut dyn FnMut(u64) -> Result<(), Obstacle>,
-) -> Result<(), Obstacle> {
-    let block = vec![0u8; CHUNK];
-    let mut left = range.end.saturating_sub(range.start);
-    if left == 0 {
-        return Ok(());
+    /// Writes zeros over `range`. One pass is enough (NIST SP 800-88), and
+    /// zeros leave nothing that a later scan could take for a file. Only a
+    /// range of `contents` counts as progress and can be stopped.
+    fn zero(&mut self, range: Range<u64>, contents: bool) -> Result<(), Obstacle> {
+        let mut left = range.end.saturating_sub(range.start);
+        if left == 0 {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(range.start))?;
+        self.touched = true;
+        while left > 0 {
+            let want = usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
+            let zeros = self.run.zeros.get(..want).unwrap_or(&self.run.zeros);
+            let written = match self.file.write(zeros) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(written) => u64::try_from(written).unwrap_or(left),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            left = left.saturating_sub(written);
+            if contents {
+                let done = &mut self.run.done.bytes_done;
+                *done = done.saturating_add(written);
+                self.run.tick();
+                if self.run.stopped {
+                    return Err(Obstacle::Stopped);
+                }
+            }
+        }
+        Ok(())
     }
-    file.seek(SeekFrom::Start(range.start))?;
-    while left > 0 {
-        let want = usize::try_from(left).map_or(CHUNK, |left| left.min(CHUNK));
-        let written = match file.write(block.get(..want).unwrap_or(&block)) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-            Ok(written) => u64::try_from(written).unwrap_or(left),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        left = left.saturating_sub(written);
-        wrote(written)?;
-    }
-    Ok(())
 }
 
 /// Opens a planned file for writing, and makes sure through the open file
@@ -368,17 +389,23 @@ fn open_checked(dir: &Dir, name: &OsStr, item: &Item) -> Result<File, Obstacle> 
     Ok(file)
 }
 
-fn link(dir: &Dir, name: &OsStr, item: &Item) -> Result<Outcome, Obstacle> {
-    if !dir.look(name)?.unchanged(&item.seen) {
-        return Err(Obstacle::Changed);
+fn link(dir: &Dir, name: &OsStr, item: &Item) -> Outcome {
+    match dir.look(name) {
+        Ok(now) if now.unchanged(&item.seen) => {}
+        Ok(_) => return kept(Obstacle::Changed),
+        Err(why) => return kept(why),
     }
-    dir.discard(name, None, &item.seen, &meaningless_name())?;
-    let _ = dir.sync();
-    Ok(Outcome::DeletedOnly(Vec::new()))
+    match dir.discard(name, None, &item.seen, &meaningless_name()) {
+        Ok(()) => {
+            let _ = dir.sync();
+            Outcome::DeletedOnly(Vec::new())
+        }
+        Err(failure) => not_discarded(item, failure, false),
+    }
 }
 
 /// A name that says nothing and that nobody can guess: 32 random hex digits.
-fn meaningless_name() -> String {
+pub(crate) fn meaningless_name() -> String {
     // The standard library seeds each `RandomState` from the system.
     let half = |salt: u8| RandomState::new().hash_one(salt);
     format!("{:016x}{:016x}", half(0), half(1))
