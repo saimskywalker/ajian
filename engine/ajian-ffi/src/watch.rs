@@ -25,8 +25,11 @@
 //!   A card without any, such as an empty one, counts as changed at once.
 //! - Sectors that cannot be read say nothing. When too little is left to
 //!   decide, that read fails and the next one asks again with other places;
-//!   nothing unproven is given out. After [`MAX_TOO_LITTLE`] times in a row
-//!   the drive counts as gone: it does not answer in any useful way.
+//!   nothing unproven is given out.
+//! - A drive that does not say which card it holds is asked again after a
+//!   moment, and the read fails when it still does not. After [`MAX_WAITS`]
+//!   moments without one clear answer in between it counts as gone, or a
+//!   scan would crawl on for days.
 //!
 //! What stays possible is a card that is equal in every sector compared: one
 //! written from the same image, or two nearly empty cards that also have the
@@ -78,8 +81,9 @@ pub(crate) trait Reader: Send + Sync {
 /// How often a drive is asked before "not ready" means that it is empty.
 pub(crate) const READY_TRIES: u32 = 16;
 
-/// How often in one question it may say that the media has changed.
-pub(crate) const CHANGED_TRIES: u32 = 4;
+/// How often one question may be answered without a count, by "the media has
+/// changed" or an error that says nothing.
+pub(crate) const UNCLEAR_TRIES: u32 = 4;
 
 /// Why a read gave nothing.
 #[derive(Debug)]
@@ -99,8 +103,14 @@ const SPREAD: u64 = 12;
 /// comparison tries no more: each can take a failing drive several seconds.
 const MAX_UNREADABLE: usize = 4;
 
-/// How many comparisons in a row may find too little to decide.
-const MAX_TOO_LITTLE: u32 = 5;
+/// How many moments a drive may take to give a clear answer: about ten
+/// seconds of waiting. Waits are counted and not the time, so that a computer
+/// that slept does not use them up, and not the failures, of which a drive
+/// that starts anew can give many in a second.
+const MAX_WAITS: u32 = 40;
+
+/// How many moments to wait after a comparison that decided nothing.
+const WAITS_UNDECIDED: u32 = 4;
 
 /// How often the comparison starts again because the count rose meanwhile.
 const ROUNDS: usize = 8;
@@ -140,8 +150,6 @@ struct Known {
     cleared: u32,
     /// Remembered places that could not be read any more.
     unreadable: Vec<u64>,
-    /// How many comparisons in a row found too little.
-    too_little: u32,
 }
 
 impl Known {
@@ -162,6 +170,15 @@ pub(crate) struct Watch {
     /// How often the drive said that the media has changed. Counted here
     /// because one that says so need not raise its own count.
     doubts: AtomicU32,
+    /// Held while the drive does one thing, until what it said about its
+    /// card is noted. It says so only once, to whoever asks first: another
+    /// read must not find everything in order before that is noted. Windows
+    /// does one thing at a time on such a handle anyway, so nobody waits
+    /// longer for this.
+    turn: Mutex<()>,
+    /// The moments waited since the last clear answer. Held while waiting,
+    /// so that several threads do not use them up at the same time.
+    waits: Mutex<u32>,
     samples: Vec<Sample>,
 }
 
@@ -183,6 +200,8 @@ impl Watch {
                 ..Known::default()
             }),
             doubts: AtomicU32::new(0),
+            turn: Mutex::new(()),
+            waits: Mutex::new(0),
             samples: Vec::new(),
         };
         // The spread ones first: on a stick whose first sector is the bad
@@ -291,7 +310,7 @@ impl Watch {
                         "the drive started anew while it was being opened".to_owned(),
                     ));
                 }
-                self.settle(drive)?;
+                self.compare_card(drive)?;
                 continue;
             }
             let data = match data {
@@ -319,14 +338,59 @@ impl Watch {
         let mut data = vec![0u8; self.block];
         // Like every other read, through a buffer that starts where the
         // drive wants it to.
-        match Aligned::new(drive, self.block).read_at(offset, &mut data) {
-            Ok(read) if read == data.len() => {
+        let aligned = Aligned::new(drive, self.block);
+        match self.in_turn(|| aligned.read_at(offset, &mut data)) {
+            (_, true) => Block::Restarted,
+            (Ok(read), _) if read == data.len() => {
                 blank_marks(&mut data);
                 blank_dates(&mut data, kind);
                 Block::Data(data)
             }
-            Err(error) if self.is_restart(&error) => Block::Restarted,
             _ => Block::Unreadable,
+        }
+    }
+
+    /// Reads, and notes what an error says about the card before any other
+    /// read can be checked. Also returns whether it was such an error.
+    fn in_turn(
+        &self,
+        read: impl FnOnce() -> ajian_io::Result<usize>,
+    ) -> (ajian_io::Result<usize>, bool) {
+        let _turn = lock(&self.turn);
+        let result = read();
+        let restart = result.as_ref().is_err_and(|error| self.is_restart(error));
+        (result, restart)
+    }
+
+    /// Asks for the count once, and notes a doubt as [`Self::in_turn`] does.
+    fn ask(&self) -> (Count, u32) {
+        let _turn = lock(&self.turn);
+        let count = self.reader.count();
+        if count == Count::Changed {
+            self.doubt();
+        }
+        (count, self.doubts.load(Ordering::Acquire))
+    }
+
+    /// Waits a moment for a drive that gave no clear answer.
+    fn wait(&self) {
+        let mut waits = lock(&self.waits);
+        self.reader.pause();
+        *waits = waits.saturating_add(1);
+    }
+
+    /// Notes a clear answer about the card.
+    fn answered(&self) {
+        *lock(&self.waits) = 0;
+    }
+
+    /// What `stop` means after all that was waited: a drive that never gives
+    /// a clear answer is given up.
+    fn unless_given_up(&self, stop: Stop) -> Stop {
+        if matches!(stop, Stop::Unsure(_)) && *lock(&self.waits) >= MAX_WAITS {
+            Stop::Gone
+        } else {
+            stop
         }
     }
 
@@ -353,23 +417,22 @@ impl Watch {
     /// The count now, and the doubts until then. Waits a little for a drive
     /// that is not ready or gives no count.
     fn look(&self) -> Result<Seen, Stop> {
-        let mut changed = 0u32;
+        let mut unclear = 0u32;
         for number in 0..READY_TRIES {
             if number > 0 {
-                self.reader.pause();
+                self.wait();
             }
-            match self.reader.count() {
-                Count::Is(count) => return Ok((count, self.doubts.load(Ordering::Acquire))),
-                Count::NotReady => {}
-                Count::Changed => {
-                    self.doubt();
-                    changed = changed.saturating_add(1);
-                    if changed >= CHANGED_TRIES {
-                        return Err(Stop::Unsure(STARTS_ANEW.to_owned()));
-                    }
-                }
+            let (count, doubts) = self.ask();
+            let why = match count {
+                Count::Is(count) => return Ok((count, doubts)),
                 Count::Gone => return Err(Stop::Gone),
-                Count::Failed(why) => return Err(Stop::Unsure(why)),
+                Count::NotReady => continue,
+                Count::Changed => STARTS_ANEW.to_owned(),
+                Count::Failed(why) => why,
+            };
+            unclear = unclear.saturating_add(1);
+            if unclear >= UNCLEAR_TRIES {
+                return Err(Stop::Unsure(why));
             }
         }
         Err(Stop::Gone)
@@ -382,23 +445,33 @@ impl Watch {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Stop> {
+        self.read_certain(drive, offset, buf)
+            .map_err(|stop| self.unless_given_up(stop))
+    }
+
+    fn read_certain(&self, drive: &dyn ReadAt, offset: u64, buf: &mut [u8]) -> Result<usize, Stop> {
         for number in 1..=TRIES {
             let before = lock(&self.known).seen();
-            let result = drive.read_at(offset, buf);
-            let restart = result.as_ref().is_err_and(|error| self.is_restart(error));
+            let (result, restart) = self.in_turn(|| drive.read_at(offset, buf));
             let now = match (self.look(), result) {
                 (Ok(now), result) => {
                     // No card was changed between the two counts.
                     if now == before && !restart {
+                        self.answered();
                         return result.map_err(Stop::Read);
                     }
                     if now != before {
-                        self.settle(drive)?;
+                        self.compare_card(drive)?;
                     }
                     result
                 }
                 // The drive itself said more.
-                (Err(Stop::Unsure(_)), Err(error)) if !restart => return Err(Stop::Read(error)),
+                (Err(stop @ Stop::Unsure(_)), Err(error)) if !restart => {
+                    return Err(match self.unless_given_up(stop) {
+                        Stop::Gone => Stop::Gone,
+                        _ => Stop::Read(error),
+                    });
+                }
                 (Err(stop), _) => return Err(stop),
             };
             // The card is the right one, so the error is about this place.
@@ -415,9 +488,15 @@ impl Watch {
     /// Makes certain that the card is the one that was opened, whatever the
     /// count says by now.
     pub(crate) fn settle(&self, drive: &dyn ReadAt) -> Result<(), Stop> {
+        self.compare_card(drive)
+            .map_err(|stop| self.unless_given_up(stop))
+    }
+
+    fn compare_card(&self, drive: &dyn ReadAt) -> Result<(), Stop> {
         let mut known = lock(&self.known);
         let mut now = self.look()?;
         if now == known.seen() {
+            self.answered();
             return Ok(());
         }
         if !self.samples.iter().any(|sample| sample.telling) {
@@ -428,11 +507,14 @@ impl Watch {
             match self.compare(drive, now, &mut known.unreadable, &mut failed)? {
                 Compared::Same => {
                     (known.count, known.cleared) = now;
-                    known.too_little = 0;
+                    self.answered();
                     return Ok(());
                 }
                 Compared::TooLittle => return Err(self.too_little(&mut known, failed)),
-                Compared::Changed(seen) => now = seen,
+                Compared::Changed(seen) => {
+                    self.wait();
+                    now = seen;
+                }
             }
         }
         Err(Stop::Unsure(STARTS_ANEW.to_owned()))
@@ -441,9 +523,8 @@ impl Watch {
     /// Notes that a comparison in which `failed` places turned out to be
     /// unreadable decided nothing.
     fn too_little(&self, known: &mut Known, failed: usize) -> Stop {
-        known.too_little = known.too_little.saturating_add(1);
-        if known.too_little >= MAX_TOO_LITTLE {
-            return Stop::Gone;
+        for _ in 0..WAITS_UNDECIDED {
+            self.wait();
         }
         let left = self
             .samples
@@ -456,6 +537,24 @@ impl Watch {
         Stop::Unsure("too little of the drive can be read to know its card".to_owned())
     }
 
+    /// The size of the disk now. A drive that starts anew may count its
+    /// cards before it knows it, so it gets as long as for being ready.
+    fn size_now(&self) -> Option<u64> {
+        for number in 0..READY_TRIES {
+            if number > 0 {
+                self.wait();
+            }
+            let size = {
+                let _turn = lock(&self.turn);
+                self.reader.size()
+            };
+            if size.is_some() {
+                return size;
+            }
+        }
+        None
+    }
+
     /// Compares size and samples while the count stays `now`. Leaves out the
     /// places in `unreadable`; adds to them, and counts in `failed` how many.
     fn compare(
@@ -465,7 +564,7 @@ impl Watch {
         unreadable: &mut Vec<u64>,
         failed: &mut usize,
     ) -> Result<Compared, Stop> {
-        match self.reader.size() {
+        match self.size_now() {
             Some(size) if size == self.size => {}
             Some(_) => return Err(Stop::Gone),
             None => return Ok(Compared::TooLittle),
@@ -637,6 +736,10 @@ pub(crate) mod tests {
         pub(crate) next: Option<Vec<u8>>,
         /// Reads that fail with [`RESTARTED`].
         restarted: u32,
+        /// How often the size is not known yet.
+        sizeless: u32,
+        /// Runs between the next [`RESTARTED`] and the moment it is noted.
+        before_noted: Option<Box<dyn FnOnce() + Send>>,
         pauses: u32,
         reads: usize,
     }
@@ -701,12 +804,23 @@ pub(crate) mod tests {
         }
 
         fn size(&self) -> Option<u64> {
-            Some(ReadAt::size(self))
+            let mut fake = lock(&self.0);
+            if fake.sizeless > 0 {
+                fake.sizeless -= 1;
+                return None;
+            }
+            u64::try_from(fake.card.len()).ok()
         }
 
         fn count_of_error(&self, error: &io::Error) -> Count {
             match error.raw_os_error() {
-                Some(RESTARTED) => Count::Changed,
+                Some(RESTARTED) => {
+                    let before = lock(&self.0).before_noted.take();
+                    if let Some(before) = before {
+                        before();
+                    }
+                    Count::Changed
+                }
                 _ => Count::Failed(error.to_string()),
             }
         }
@@ -896,25 +1010,121 @@ pub(crate) mod tests {
     fn an_answer_that_says_nothing_fails_the_read_only() {
         let slot = Slot::new(card(1));
         let watch = watch(&slot);
-        slot.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned())].into());
+        slot.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned()); 5].into());
         assert!(matches!(read(&watch, &slot), Err(Stop::Unsure(_))));
+        // Asked once more it is only one failed answer, and then a count.
         assert!(read(&watch, &slot).is_ok());
         slot.set(|fake| fake.answers = vec![Count::Gone].into());
         assert!(matches!(read(&watch, &slot), Err(Stop::Gone)));
     }
 
+    /// Reads until the drive is given up; how many reads failed before.
+    fn reads_until_gone(watch: &Watch, slot: &Slot) -> u32 {
+        let mut failed = 0;
+        loop {
+            match read(watch, slot) {
+                Err(Stop::Gone) => return failed,
+                Err(_) => failed += 1,
+                Ok(_) => panic!("data without knowing the card"),
+            }
+            assert!(failed < 100, "never given up");
+        }
+    }
+
     #[test]
-    fn a_drive_that_never_settles_gives_nothing_and_is_not_given_up() {
+    fn a_drive_that_never_gives_a_clear_answer_is_given_up_in_the_end() {
+        type Trouble = fn(&mut Fake);
+        let never: [Trouble; 5] = [
+            |fake| fake.answers = vec![Count::Changed; 9999].into(),
+            |fake| fake.answers = vec![Count::Failed("no".to_owned()); 9999].into(),
+            // The place is unreadable as well.
+            |fake| {
+                fake.answers = vec![Count::Failed("no".to_owned()); 9999].into();
+                fake.bad = vec![8192];
+            },
+            |fake| fake.restarted = u32::MAX,
+            // The count rises with every question.
+            |fake| fake.answers = (1..9999).map(Count::Is).collect(),
+        ];
+        for trouble in never {
+            let slot = Slot::new(card(1));
+            let watched = watch(&slot);
+            slot.set(trouble);
+            let failed = reads_until_gone(&watched, &slot);
+            assert!(failed >= 3, "{failed}");
+            // At least the ten seconds, and not much longer.
+            let waited = lock(&slot.0).pauses;
+            assert!((MAX_WAITS..MAX_WAITS + 20).contains(&waited), "{waited}");
+        }
+    }
+
+    #[test]
+    fn a_clear_answer_gives_a_drive_all_its_time_again() {
         let slot = Slot::new(card(1));
-        let watch = watch(&slot);
-        slot.set(|fake| fake.restarted = u32::MAX);
-        assert!(matches!(read(&watch, &slot), Err(Stop::Unsure(_))));
-        // The count rises with every question.
+        let watched = watch(&slot);
+        for _ in 0..20 {
+            for _ in 0..5 {
+                slot.set(|fake| fake.answers = vec![Count::Changed; 4].into());
+                assert!(matches!(read(&watched, &slot), Err(Stop::Unsure(_))));
+            }
+            assert!(read(&watched, &slot).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_drive_that_counts_before_it_knows_its_size_is_waited_for() {
+        let slot = Slot::new(card(1));
+        let watched = watch(&slot);
         slot.set(|fake| {
-            fake.restarted = 0;
-            fake.answers = (1..200).map(Count::Is).collect();
+            fake.count += 1;
+            fake.sizeless = 10;
         });
-        assert!(matches!(read(&watch, &slot), Err(Stop::Unsure(_))));
+        assert!(read(&watched, &slot).is_ok());
+        // Longer than one read waits, but not for ever.
+        slot.set(|fake| {
+            fake.count += 1;
+            fake.sizeless = 20;
+        });
+        assert!(matches!(read(&watched, &slot), Err(Stop::Unsure(_))));
+        assert!(read(&watched, &slot).is_ok());
+        slot.set(|fake| {
+            fake.count += 1;
+            fake.sizeless = u32::MAX;
+        });
+        assert!(reads_until_gone(&watched, &slot) >= 1);
+    }
+
+    /// The drive says once that its card was changed, to the read of one
+    /// thread, and does not count it. Before that thread has noted it,
+    /// another one reads.
+    #[test]
+    fn no_read_is_found_in_order_before_an_error_is_noted() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let slot = Slot::new(card(1));
+        let watched = Arc::new(watch(&slot));
+        let (failed, has_failed) = mpsc::channel();
+        let (done, is_done) = mpsc::channel();
+        slot.set(|fake| {
+            fake.card = card(2);
+            fake.restarted = 1;
+            fake.before_noted = Some(Box::new(move || {
+                failed.send(()).unwrap();
+                // Time enough for the other read, if nothing stops it.
+                let _ = is_done.recv_timeout(Duration::from_millis(300));
+            }));
+        });
+        let first = {
+            let (watched, slot) = (Arc::clone(&watched), slot.clone());
+            thread::spawn(move || read(&watched, &slot))
+        };
+        has_failed.recv().unwrap();
+        let second = read(&watched, &slot);
+        let _ = done.send(());
+        assert!(matches!(second, Err(Stop::Gone)), "{second:?}");
+        assert!(matches!(first.join().unwrap(), Err(Stop::Gone)));
     }
 
     #[test]
@@ -938,7 +1148,7 @@ pub(crate) mod tests {
             slot.set(say);
             assert!(matches!(read(&watched, &slot), Err(Stop::Gone)));
         }
-        // One that never says anything else: no data, and not given up.
+        // One that goes on saying so for a moment: no data, and not given up.
         let slot = Slot::new(card(1));
         let watched = watch(&slot);
         slot.set(|fake| fake.answers = vec![Count::Changed; 99].into());
@@ -978,10 +1188,12 @@ pub(crate) mod tests {
             fake.bad = places;
             fake.count += 1;
         });
-        for _ in 1..MAX_TOO_LITTLE {
-            assert!(matches!(watched.settle(&slot), Err(Stop::Unsure(_))));
-        }
-        assert!(matches!(watched.settle(&slot), Err(Stop::Gone)));
+        let failed = (0..100).take_while(|_| {
+            let settled = watched.settle(&slot);
+            assert!(settled.is_err());
+            matches!(settled, Err(Stop::Unsure(_)))
+        });
+        assert_eq!(failed.count(), 9);
     }
 
     /// An empty FAT32 card whose root folder starts at sector 40 and holds
