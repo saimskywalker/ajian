@@ -15,9 +15,25 @@ abstract interface class Pickers {
   /// A video file for Rawa Rontek.
   Future<String?> pickVideoFile();
 
-  /// Shows [path] in Finder or Explorer.
+  /// Shows [path] in Finder, Explorer or the file manager.
   Future<void> reveal(String path);
 }
+
+/// The program that shows a folder on [os], a [Platform.operatingSystem].
+String fileManagerCommand(String os) => switch (os) {
+  'windows' => 'explorer',
+  'macos' => 'open',
+  // The desktop's own choice of file manager.
+  _ => 'xdg-open',
+};
+
+/// The endings to filter a file dialog by on [os]. GTK, on Linux, tells
+/// `.MP4` from `.mp4`, and cameras write the first.
+List<String> dialogExtensions(String os, List<String> extensions) => [
+  ...extensions,
+  if (os == 'linux')
+    for (final extension in extensions) extension.toUpperCase(),
+];
 
 class SystemPickers implements Pickers {
   const SystemPickers();
@@ -28,10 +44,16 @@ class SystemPickers implements Pickers {
   @override
   Future<String?> pickImageFile() async {
     final file = await openFile(
-      acceptedTypeGroups: const [
+      acceptedTypeGroups: [
         XTypeGroup(
           label: 'Disk image',
-          extensions: ['img', 'dd', 'iso', 'bin', 'dmg'],
+          extensions: dialogExtensions(Platform.operatingSystem, const [
+            'img',
+            'dd',
+            'iso',
+            'bin',
+            'dmg',
+          ]),
         ),
       ],
     );
@@ -41,8 +63,14 @@ class SystemPickers implements Pickers {
   @override
   Future<String?> pickVideoFile() async {
     final file = await openFile(
-      acceptedTypeGroups: const [
-        XTypeGroup(label: 'Video', extensions: ['mp4', 'mov']),
+      acceptedTypeGroups: [
+        XTypeGroup(
+          label: 'Video',
+          extensions: dialogExtensions(Platform.operatingSystem, const [
+            'mp4',
+            'mov',
+          ]),
+        ),
       ],
     );
     return file?.path;
@@ -50,9 +78,8 @@ class SystemPickers implements Pickers {
 
   @override
   Future<void> reveal(String path) async {
-    final command = Platform.isWindows ? 'explorer' : 'open';
     try {
-      await Process.run(command, [path]);
+      await Process.run(fileManagerCommand(Platform.operatingSystem), [path]);
     } on ProcessException {
       // Nothing to do: the path stays on screen for the user to open.
     }

@@ -84,7 +84,7 @@ void main() {
     await pumpRealApp(tester, drives: FakeDrives(supported: false));
 
     expect(find.text('Buka file image'), findsOneWidget);
-    expect(find.textContaining('menyusul di Windows'), findsOneWidget);
+    expect(find.textContaining('belum bisa membaca drive'), findsOneWidget);
     expect(find.text(_noDrives), findsNothing);
     expect(find.byTooltip('Periksa lagi'), findsNothing);
   });
