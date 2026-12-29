@@ -50,6 +50,11 @@ impl<'a> Reader<'a> {
         self.budget = self.budget.saturating_sub(n);
     }
 
+    /// How much work is left.
+    pub(crate) fn left(&self) -> u64 {
+        self.budget
+    }
+
     /// Whether the work allowed is used up. All reads are empty from then on.
     pub(crate) fn spent(&self) -> bool {
         self.budget == 0

@@ -951,6 +951,219 @@ fn parameter_sets_that_only_the_recording_has_inside_are_kept() {
     }
 }
 
+/// Puts `old` over `data` from `at` on, as when space on a card was used
+/// before.
+fn leave(data: &mut [u8], at: usize, old: &[u8]) {
+    data[at..at + old.len()].copy_from_slice(old);
+}
+
+#[test]
+fn remains_of_another_video_never_refuse_a_recording() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        // One key frame at the start only, several, and sets in the media.
+        for (group, sets_inside) in [(60, false), (12, false), (12, true), (60, true)] {
+            let spec = Spec {
+                codec,
+                group,
+                sets_inside,
+                ..SPEC
+            };
+            let (made, good) = pair(&spec);
+            let outside = pair(&Spec {
+                sets_inside: false,
+                ..spec.clone()
+            })
+            .1;
+            let other = make(&Spec {
+                frames: 40,
+                group: 5,
+                // No frame is as long as the one it is written over. If it
+                // were, it would look like the recording's own.
+                spare_set: true,
+                ..small(codec)
+            });
+            let old = |frames: usize, cut: usize| {
+                let (at, len) = other.video[frames - 1];
+                &other.data[other.media.0..at + len - len / 4 * cut]
+            };
+            // One key frame, and a longer piece with several, whole or cut off
+            // within a key frame, whose length then covers good frames.
+            for (frames, cut) in [(1, 0), (13, 0), (1, 1), (1, 3), (11, 1), (11, 3)] {
+                for place in [0, 1, 12, 30, 45] {
+                    let mut data = made.headless();
+                    let at = made.video[place].0;
+                    let room = data.len() - at;
+                    let old = old(frames, cut);
+                    let old = &old[..old.len().min(room)];
+                    leave(&mut data, at, old);
+                    for good in [&good, &outside] {
+                        let name =
+                            format!("{codec:?} {group} {sets_inside} {frames}-{cut} at {place}");
+                        let (file, report) = repair(&data, Some(&good.data))
+                            .unwrap_or_else(|error| panic!("{name}: {error}"));
+                        let found = samples(&file, 0);
+                        let own = made.video.iter().filter(|&&(at, len)| {
+                            let frame = &made.data[at..at + len];
+                            data[at..at + len] == *frame && found.contains(&frame)
+                        });
+                        let left = made
+                            .video
+                            .iter()
+                            .filter(|&&(at, len)| data[at..at + len] == made.data[at..at + len]);
+                        // The two beside the damage may be lost with it.
+                        assert!(own.count() + 2 >= left.count(), "{name}");
+                        assert!(doubts(&report), "{name}");
+                        let warned = report.guesses.contains(&Guess::SettingsNotConfirmed);
+                        // A picture that is cut off may not be recognised. It
+                        // is damage then, which the report names.
+                        assert!(warned || cut > 0, "{name}: {report:?}");
+                    }
+                }
+            }
+            // An older and longer recording behind the frames.
+            let mut data = made.headless();
+            data.resize(data.len() + 5000, 0);
+            for _ in 0..5 {
+                data.extend(&other.data[other.media.0..other.media.1]);
+            }
+            let (file, report) = repair(&data, Some(&good.data)).unwrap();
+            assert!(samples(&file, 0).len() >= 60 && doubts(&report));
+        }
+    }
+}
+
+#[test]
+fn a_recording_is_refused_only_when_most_of_it_speaks_against_the_reference() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let good = make(&Spec {
+            codec,
+            seed: 9,
+            ..SPEC
+        });
+        let reason = |data: &[u8]| match repair(data, Some(&good.data)) {
+            Err(Error::ReferenceMismatch(why)) => Some(why),
+            Ok((_, report)) => {
+                assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+                None
+            }
+            Err(other) => panic!("{other}"),
+        };
+        // Another size. The frames between two damaged places say nothing
+        // about it, but all others do.
+        let group = |group| Spec {
+            group,
+            ..small(codec)
+        };
+        let other = make(&group(20));
+        let mut data = other.headless();
+        for place in [5, 12] {
+            overwrite(&mut data, other.video[place].0 + 2, 700, 5);
+        }
+        let why = reason(&data).unwrap();
+        assert!(why.contains("1280x720"), "{why}");
+        // The end of a good recording behind an old one of three times its
+        // length. One old key frame is not enough to refuse it.
+        let old_then = |old: usize, own: &Spec| {
+            let old = make(&group(old));
+            let own = make(own);
+            let (at, _) = own.video[48];
+            // Where the new one starts, the old one is cut off.
+            let mut data = old.data[old.media.0..old.media.1 - 700].to_vec();
+            data.extend(&own.data[at..own.media.1]);
+            data
+        };
+        let own = Spec { codec, ..SPEC };
+        assert_eq!(reason(&old_then(60, &own)), None);
+        // Nor are several, when its own sets are the reference's.
+        let own = Spec {
+            sets_inside: true,
+            group: 12,
+            ..own
+        };
+        assert_eq!(reason(&old_then(12, &own)), None);
+    }
+}
+
+#[test]
+fn settings_that_change_do_not_refuse_the_part_before() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let first = make(&Spec {
+            codec,
+            sets_inside: true,
+            ..SPEC
+        });
+        let second = make(&small(codec));
+        let mut data = first.headless();
+        data.extend(&second.data[second.media.0..second.media.1]);
+        for sets_inside in [false, true] {
+            let good = make(&Spec {
+                codec,
+                sets_inside,
+                seed: 9,
+                ..SPEC
+            });
+            let (file, report) = repair(&data, Some(&good.data)).unwrap();
+            for (have, &(at, len)) in samples(&file, 0).iter().zip(&first.video) {
+                assert!(*have == &first.data[at..at + len]);
+            }
+            assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+        }
+    }
+}
+
+#[test]
+fn remains_do_not_replace_the_picture_parameter_sets() {
+    let (made, good) = pair(&Spec { group: 60, ..SPEC });
+    // The same size, but coded another way under the same number.
+    let other = make(&Spec {
+        plain_coding: true,
+        sets_inside: true,
+        ..SPEC
+    });
+    let (start, len) = other.video[0];
+    let mut data = made.headless();
+    leave(&mut data, made.video[20].0, &other.data[start..start + len]);
+    let (file, report) = repair(&data, Some(&good.data)).unwrap();
+    let found = samples(&file, 0);
+    let lost = made
+        .video
+        .iter()
+        .filter(|&&(at, len)| !found.contains(&&made.data[at..at + len]));
+    let lost = lost.count();
+    // As many as the old frame covers, and those beside it.
+    assert!(lost <= len / 1500 + 2 && doubts(&report), "{lost} lost");
+    // A recording that was made that way keeps its own sets after damage.
+    let made = make(&Spec {
+        plain_coding: true,
+        sets_inside: true,
+        ..SPEC
+    });
+    let mut data = made.headless();
+    overwrite(&mut data, made.media.0, 60, 2);
+    let (file, _) = repair(&data, Some(&good.data)).unwrap();
+    let last = made.video[59];
+    assert_eq!(
+        samples(&file, 0).last(),
+        Some(&&made.data[last.0..last.0 + last.1])
+    );
+    assert!(samples(&file, 0).len() >= 47);
+}
+
+#[test]
+fn slow_media_can_be_stopped_at_any_time() {
+    let good = make(&SPEC);
+    let data = made::many_sets(3 << 20);
+    let size = data.len() as u64;
+    let (broken, good) = (MemSource::new(data), MemSource::new(good.data));
+    let mut asked = 0;
+    let _ = Plan::new(&broken, Some(&good), &Limits::default(), &mut |progress| {
+        asked += u32::from(progress.total == size);
+        tools::go(progress)
+    });
+    // Its size alone would give one.
+    assert!(asked > 3, "asked {asked} times");
+}
+
 #[test]
 fn what_only_looks_like_other_parameter_sets_does_not_refuse_a_recording() {
     for codec in [Codec::Avc, Codec::Hevc] {

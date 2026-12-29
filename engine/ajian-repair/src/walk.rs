@@ -18,6 +18,9 @@ const TAIL_SEARCH: u64 = 256 << 10;
 const HEADER: u64 = 64;
 /// How often progress is reported.
 pub(crate) const REPORT_EVERY: u64 = 8 << 20;
+/// The same for work done in one place, which is many times more in media that
+/// looks like video and is not.
+const WORK_EVERY: u64 = 16 << 20;
 /// The last frames of a recording that was cut off may wait for frames that
 /// were never written.
 const WAITING: usize = 16;
@@ -65,8 +68,14 @@ pub(crate) struct Walked {
     pub(crate) audio_places: Vec<(u64, u64)>,
     /// The last frame runs past the end of the file.
     pub(crate) cut: bool,
-    /// Frames found before one that contradicts the reference.
+    /// Frames in stretches without damage that hold no picture which
+    /// contradicts the reference.
     pub(crate) undisputed: usize,
+    /// Whether the first stretch with frames holds one that does.
+    pub(crate) starts_disputed: Option<bool>,
+    /// The recording holds a sequence parameter set that says the same as the
+    /// reference's.
+    pub(crate) agrees: bool,
     /// The recording holds parameter sets equal to the reference's.
     pub(crate) confirmed: bool,
     /// Pictures cut into slices differently from the reference's.
@@ -89,8 +98,13 @@ struct Walker<'r, 's, 'd, 'p> {
     max_gap: u64,
     reader: &'s mut Reader<'d>,
     progress: &'p mut dyn FnMut(Progress) -> ControlFlow<()>,
-    told: Option<u64>,
+    /// Where and with how much work left progress was reported last.
+    told: Option<(u64, u64)>,
     out: Walked,
+    /// Frames since the last damage, and whether one there contradicts the
+    /// reference.
+    stretch: usize,
+    disputed: bool,
     last_number: Option<u32>,
     /// The display order of the last reference picture, and how often the
     /// order started again.
@@ -134,6 +148,8 @@ pub(crate) fn walk(
         progress,
         told: None,
         out: Walked::default(),
+        stretch: 0,
+        disputed: false,
         last_number: None,
         last_order: 0,
         epoch: 0,
@@ -146,6 +162,7 @@ pub(crate) fn walk(
     };
     for &(start, end) in ranges {
         walker.range(start, end)?;
+        walker.end_stretch(false);
     }
     // The last stretch of sound or video may have no counterpart yet.
     walker.compare_clocks(1_000_000);
@@ -220,13 +237,13 @@ pub(crate) fn holes(order: &[(u32, i64)], step: i64, skips: &[usize]) -> u64 {
 impl<'r> Walker<'r, '_, '_, '_> {
     /// Reports that everything before `pos` is done.
     fn tell(&mut self, pos: u64, end: u64) -> Result<(), Error> {
-        if self
-            .told
-            .is_some_and(|told| pos.saturating_sub(told) < REPORT_EVERY)
-        {
+        if self.told.is_some_and(|(told, left)| {
+            pos.saturating_sub(told) < REPORT_EVERY
+                && left.saturating_sub(self.reader.left()) < WORK_EVERY
+        }) {
             return Ok(());
         }
-        self.told = Some(pos);
+        self.told = Some((pos, self.reader.left()));
         let report = Progress {
             stage: Stage::Reading,
             done: pos,
@@ -372,7 +389,9 @@ impl<'r> Walker<'r, '_, '_, '_> {
         if self.record {
             self.out.video_places.push((offset, sample.size));
         }
-        self.video.accept(sample);
+        self.stretch = self.stretch.saturating_add(1);
+        self.out.agrees |= sample.agrees;
+        self.video.accept(sample, self.skipped);
         let picture = &sample.picture;
         if !picture.follows(&mut self.last_number) {
             self.out.jumps = self.out.jumps.saturating_add(1);
@@ -382,9 +401,6 @@ impl<'r> Walker<'r, '_, '_, '_> {
             self.out.sliced_otherwise = self.out.sliced_otherwise.saturating_add(1);
         }
         self.out.confirmed |= sample.confirms;
-        if self.video.conflict.is_none() {
-            self.out.undisputed = self.out.undisputed.saturating_add(1);
-        }
         if picture.restarts_before {
             self.restart();
         }
@@ -689,7 +705,15 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 let next = at.saturating_add(sample.size);
                 // After a long way, chance finds are likely, and so are
                 // single frames of older recordings.
-                if (at < near && self.plausible_after(next, end)) || self.followed(next, end) {
+                // The frames that follow may need the sets of this one.
+                let before = sample.has_sets().then(|| self.video.clone());
+                self.video.accept(&sample, true);
+                let holds =
+                    (at < near && self.plausible_after(next, end)) || self.followed(next, end);
+                if let Some(before) = before {
+                    self.video.restore(before);
+                }
+                if holds {
                     return Ok(Some(at));
                 }
             }
@@ -730,7 +754,52 @@ impl<'r> Walker<'r, '_, '_, '_> {
         let skipped = start.saturating_sub(from);
         self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
         let fit = self.reference.layout.fit(self.sound, skipped);
+        self.dispute(from, to, matches!(fit, Fit::Unknown));
         self.account(fit, skipped);
+    }
+
+    /// Divides the recording at the gap `from..to` into stretches that belong
+    /// together. Parts of another video are cut off somewhere, so there is
+    /// damage at their edges. A picture that follows without damage belongs to
+    /// the same recording as those before it.
+    fn dispute(&mut self, from: u64, to: u64, damage: bool) {
+        let ahead = self.video.conflict.as_mut().map(|known| &mut known.ahead);
+        let mut first = None;
+        if let Some(ahead) = ahead {
+            while let Some(&(at, slice)) = ahead.front()
+                && at < to
+            {
+                ahead.pop_front();
+                first = first.or((at >= from).then_some((at, slice)));
+            }
+        }
+        match first {
+            // A camera that writes its sets into the media does so from the
+            // first picture on. Where that has none, later ones prove nothing.
+            Some((at, slice))
+                if at == from && to <= slice && (self.stretch == 0 || self.out.skips > 0) =>
+            {
+                self.disputed = true;
+            }
+            // What follows a picture that is itself lost proves nothing, and
+            // neither does what lies in a slice that was cut off.
+            Some((_, slice)) => self.end_stretch(to <= slice),
+            None if damage => self.end_stretch(false),
+            None => {}
+        }
+    }
+
+    /// Counts the frames since the last damage. `disputed` is about those that
+    /// follow.
+    fn end_stretch(&mut self, disputed: bool) {
+        let before = std::mem::replace(&mut self.disputed, disputed);
+        let frames = std::mem::take(&mut self.stretch);
+        if frames > 0 {
+            self.out.starts_disputed.get_or_insert(before);
+            if !before {
+                self.out.undisputed = self.out.undisputed.saturating_add(frames);
+            }
+        }
     }
 
     /// Only what the reference also has between its frames is no damage.

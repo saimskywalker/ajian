@@ -325,10 +325,18 @@ For an MP4 or MOV without a usable index:
 - The new file has a name that ends in `.part` until it has passed its check.
 - Nothing is decoded, so damage inside a frame that leaves its form intact is
   not seen (step 4).
-- A recording that holds its own parameter sets is believed over the
-  reference: when its pictures need other ones, for example for another size,
-  the reference is refused. A set that no picture uses does not count, nor do
-  the remains of an older recording behind the frames or in a damaged place.
+- A picture that comes with its own parameter set and can only be read with
+  that, for example because it has another size, speaks against the reference.
+  It may also be left over from an older recording, so the recording is divided
+  into the parts between damaged places. The reference is refused for this only
+  when no set in the recording says the same as its own, and either every part
+  with frames holds such a picture, or the first part does, there are at least
+  two such pictures, and more than three quarters of all frames lie in such
+  parts.
+  In every other case the file is written, with the doubt in the report. So a
+  damaged recording of another size may only get that warning, and leftovers at
+  the very start that end exactly where one of the recording's frames ends
+  cannot be told from the recording itself.
 - What the media cannot prove is listed in the report. The main one: H.264
   and H.265 files that keep their parameter sets only in the index do not say
   their picture size, so a reference with another size may go unnoticed until

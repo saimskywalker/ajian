@@ -116,6 +116,11 @@ pub struct Spec {
     /// Offsets are 64 bits long.
     pub long_offsets: bool,
     pub frame_num_bits: u32,
+    /// Frames from one key frame to the next.
+    pub group: usize,
+    /// The picture parameter sets of an H.264 recording say that pictures
+    /// are coded another way, which the slices then keep to.
+    pub plain_coding: bool,
     /// The profile that an H.264 recording names.
     pub profile: u32,
     /// Bytes of a third, unknown track after every video chunk.
@@ -157,6 +162,8 @@ pub const SPEC: Spec = Spec {
     long_offsets: false,
     frame_num_bits: 4,
     profile: 77,
+    group: 12,
+    plain_coding: false,
     other: 0,
     other_varies: 0,
     other_every: 1,
@@ -186,11 +193,11 @@ fn avc_sps(spec: &Spec, id: u32) -> Vec<u8> {
     nal(&[0x67], &b.bytes())
 }
 
-fn avc_pps(id: u32) -> Vec<u8> {
+fn avc_pps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
     b.ue(id)
         .ue(0)
-        .u(1, 1)
+        .u(1, u32::from(!spec.plain_coding))
         .u(1, 0)
         .ue(0)
         .ue(0)
@@ -283,10 +290,13 @@ fn frame(
                 } else if !b_frame {
                     b.u(1, 0);
                 }
-                if !key {
+                if !key && !spec.plain_coding {
                     b.ue(0);
                 }
-                b.se(3).ue(0).se(0).se(0).align(true);
+                b.se(3).ue(0).se(0).se(0);
+                if !spec.plain_coding {
+                    b.align(true);
+                }
                 vec![if key {
                     0x65
                 } else if b_frame {
@@ -491,17 +501,21 @@ pub fn make(spec: &Spec) -> Made {
     let (mut video, mut sound, mut other) = (Vec::new(), Vec::new(), Vec::new());
     let mut sync = Vec::new();
     let mut delays = Vec::new();
-    // Groups of 12 frames: I, then P and B in turn when there are B-frames.
+    // Groups of frames, usually 12: I, then P and B in turn when there are B-frames.
     let mut frame_num = 0;
     let sets: Vec<Vec<u8>> = match spec.codec {
-        Codec::Avc => vec![avc_sps(spec, 0), avc_pps(0), avc_pps(spec.pps_id)],
+        Codec::Avc => vec![
+            avc_sps(spec, 0),
+            avc_pps(spec, 0),
+            avc_pps(spec, spec.pps_id),
+        ],
         Codec::Hevc => vec![hevc_sps(spec, 0), hevc_pps(0), hevc_pps(spec.pps_id)],
     };
     for number in 0..spec.frames {
-        let place = number % 12;
+        let place = number % spec.group;
         let key = place == 0;
-        let last = place == 11 || number + 1 == spec.frames;
-        let b_frame = spec.b_frames && !key && place % 2 == 0;
+        let last = place + 1 == spec.group || number + 1 == spec.frames;
+        let b_frame = spec.b_frames && !key && place.is_multiple_of(2);
         let shown = match (spec.b_frames, key) {
             (true, false) if b_frame => place - 1,
             (true, false) if !last => place + 1,
@@ -534,7 +548,7 @@ pub fn make(spec: &Spec) -> Made {
                 Codec::Hevc => (nal(&[62 << 1, 1], &[7; 20]), nal(&[36 << 1, 1], &[])),
             };
             media.extend(unit);
-            if place == 11 {
+            if place + 1 == spec.group {
                 media.extend(end);
             }
         }
@@ -743,6 +757,24 @@ pub fn nested(len: usize) -> Vec<u8> {
     let mut data = noise(len, 4);
     for (i, byte) in data.iter_mut().enumerate() {
         *byte = [0, 0, 0x40, 0, 0x65, *byte | 1][i % 6];
+    }
+    data
+}
+
+/// H.264 media made to be slow: long rows of picture parameter sets, each
+/// followed by a picture of many tiny slices that need one of them.
+pub fn many_sets(len: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    let sets: Vec<Vec<u8>> = (0..1000).map(|n| avc_pps(&SPEC, 1 + n % 255)).collect();
+    while data.len() < len {
+        data.extend(sets.concat());
+        for address in 0..1000 {
+            let mut b = Bits::default();
+            b.ue(address).ue(5).ue(1).u(4, 1).u(6, 2);
+            b.u(1, 0).u(1, 0).u(1, 0).ue(0).se(3).ue(0).se(0).se(0);
+            b.align(true).u(8, 0x55).u(8, 0x80);
+            data.extend(nal(&[0x41], &b.bytes()));
+        }
     }
     data
 }

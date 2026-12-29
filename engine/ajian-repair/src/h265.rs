@@ -115,71 +115,121 @@ impl Pps {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Sets {
     pub(crate) sps: Vec<Sps>,
+    /// Those in the index.
     pub(crate) pps: Vec<Pps>,
+    /// Those that came with pictures of the recording. They come before the
+    /// ones in the index with the same number.
+    taken: Vec<Pps>,
+    /// Those that came with a picture right after damage, which may be of
+    /// another recording. They are tried last.
+    doubtful: Vec<Pps>,
 }
 
 impl Sets {
-    /// Reads the slice segment in `nal`, header included, already unescaped,
-    /// up to the picture's place in the display order.
+    /// Takes over a set that came with a picture.
+    pub(crate) fn take(&mut self, new: &Pps, doubtful: bool) {
+        if doubtful && self.taken.contains(new) {
+            return;
+        }
+        self.doubtful.retain(|old| old.id != new.id);
+        if doubtful {
+            self.doubtful.push(new.clone());
+        } else {
+            self.taken.retain(|old| old.id != new.id);
+            self.taken.push(new.clone());
+        }
+    }
+
+    /// How many sets a slice may have to be compared with.
+    pub(crate) fn count(&self) -> usize {
+        let lists = [&self.pps, &self.taken, &self.doubtful];
+        lists.iter().fold(0, |n, list| n.saturating_add(list.len()))
+    }
+
+    /// Reads the slice in `nal`, header included, already unescaped. `extra`
+    /// holds picture parameter sets that came with the same picture, and
+    /// stands above all others.
     pub(crate) fn slice(&self, nal: &[u8], extra: &[Pps]) -> Option<Picture> {
-        let kind = u32::from(*nal.first()?) >> 1 & 0x3F;
-        let layer = nal.get(1)? & 7;
-        let random_access = (16..=23).contains(&kind);
-        let idr = matches!(kind, 19 | 20);
-        let mut bits = Bits::new(nal.get(2..)?);
-        let first = bits.flag()?;
-        if random_access {
+        self.slice_with(nal, extra, &self.sps)
+    }
+
+    /// The same with other sequence parameter sets.
+    pub(crate) fn slice_with(&self, nal: &[u8], extra: &[Pps], sps: &[Sps]) -> Option<Picture> {
+        let id = pps_id(nal)?;
+        let read = |pps: &Pps| {
+            let sps = sps.iter().find(|known| known.id == pps.sps)?;
+            read_slice(nal, pps, sps)
+        };
+        if let Some(pps) = extra.iter().find(|known| known.id == id) {
+            return read(pps);
+        }
+        let known = self.taken.iter().chain(&self.pps).chain(&self.doubtful);
+        known.filter(|known| known.id == id).find_map(read)
+    }
+}
+
+/// The picture parameter set that the slice segment in `nal` needs.
+fn pps_id(nal: &[u8]) -> Option<u32> {
+    let kind = u32::from(*nal.first()?) >> 1 & 0x3F;
+    let mut bits = Bits::new(nal.get(2..)?);
+    bits.skip(if (16..=23).contains(&kind) { 2 } else { 1 })?;
+    bits.ue(63)
+}
+
+/// Reads the slice segment in `nal` up to the picture's place in the display
+/// order.
+fn read_slice(nal: &[u8], pps: &Pps, sps: &Sps) -> Option<Picture> {
+    let kind = u32::from(*nal.first()?) >> 1 & 0x3F;
+    let layer = nal.get(1)? & 7;
+    let random_access = (16..=23).contains(&kind);
+    let idr = matches!(kind, 19 | 20);
+    let mut bits = Bits::new(nal.get(2..)?);
+    let first = bits.flag()?;
+    if random_access {
+        bits.skip(1)?;
+    }
+    bits.ue(63)?;
+    let (mut address, mut dependent) = (0, false);
+    if !first {
+        dependent = pps.dependent && bits.flag()?;
+        let width = sps.blocks.saturating_sub(1).checked_ilog2();
+        let width = width.map_or(0, |log| log.saturating_add(1));
+        address = bits.take(width)?;
+        if address == 0 || address >= sps.blocks {
+            return None;
+        }
+    }
+    let mut order = Order::Unknown;
+    if !dependent {
+        bits.skip(usize::try_from(pps.extra_bits).ok()?)?;
+        // 0 is B, 1 is P, 2 is I.
+        let slice = bits.ue(2)?;
+        if random_access && slice != 2 {
+            return None;
+        }
+        if pps.output_flag {
             bits.skip(1)?;
         }
-        let pps = bits.ue(63)?;
-        let pps = extra
-            .iter()
-            .rev()
-            .chain(self.pps.iter())
-            .find(|known| known.id == pps)?;
-        let sps = self.sps.iter().find(|known| known.id == pps.sps)?;
-        let (mut address, mut dependent) = (0, false);
-        if !first {
-            dependent = pps.dependent && bits.flag()?;
-            let width = sps.blocks.saturating_sub(1).checked_ilog2();
-            let width = width.map_or(0, |log| log.saturating_add(1));
-            address = bits.take(width)?;
-            if address == 0 || address >= sps.blocks {
-                return None;
-            }
+        if sps.separate_planes {
+            bits.skip(2)?;
         }
-        let mut order = Order::Unknown;
-        if !dependent {
-            bits.skip(usize::try_from(pps.extra_bits).ok()?)?;
-            // 0 is B, 1 is P, 2 is I.
-            let slice = bits.ue(2)?;
-            if random_access && slice != 2 {
-                return None;
-            }
-            if pps.output_flag {
-                bits.skip(1)?;
-            }
-            if sps.separate_planes {
-                bits.skip(2)?;
-            }
-            order = Order::Low {
-                value: if idr { 0 } else { bits.take(sps.order_bits)? },
-                bits: sps.order_bits,
-            };
-        }
-        bits.skip(1)?;
-        // Pictures that others in the lowest layer build on: not a sub-layer
-        // non-reference picture, and not a leading picture.
-        let anchor = layer == 1 && !matches!(kind, 0 | 2 | 4 | 6..=9 | 10 | 12 | 14);
-        Some(Picture {
-            address,
-            sync: random_access,
-            restarts_before: idr || (16..=18).contains(&kind),
-            restarts_after: false,
-            order,
-            frame_num: None,
-            reference: anchor,
-            field: None,
-        })
+        order = Order::Low {
+            value: if idr { 0 } else { bits.take(sps.order_bits)? },
+            bits: sps.order_bits,
+        };
     }
+    bits.skip(1)?;
+    // Pictures that others in the lowest layer build on: not a sub-layer
+    // non-reference picture, and not a leading picture.
+    let anchor = layer == 1 && !matches!(kind, 0 | 2 | 4 | 6..=9 | 10 | 12 | 14);
+    Some(Picture {
+        address,
+        sync: random_access,
+        restarts_before: idr || (16..=18).contains(&kind),
+        restarts_after: false,
+        order,
+        frame_num: None,
+        reference: anchor,
+        field: None,
+    })
 }
