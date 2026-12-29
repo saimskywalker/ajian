@@ -62,10 +62,7 @@ String outcomeText(AppLocalizations l, EraseEntry entry) =>
 String failureText(AppLocalizations l, EraseFailure? failure) =>
     switch (failure?.code) {
       'home_unknown' => l.lsFailHome,
-      'unprotected' => l.lsFailUnprotected(
-        failure?.path ?? '',
-        failure?.detail ?? '',
-      ),
+      'unprotected' => l.lsFailUnprotected(failure?.path ?? ''),
       'planning' => l.lsFailPlanning,
       // Not knowing what went wrong, assume the worst.
       _ => l.lsFailErasing,

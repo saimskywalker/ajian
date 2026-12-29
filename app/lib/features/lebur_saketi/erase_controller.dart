@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/eraser.dart';
@@ -23,22 +24,30 @@ class EraseFlow {
   const EraseFlow({
     this.step = EraseStep.choose,
     this.chosen = const [],
+    this.shown = const [],
     this.job,
     this.status,
-    this.error,
+    this.seen = false,
+    this.failed = false,
   });
 
   final EraseStep step;
 
   /// The paths the person chose, for the engine to look through.
   final List<String> chosen;
+
+  /// The first of [chosen], written for people to read.
+  final List<String> shown;
   final int? job;
 
   /// What the engine said last about [job].
   final EraseStatus? status;
 
-  /// Why the last request to the engine failed.
-  final String? error;
+  /// Whether the list of what would be erased has been on screen.
+  final bool seen;
+
+  /// Whether the last request did not get through, so that nothing began.
+  final bool failed;
 
   ErasePlan? get plan => status?.plan;
 }
@@ -49,7 +58,14 @@ class EraseFlow {
 class EraseController extends Notifier<EraseFlow> {
   static const pollEvery = Duration(milliseconds: 200);
 
+  /// How many paths of the choice are listed.
+  static const maxShown = 100;
+
+  /// How often in a row the engine may fail to answer.
+  static const _maxMisses = 5;
+
   Timer? _timer;
+  int _misses = 0;
 
   Eraser get _eraser => ref.read(eraserProvider)!;
 
@@ -60,24 +76,35 @@ class EraseController extends Notifier<EraseFlow> {
     listenSelf((_, next) => job = next.job);
     ref.onDispose(() {
       _timer?.cancel();
-      if (job case final job?) eraser?.close(job);
+      if (job case final job?) _close(eraser, job);
     });
     return const EraseFlow();
   }
 
   void add(List<String> paths) {
     if (state.step != EraseStep.choose) return;
-    state = EraseFlow(chosen: {...state.chosen, ...paths}.toList());
+    _choose({...state.chosen, ...paths}.toList());
   }
 
   void remove(String path) {
     if (state.step != EraseStep.choose) return;
-    state = EraseFlow(
-      chosen: [
-        for (final other in state.chosen)
-          if (other != path) other,
-      ],
-    );
+    _choose([
+      for (final other in state.chosen)
+        if (other != path) other,
+    ]);
+  }
+
+  void _choose(List<String> chosen, {bool failed = false}) {
+    final first = chosen.take(maxShown).toList();
+    List<String> shown;
+    try {
+      shown = _eraser.shown(first);
+    } on Object catch (error) {
+      debugPrint('Ajian: the choice: $error');
+      // Harder to read, and just as impossible to mistake.
+      shown = [for (final path in first) Uri.encodeFull(path)];
+    }
+    state = EraseFlow(chosen: chosen, shown: shown, failed: failed);
   }
 
   /// Asks the engine what erasing the choice would do.
@@ -91,15 +118,14 @@ class EraseController extends Notifier<EraseFlow> {
       final job = await eraser.plan(chosen);
       if (!ref.mounted || state != asked) {
         // Cancelled in the meantime.
-        eraser.close(job);
+        unawaited(_close(eraser, job));
         return;
       }
       state = EraseFlow(step: EraseStep.planning, chosen: chosen, job: job);
       _watch();
-    } on EngineFailure catch (failure) {
-      if (ref.mounted && state == asked) {
-        state = EraseFlow(chosen: chosen, error: failure.message);
-      }
+    } on Object catch (error) {
+      debugPrint('Ajian: the check: $error');
+      if (ref.mounted && state == asked) _choose(chosen, failed: true);
     }
   }
 
@@ -107,7 +133,7 @@ class EraseController extends Notifier<EraseFlow> {
   void changeChoice() {
     if (state.step == EraseStep.erasing) return;
     _drop();
-    state = EraseFlow(chosen: state.chosen);
+    _choose(state.chosen);
   }
 
   /// Starts over with nothing chosen.
@@ -117,8 +143,17 @@ class EraseController extends Notifier<EraseFlow> {
     state = const EraseFlow();
   }
 
+  /// The list of what [job] would erase is on screen.
+  void planShown(int job) {
+    if (state.step == EraseStep.review && state.job == job) {
+      _go(EraseStep.review, seen: true);
+    }
+  }
+
   void toConfirm() {
-    if (state.step == EraseStep.review && (state.plan?.items ?? 0) > 0) {
+    if (state.step == EraseStep.review &&
+        state.seen &&
+        (state.plan?.items ?? 0) > 0) {
       _go(EraseStep.confirm);
     }
   }
@@ -136,50 +171,76 @@ class EraseController extends Notifier<EraseFlow> {
     try {
       await _eraser.erase(job, typed);
       if (ref.mounted) _watch();
-    } on EngineFailure catch (failure) {
-      // The engine refused to start, so nothing was touched.
-      if (ref.mounted) _go(EraseStep.confirm, error: failure.message);
+    } on Object catch (error) {
+      debugPrint('Ajian: the erase: $error');
+      // It may have begun all the same. Only the engine knows.
+      if (ref.mounted) _watch(failed: true);
     }
   }
 
   void stop() {
     final job = state.job;
-    if (state.step == EraseStep.erasing && job != null) _eraser.stop(job);
+    if (state.step != EraseStep.erasing || job == null) return;
+    try {
+      _eraser.stop(job);
+    } on Object catch (error) {
+      debugPrint('Ajian: the stop: $error');
+    }
   }
 
-  void _go(EraseStep step, {EraseStatus? status, String? error}) =>
-      state = EraseFlow(
-        step: step,
-        chosen: state.chosen,
-        job: state.job,
-        status: status ?? state.status,
-        error: error,
-      );
+  void _go(
+    EraseStep step, {
+    EraseStatus? status,
+    bool seen = false,
+    bool failed = false,
+  }) => state = EraseFlow(
+    step: step,
+    chosen: state.chosen,
+    job: state.job,
+    status: status ?? state.status,
+    seen: seen,
+    failed: failed,
+  );
 
   void _drop() {
     _timer?.cancel();
-    if (state.job case final job?) _eraser.close(job);
+    if (state.job case final job?) _close(_eraser, job);
   }
 
-  void _watch() {
+  static Future<void> _close(Eraser? eraser, int job) async {
+    try {
+      await eraser?.close(job);
+    } on Object catch (error) {
+      debugPrint('Ajian: the job $job: $error');
+    }
+  }
+
+  /// Follows the job. [failed] when the request to erase did not come back
+  /// well.
+  void _watch({bool failed = false}) {
     _timer?.cancel();
-    _timer = Timer.periodic(pollEvery, (_) => _poll());
-    _poll();
+    _misses = 0;
+    _timer = Timer.periodic(pollEvery, (_) => _poll(failed));
+    _poll(failed);
   }
 
-  void _poll() {
+  void _poll(bool failed) {
     final EraseStatus status;
     try {
       status = _eraser.poll(state.job!);
-    } on EngineFailure catch (failure) {
+      _misses = 0;
+    } on Object catch (error) {
+      debugPrint('Ajian: the state: $error');
+      if (++_misses < _maxMisses) return;
       _timer?.cancel();
       // Without an answer, an erase that was started may have done anything.
+      stop();
       final code = state.step == EraseStep.erasing ? 'erasing' : 'planning';
       _go(
         EraseStep.failed,
         status: EraseStatus(
           phase: ErasePhase.failed,
-          failure: EraseFailure(code, detail: failure.message),
+          failure: EraseFailure(code),
         ),
       );
       return;
@@ -196,7 +257,7 @@ class EraseController extends Notifier<EraseFlow> {
     if (step != EraseStep.planning && step != EraseStep.erasing) {
       _timer?.cancel();
     }
-    _go(step, status: status);
+    _go(step, status: status, failed: failed && step == EraseStep.confirm);
   }
 }
 

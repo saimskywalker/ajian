@@ -17,6 +17,11 @@ class RustEraser implements Eraser {
   ];
 
   @override
+  List<String> shown(List<String> paths) =>
+      (bridge.callSync({'method': 'erase_paths', 'paths': paths}) as List)
+          .cast<String>();
+
+  @override
   Future<int> plan(List<String> paths) async {
     final answer = _map(
       await bridge.call({
@@ -79,8 +84,10 @@ class RustEraser implements Eraser {
   @override
   void stop(int job) => bridge.callSync({'method': 'erase_stop', 'job': job});
 
+  /// On another isolate: a large plan takes a while to let go.
   @override
-  void close(int job) => bridge.callSync({'method': 'job_close', 'job': job});
+  Future<void> close(int job) =>
+      bridge.call({'method': 'job_close', 'job': job});
 }
 
 Map<String, Object?> _map(Object? value) => value as Map<String, Object?>;
@@ -119,6 +126,7 @@ EraseResult? _result(Object? value) {
     kept: _int(result['kept']),
     contentsLost: _int(result['contents_lost']),
     stopped: result['stopped'] == true,
+    untouched: result['untouched'] == true,
     doubts: _doubts(result['doubts']),
   );
 }

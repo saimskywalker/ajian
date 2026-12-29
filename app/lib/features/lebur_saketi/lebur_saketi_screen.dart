@@ -1,5 +1,5 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/providers.dart';
@@ -66,6 +66,7 @@ class LeburSaketiScreen extends ConsumerWidget {
         key: key,
         job: flow.job!,
         plan: flow.plan!,
+        seen: flow.seen,
       ),
       EraseStep.confirm => EraseConfirm(key: key, flow: flow),
       EraseStep.erasing => EraseRunning(key: key, flow: flow),
@@ -112,8 +113,8 @@ class _ChooseState extends ConsumerState<_Choose> {
       if (!mounted) return;
       setState(() => _error = null);
       ref.read(eraseProvider.notifier).add(paths);
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _error = error.message ?? error.code);
+    } on Object catch (error) {
+      if (mounted) setState(() => _error = '$error');
     }
   }
 
@@ -123,10 +124,11 @@ class _ChooseState extends ConsumerState<_Choose> {
     final picker = ref.watch(erasePickerProvider);
     final control = ref.read(eraseProvider.notifier);
     final chosen = widget.flow.chosen;
-    final error = switch ((_error, widget.flow.error)) {
-      (final picker?, _) => l.lsPickFailed(picker),
-      (_, final engine?) => l.lsStartFailed(engine),
-      _ => null,
+    final shown = widget.flow.shown;
+    final more = chosen.length - shown.length;
+    final error = switch (_error) {
+      final picker? => l.lsPickFailed(picker),
+      null => widget.flow.failed ? l.lsCheckFailed : null,
     };
     return ErasePage(
       subtitle: l.leburSaketiSub,
@@ -150,8 +152,23 @@ class _ChooseState extends ConsumerState<_Choose> {
               ],
             ),
             const SizedBox(height: 14),
-            if (chosen.isEmpty) Text(l.lsNothingChosen, style: AjianText.muted),
-            for (final path in chosen)
+            // The dialogs of macOS and Windows follow them; on Linux a link
+            // comes back as it is, and the engine refuses it.
+            if (defaultTargetPlatform != TargetPlatform.linux) ...[
+              Text(
+                l.lsAliasNote,
+                style: AjianText.muted.copyWith(height: 1.45),
+              ),
+              const SizedBox(height: 14),
+            ],
+            if (chosen.isEmpty)
+              Text(l.lsNothingChosen, style: AjianText.muted)
+            else
+              Text(
+                l.lsChosenCount(context.fmt.count(chosen.length)),
+                style: AjianText.label,
+              ),
+            for (final (index, path) in shown.indexed)
               Row(
                 children: [
                   Expanded(child: Text(path, style: AjianText.mono)),
@@ -160,10 +177,17 @@ class _ChooseState extends ConsumerState<_Choose> {
                     icon: Icons.close,
                     label: l.lsRemove(path),
                     outlined: false,
-                    onPressed: () => control.remove(path),
+                    onPressed: () => control.remove(chosen[index]),
                   ),
                 ],
               ),
+            if (more > 0)
+              Text(
+                l.lsChosenMore(context.fmt.count(more)),
+                style: AjianText.muted,
+              ),
+            if (chosen.length > 1)
+              TextButton(onPressed: control.reset, child: Text(l.lsClear)),
             if (error != null) ...[
               const SizedBox(height: 12),
               EraseNotice(error),

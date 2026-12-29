@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:ajian/app.dart';
@@ -34,7 +35,18 @@ class FakeEraser implements Eraser {
 
   final ErasePlan plan_;
   EraseResult result;
-  EraseStatus status = const EraseStatus(phase: ErasePhase.planning);
+
+  /// The state of every job. The test moves the last one on.
+  final Map<int, EraseStatus> jobs = {};
+  int get last => planned.length;
+
+  /// Holds back the answer to [plan] when set.
+  Completer<void>? answer;
+
+  /// What the calls fail with.
+  Object? planError;
+  Object? pollError;
+  Object? pageError;
   final List<List<String>> planned = [];
 
   /// Every text that was handed over as a confirmation.
@@ -42,8 +54,9 @@ class FakeEraser implements Eraser {
   int stops = 0;
   final List<int> closed = [];
 
-  /// What the next [erase] fails with.
-  String? startError;
+  /// What [erase] fails with, and whether the engine began all the same.
+  Object? startError;
+  bool began = false;
 
   Map<ErasePart, List<EraseEntry>> pages = {
     ErasePart.planned: const [
@@ -78,7 +91,7 @@ class FakeEraser implements Eraser {
     int bytes = 0,
     EraseResult? result,
     EraseFailure? failure,
-  }) => status = EraseStatus(
+  }) => jobs[last] = EraseStatus(
     phase: phase,
     plan: plan_,
     refused: refused,
@@ -96,14 +109,25 @@ class FakeEraser implements Eraser {
   void fail(EraseFailure failure) => _set(ErasePhase.failed, failure: failure);
 
   @override
+  List<String> shown(List<String> paths) => [
+    for (final path in paths) path.replaceAll('\u200b', '<zero width>'),
+  ];
+
+  @override
   Future<int> plan(List<String> paths) async {
+    if (planError case final error?) throw error;
     planned.add(paths);
-    status = const EraseStatus(phase: ErasePhase.planning);
-    return planned.length;
+    final job = last;
+    jobs[job] = const EraseStatus(phase: ErasePhase.planning);
+    await answer?.future;
+    return job;
   }
 
   @override
-  EraseStatus poll(int job) => status;
+  EraseStatus poll(int job) {
+    if (pollError case final error?) throw error;
+    return jobs[job]!;
+  }
 
   @override
   Future<List<EraseEntry>> page(
@@ -111,12 +135,18 @@ class FakeEraser implements Eraser {
     ErasePart part, {
     required int offset,
     required int limit,
-  }) async => (pages[part] ?? const []).skip(offset).take(limit).toList();
+  }) async {
+    if (pageError case final error?) throw error;
+    return (pages[part] ?? const []).skip(offset).take(limit).toList();
+  }
 
   @override
   Future<void> erase(int job, String confirmation) async {
     confirmations.add(confirmation);
-    if (startError case final error?) throw EngineFailure(error);
+    if (startError case final error?) {
+      if (began) progress(0, 0);
+      throw error;
+    }
     if (confirmation == plan_.phrase) {
       _set(ErasePhase.erasing);
     } else {
@@ -127,18 +157,21 @@ class FakeEraser implements Eraser {
   @override
   void stop(int job) {
     stops++;
-    progress(status.itemsDone, status.bytesDone);
+    final now = jobs[job]!;
+    if (now.phase == ErasePhase.erasing) progress(now.itemsDone, now.bytesDone);
   }
 
   @override
-  void close(int job) => closed.add(job);
+  Future<void> close(int job) async => closed.add(job);
 }
 
 class FakeErasePicker implements ErasePicker {
-  const FakeErasePicker();
+  const FakeErasePicker([this.files = const ['/t/a.txt', '/t/b.txt']]);
+
+  final List<String> files;
 
   @override
-  Future<List<String>> pickFiles() async => ['/t/a.txt', '/t/b.txt'];
+  Future<List<String>> pickFiles() async => files;
 
   @override
   Future<List<String>> pickFolders() async => ['/t/folder'];
@@ -154,6 +187,7 @@ Future<void> pumpErase(
   Locale locale = const Locale('id'),
   Size size = const Size(1440, 900),
   double textScale = 1,
+  ErasePicker picker = const FakeErasePicker(),
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -171,7 +205,7 @@ Future<void> pumpErase(
         }),
         driveServiceProvider.overrideWithValue(FakeDrives()),
         eraserProvider.overrideWithValue(eraser),
-        erasePickerProvider.overrideWithValue(const FakeErasePicker()),
+        erasePickerProvider.overrideWithValue(picker),
       ],
       child: const AjianApp(),
     ),

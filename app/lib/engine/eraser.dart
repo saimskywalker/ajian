@@ -89,6 +89,7 @@ class EraseResult {
     this.kept = 0,
     this.contentsLost = 0,
     this.stopped = false,
+    this.untouched = false,
     this.doubts = const [],
   });
 
@@ -106,6 +107,9 @@ class EraseResult {
 
   /// Whether anything is still there because the erase was stopped.
   final bool stopped;
+
+  /// Whether every item is as it was: nothing erased, damaged or renamed.
+  final bool untouched;
   final List<EraseDoubt> doubts;
 
   int get total =>
@@ -181,6 +185,10 @@ class EraseEntry {
 }
 
 abstract interface class Eraser {
+  /// [paths] the way the engine writes them for people: nothing invisible,
+  /// and no name that can pass for another.
+  List<String> shown(List<String> paths);
+
   /// Starts listing what erasing [paths] would do and returns the job's
   /// number. Changes nothing.
   Future<int> plan(List<String> paths);
@@ -202,5 +210,5 @@ abstract interface class Eraser {
   void stop(int job);
 
   /// Forgets a job, and stops it if it still erases.
-  void close(int job);
+  Future<void> close(int job);
 }

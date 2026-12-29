@@ -28,6 +28,15 @@ class _EraseExitGuardState extends ConsumerState<EraseExitGuard> {
   void initState() {
     super.initState();
     _listener = AppLifecycleListener(onExitRequested: _exitRequested);
+    // Once the erase is over there is nothing left to ask.
+    ref.listenManual(
+      eraseProvider.select((flow) => flow.step == EraseStep.erasing),
+      (_, erasing) {
+        if (!erasing && _asking) {
+          Navigator.of(context, rootNavigator: true).pop(false);
+        }
+      },
+    );
   }
 
   @override

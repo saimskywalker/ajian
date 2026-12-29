@@ -2,22 +2,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/eraser.dart';
-import '../../engine/native_bridge.dart';
 import '../../theme/tokens.dart';
 import '../../util/format.dart';
 import 'erase_controller.dart';
 import 'erase_text.dart';
+import 'erase_widgets.dart';
 
 /// One of the engine's lists, a page at a time.
 class EraseList extends ConsumerStatefulWidget {
-  EraseList({required this.job, required this.part, required this.total})
-    : super(key: ValueKey((job, part)));
+  EraseList({
+    required this.job,
+    required this.part,
+    required this.total,
+    this.onShown,
+  }) : super(key: ValueKey((job, part)));
 
   static const pageSize = 100;
 
   final int job;
   final ErasePart part;
   final int total;
+
+  /// Called when the first rows are on screen.
+  final VoidCallback? onShown;
 
   @override
   ConsumerState<EraseList> createState() => _EraseListState();
@@ -26,7 +33,7 @@ class EraseList extends ConsumerStatefulWidget {
 class _EraseListState extends ConsumerState<EraseList> {
   final List<EraseEntry> _rows = [];
   bool _loading = false;
-  String? _error;
+  bool _failed = false;
 
   @override
   void initState() {
@@ -46,14 +53,21 @@ class _EraseListState extends ConsumerState<EraseList> {
             offset: _rows.length,
             limit: EraseList.pageSize,
           );
-      if (mounted) {
-        setState(() {
-          _rows.addAll(rows);
-          _error = null;
+      if (!mounted) return;
+      final first = _rows.isEmpty;
+      setState(() {
+        _rows.addAll(rows);
+        // Rows that were promised and do not come are missing, not few.
+        _failed = rows.isEmpty && _rows.length < widget.total;
+      });
+      if (first && rows.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onShown?.call();
         });
       }
-    } on EngineFailure catch (failure) {
-      if (mounted) setState(() => _error = failure.message);
+    } on Object catch (error) {
+      debugPrint('Ajian: the list ${widget.part.name}: $error');
+      if (mounted) setState(() => _failed = true);
     } finally {
       _loading = false;
     }
@@ -67,8 +81,8 @@ class _EraseListState extends ConsumerState<EraseList> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         for (final row in _rows) _Row(row),
-        if (_error case final error?) ...[
-          Text(l.lsListFailed(error), style: AjianText.muted),
+        if (_failed) ...[
+          EraseNotice(l.lsListFailed),
           TextButton(onPressed: _load, child: Text(l.lsRetry)),
         ] else if (left > 0 && _rows.isNotEmpty)
           TextButton(

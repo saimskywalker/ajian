@@ -74,6 +74,7 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
     final left = _left;
     return ErasePage(
       title: l.lsConfirmTitle,
+      focus: _field,
       children: [
         EraseCard(
           children: [
@@ -102,7 +103,6 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
             TextField(
               controller: _typed,
               focusNode: _field,
-              autofocus: true,
               readOnly: left != null,
               autocorrect: false,
               enableSuggestions: false,
@@ -113,9 +113,9 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
             if (left != null) ...[
               const SizedBox(height: 12),
               EraseNotice(l.lsCountdown('$left')),
-            ] else if (widget.flow.error case final error?) ...[
+            ] else if (widget.flow.failed) ...[
               const SizedBox(height: 12),
-              EraseNotice(l.lsStartFailed(error)),
+              EraseNotice(l.lsStartFailed),
             ] else if (widget.flow.status?.refused ?? false) ...[
               const SizedBox(height: 12),
               EraseNotice(l.lsRefused),

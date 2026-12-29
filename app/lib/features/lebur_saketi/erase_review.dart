@@ -11,10 +11,18 @@ import 'erase_widgets.dart';
 /// The engine's plan: what would be erased, what is left alone and why, and
 /// what may survive.
 class EraseReview extends ConsumerWidget {
-  const EraseReview({super.key, required this.job, required this.plan});
+  const EraseReview({
+    super.key,
+    required this.job,
+    required this.plan,
+    required this.seen,
+  });
 
   final int job;
   final ErasePlan plan;
+
+  /// Whether the list of what would be erased is on screen.
+  final bool seen;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -60,7 +68,7 @@ class EraseReview extends ConsumerWidget {
                 ),
                 if (!empty)
                   FilledButton(
-                    onPressed: control.toConfirm,
+                    onPressed: seen ? control.toConfirm : null,
                     child: Text(l.lsContinue),
                   ),
               ],
@@ -80,7 +88,12 @@ class EraseReview extends ConsumerWidget {
                 child: Text(l.lsReviewTitle, style: AjianText.label),
               ),
               const SizedBox(height: 6),
-              EraseList(job: job, part: ErasePart.planned, total: plan.items),
+              EraseList(
+                job: job,
+                part: ErasePart.planned,
+                total: plan.items,
+                onShown: () => control.planShown(job),
+              ),
             ],
           ),
         ],

@@ -1,5 +1,6 @@
 // Lebur Saketi on an eraser that touches nothing: what each step shows, and
 // that only the typed phrase and the button lead to an erase.
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:ajian/engine/eraser.dart';
@@ -147,7 +148,7 @@ void main() {
 
       eraser.finish();
       await nextPoll(tester);
-      expect(find.text(l.lsResultSome), findsOneWidget);
+      expect(find.text(l.lsResultSome('2')), findsOneWidget);
       expect(find.text(l.lsSumMayRemain('1')), findsOneWidget);
       expect(find.text(l.lsSumLost('1')), findsOneWidget);
       expect(find.text(l.lsNoProof), findsOneWidget);
@@ -248,10 +249,12 @@ void main() {
   testWidgets('a refusal and a failed start go back to the confirmation', (
     tester,
   ) async {
-    final eraser = FakeEraser()..startError = 'no thread';
+    // Not only the engine's own failures.
+    final eraser = FakeEraser()..startError = StateError('no isolate');
     await pumpErase(tester, eraser);
     await _start(tester, eraser, id);
-    expect(find.text(id.lsStartFailed('no thread')), findsOneWidget);
+    expect(find.text(id.lsStartFailed), findsOneWidget);
+    expect(_step(tester), EraseStep.confirm);
 
     eraser.startError = null;
     final control = containerOf(tester).read(eraseProvider.notifier);
@@ -259,6 +262,216 @@ void main() {
     await settle(tester);
     expect(find.text(id.lsRefused), findsOneWidget);
     expect(_step(tester), EraseStep.confirm);
+  });
+
+  testWidgets('an erase that began in spite of an error is followed', (
+    tester,
+  ) async {
+    final eraser = FakeEraser()
+      ..startError = StateError('answer lost')
+      ..began = true;
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    expect(_step(tester), EraseStep.erasing);
+    expect(find.text(id.lsStartFailed), findsNothing);
+    eraser.finish();
+    await nextPoll(tester);
+    expect(_step(tester), EraseStep.result);
+  });
+
+  testWidgets('an engine that no longer answers does not block closing', (
+    tester,
+  ) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.pollError = const FormatException('garbage');
+    await nextPoll(tester);
+    // Once is not enough to give up.
+    expect(_step(tester), EraseStep.erasing);
+    for (var i = 0; i < 5; i++) {
+      await nextPoll(tester);
+    }
+    expect(find.text(id.lsFailErasing), findsOneWidget);
+    expect(eraser.stops, 1);
+    expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+  });
+
+  testWidgets('a check that does not start says so and can be repeated', (
+    tester,
+  ) async {
+    final eraser = FakeEraser()..planError = StateError('no isolate');
+    await pumpErase(tester, eraser);
+    await press(tester, id.lsAddFiles);
+    await press(tester, id.lsCheck);
+    expect(find.text(id.lsCheckFailed), findsOneWidget);
+    expect(find.text('/t/a.txt'), findsOneWidget);
+    eraser.planError = null;
+    await press(tester, id.lsCheck);
+    expect(_step(tester), EraseStep.planning);
+    expect(find.text(id.lsCheckFailed), findsNothing);
+  });
+
+  testWidgets('nobody goes on before the list was on screen', (tester) async {
+    final eraser = FakeEraser()..pageError = StateError('no isolate');
+    await pumpErase(tester, eraser);
+    await _toReview(tester, eraser, id);
+    FilledButton button() =>
+        tester.widget(find.widgetWithText(FilledButton, id.lsContinue));
+    expect(button().onPressed, isNull);
+    // The list of what is left alone fails too.
+    expect(find.text(id.lsListFailed), findsNWidgets(2));
+    containerOf(tester).read(eraseProvider.notifier).toConfirm();
+    expect(_step(tester), EraseStep.review);
+
+    eraser.pageError = null;
+    final retry = find.text(id.lsRetry).last;
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await settle(tester);
+    expect(find.text('/t/a.txt'), findsOneWidget);
+    expect(button().onPressed, isNotNull);
+  });
+
+  testWidgets('a very large choice stays light and readable', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(
+      tester,
+      eraser,
+      picker: FakeErasePicker([
+        '/t/a\u200bb',
+        for (var i = 1; i < 20000; i++) '/t/$i',
+      ]),
+    );
+    await press(tester, id.lsAddFiles);
+    expect(find.text(id.lsChosenCount('20.000')), findsOneWidget);
+    expect(find.text('/t/a<zero width>b'), findsOneWidget);
+    expect(find.text('/t/99'), findsOneWidget);
+    expect(find.text('/t/100'), findsNothing);
+    expect(find.text(id.lsChosenMore('19.900')), findsOneWidget);
+    // The button takes away the real path, not the one on screen.
+    await tester.tap(find.byTooltip(id.lsRemove('/t/a<zero width>b')));
+    await settle(tester);
+    expect(find.text('/t/100'), findsOneWidget);
+    await press(tester, id.lsCheck);
+    expect(eraser.planned.single, hasLength(19999));
+    await press(tester, id.cancel);
+    await press(tester, id.lsClear);
+    expect(find.text(id.lsNothingChosen), findsOneWidget);
+  });
+
+  testWidgets('a stop before anything changed says so', (tester) async {
+    final eraser = FakeEraser(
+      result: const EraseResult(kept: 2, stopped: true, untouched: true),
+    );
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    await press(tester, id.stop);
+    eraser.finish();
+    await nextPoll(tester);
+    expect(find.text(id.lsResultUntouched), findsOneWidget);
+    expect(find.text(id.lsNoProof), findsNothing);
+  });
+
+  testWidgets('something left out of the plan is not "finished"', (
+    tester,
+  ) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    eraser.finish();
+    await nextPoll(tester);
+    expect(find.text(id.lsResultSome('1')), findsOneWidget);
+    expect(find.text(id.lsResultAll), findsNothing);
+  });
+
+  testWidgets('the keyboard alone, and a key that repeats', (tester) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _toReview(tester, eraser, id);
+
+    /// Presses Tab until the button named [label] has the focus.
+    Future<void> tabTo(String label) async {
+      for (var i = 0; i < 30; i++) {
+        final button = FocusManager.instance.primaryFocus!.context!
+            .findAncestorWidgetOfExactType<FilledButton>();
+        final child = button?.child;
+        if (child is Text && child.data == label) return;
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await settle(tester);
+      }
+      fail('$label cannot be reached');
+    }
+
+    Future<void> hold() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      await settle(tester);
+      for (var i = 0; i < 5; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+        await settle(tester);
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      await settle(tester);
+    }
+
+    await tabTo(id.lsContinue);
+    await hold();
+    expect(_step(tester), EraseStep.confirm);
+    // The field has the focus without a click.
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.focusNode!.hasFocus, isTrue);
+    await tester.enterText(find.byType(TextField), phrase);
+    await settle(tester);
+    await tabTo(id.lsErase('2'));
+    await hold();
+    await tester.pump(_countdown * 2);
+    expect(eraser.confirmations, isEmpty);
+  });
+
+  testWidgets('the question about closing goes when the erase ends', (
+    tester,
+  ) async {
+    final eraser = FakeEraser();
+    await pumpErase(tester, eraser);
+    await _start(tester, eraser, id);
+    await tester.binding.handleRequestAppExit();
+    await tester.pumpAndSettle();
+    // Progress leaves the focus in the dialog.
+    eraser.progress(1, 1000000);
+    await nextPoll(tester);
+    final focus = FocusManager.instance.primaryFocus!.context!;
+    expect(focus.findAncestorWidgetOfExactType<AlertDialog>(), isNotNull);
+    eraser.finish();
+    await nextPoll(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(id.lsCloseBody), findsNothing);
+    expect(_step(tester), EraseStep.result);
+    expect(eraser.stops, 0);
+    // The keyboard goes on in the page.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await settle(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await settle(tester);
+    expect(_step(tester), EraseStep.choose);
+  });
+
+  testWidgets('a plan that answers after Cancel is dropped', (tester) async {
+    final late = Completer<void>();
+    final eraser = FakeEraser()..answer = late;
+    await pumpErase(tester, eraser);
+    await press(tester, id.lsAddFiles);
+    await press(tester, id.lsCheck);
+    await press(tester, id.cancel);
+    // A second check is under way when the first one answers.
+    eraser.answer = null;
+    await press(tester, id.lsCheck);
+    late.complete();
+    await settle(tester);
+    expect(eraser.closed, [1]);
+    expect(containerOf(tester).read(eraseProvider).job, 2);
+    eraser.finishPlan();
+    await nextPoll(tester);
+    expect(_step(tester), EraseStep.review);
   });
 
   testWidgets('an empty plan leads nowhere', (tester) async {

@@ -77,6 +77,7 @@ class EraseFinished extends ConsumerWidget {
     final fmt = context.fmt;
     final job = flow.job!;
     final skipped = flow.plan?.skipped ?? 0;
+    final left = result.kept + skipped;
     final bad = [
       if (result.kept > 0) l.lsSumKept(fmt.count(result.kept)),
       if (result.contentsLost > 0) l.lsSumLost(fmt.count(result.contentsLost)),
@@ -100,9 +101,11 @@ class EraseFinished extends ConsumerWidget {
               liveRegion: true,
               child: Text(
                 result.stopped
-                    ? l.lsResultStopped
-                    : result.kept > 0
-                    ? l.lsResultSome
+                    ? result.untouched
+                          ? l.lsResultUntouched
+                          : l.lsResultStopped
+                    : left > 0
+                    ? l.lsResultSome(fmt.count(left))
                     : l.lsResultAll,
                 style: AjianText.dialogTitle,
               ),
@@ -129,10 +132,20 @@ class EraseFinished extends ConsumerWidget {
                   style: const TextStyle(fontSize: 14, height: 1.45),
                 ),
               ),
-            const SizedBox(height: 8),
-            EraseDoubts(result.doubts),
-            const SizedBox(height: 8),
-            Text(l.lsNoProof, style: AjianText.muted.copyWith(height: 1.45)),
+            if (skipped > 0)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  l.lsSkippedTitle(fmt.count(skipped)),
+                  style: const TextStyle(fontSize: 14, height: 1.45),
+                ),
+              ),
+            if (!result.untouched) ...[
+              const SizedBox(height: 8),
+              EraseDoubts(result.doubts),
+              const SizedBox(height: 8),
+              Text(l.lsNoProof, style: AjianText.muted.copyWith(height: 1.45)),
+            ],
             const SizedBox(height: 18),
             OutlinedButton(
               onPressed: ref.read(eraseProvider.notifier).reset,

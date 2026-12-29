@@ -15,11 +15,15 @@ class ErasePage extends StatefulWidget {
     required this.children,
     this.title = 'Lebur Saketi',
     this.subtitle,
+    this.focus,
   });
 
   final String title;
   final String? subtitle;
   final List<Widget> children;
+
+  /// What takes the focus instead of the page itself.
+  final FocusNode? focus;
 
   @override
   State<ErasePage> createState() => _ErasePageState();
@@ -32,8 +36,7 @@ class _ErasePageState extends State<ErasePage> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      // The text field of the confirmation takes the focus itself.
-      if (mounted && !_focus.hasFocus) _focus.requestFocus();
+      if (mounted) (widget.focus ?? _focus).requestFocus();
     });
   }
 

@@ -55,6 +55,7 @@ void main() {
       limit: 10,
     );
     expect(planned.single.path, file.path);
+    expect(eraser.shown(['/a\u200bb']), [r'/a\u{200b}b']);
     expect(planned.single.kind, EraseKind.file);
     final skipped = await eraser.page(
       job,
@@ -87,7 +88,7 @@ void main() {
       eraser.erase(job, plan.phrase),
       throwsA(isA<EngineFailure>()),
     );
-    eraser.close(job);
+    await eraser.close(job);
     expect(() => eraser.poll(job), throwsA(isA<EngineFailure>()));
   }, skip: skip);
 }
