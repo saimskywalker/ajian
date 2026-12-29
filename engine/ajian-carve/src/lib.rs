@@ -117,6 +117,8 @@ pub struct Progress {
     pub scanned: u64,
     /// Bytes in all regions together.
     pub total: u64,
+    /// Bytes skipped so far because the source failed to read them.
+    pub unreadable: u64,
 }
 
 /// What the progress callback wants the scan to do.
@@ -438,10 +440,7 @@ impl Run<'_, '_> {
         if head_len == 0 {
             // No signatures, nothing to find.
             self.stats.bytes_scanned = total;
-            self.stats.stopped = progress(Progress {
-                scanned: total,
-                total,
-            }) == Flow::Stop;
+            self.stats.stopped = self.ask(progress, total, total) == Flow::Stop;
             return;
         }
         // With blocks smaller than a chunk, a chunk is read whole and holds
@@ -472,12 +471,13 @@ impl Run<'_, '_> {
             while let Some(pos) = next.filter(|&pos| pos < end) {
                 let scanned = before.saturating_add(pos.saturating_sub(region.offset));
                 self.stats.bytes_scanned = scanned;
-                if progress(Progress { scanned, total }) == Flow::Stop {
+                if self.ask(progress, scanned, total) == Flow::Stop
+                    || !self.resolve_due(pos, &mut |run| run.ask(progress, scanned, total))
+                {
                     self.stats.stopped = true;
                     self.flush_pending();
                     return;
                 }
-                self.resolve_due(pos);
 
                 let chunk_end = pos.saturating_add(step).min(end);
                 let chunk_len = chunk_end.saturating_sub(pos);
@@ -542,22 +542,34 @@ impl Run<'_, '_> {
         }
 
         self.stats.bytes_scanned = total;
-        if progress(Progress {
-            scanned: total,
-            total,
-        }) == Flow::Stop
+        // Past the end every search window is over.
+        if self.ask(progress, total, total) == Flow::Stop
+            || !self.resolve_due(u64::MAX, &mut |run| run.ask(progress, total, total))
         {
             self.stats.stopped = true;
             self.flush_pending();
-            return;
-        }
-        while let Some(pending) = self.pending.pop_front() {
-            self.resolve(&pending);
         }
     }
 
+    fn ask(&self, progress: &mut dyn FnMut(Progress) -> Flow, scanned: u64, total: u64) -> Flow {
+        progress(Progress {
+            scanned,
+            total,
+            unreadable: self.stats.bytes_unreadable,
+        })
+    }
+
+    /// Whether the source still gives the byte at `at`, which it gave
+    /// before. When not, the scan was stopped or the drive has left, and what
+    /// was just measured says nothing about the file.
+    fn still_reads(&self, at: u64) -> bool {
+        matches!(self.source.read_at(at, &mut [0u8; 1]), Ok(1))
+    }
+
     /// Looks for a file at the block start `at`, whose first bytes are
-    /// `head`. Returns the end of the file when a whole one was found.
+    /// `head`. Returns the end of the file when a whole one was found. A
+    /// file the source failed under is left out: it would seem to be cut off
+    /// where the reading ended.
     fn examine(&mut self, at: u64, head: &[u8]) -> Option<u64> {
         let carver = self.carver;
         let options = &carver.options;
@@ -575,7 +587,11 @@ impl Run<'_, '_> {
                 // Lengths that cannot be true are treated as no match.
                 match format.measure(self.source, at, limit) {
                     Measure::Complete { len } if len > 0 && len <= limit => {
-                        self.emit(index, len, vec![Extent::new(at, len)], true);
+                        let item = self.item(index, len, vec![Extent::new(at, len)], true);
+                        if !self.still_reads(at) {
+                            break;
+                        }
+                        (self.sink)(item);
                         self.stats.files_whole = self.stats.files_whole.saturating_add(1);
                         let end = at.saturating_add(len);
                         if !self.pending.is_empty() {
@@ -594,7 +610,9 @@ impl Run<'_, '_> {
                     _ => {}
                 }
             }
-            if let (None, Some((valid, format))) = (found, broken) {
+            if let (None, Some((valid, format))) = (found, broken)
+                && self.still_reads(at)
+            {
                 let pending = Pending {
                     start: at,
                     valid,
@@ -605,8 +623,9 @@ impl Run<'_, '_> {
                     self.pending.push_back(pending);
                     if self.pending.len() > MAX_PENDING
                         && let Some(oldest) = self.pending.pop_front()
+                        && !self.resolve(&oldest)
                     {
-                        self.resolve(&oldest);
+                        self.emit_truncated(&oldest);
                     }
                 } else {
                     self.emit_truncated(&pending);
@@ -618,9 +637,18 @@ impl Run<'_, '_> {
     }
 
     /// Finishes the broken files whose search window the scan has passed.
-    fn resolve_due(&mut self, cursor: u64) {
+    /// Returns `false` when the scan has to stop: `ask` is asked when the
+    /// source fails.
+    fn resolve_due(&mut self, cursor: u64, ask: &mut dyn FnMut(&Self) -> Flow) -> bool {
         while let Some(pending) = self.pending.pop_front_if(|p| p.window_end <= cursor) {
-            self.resolve(&pending);
+            if self.resolve(&pending) {
+                continue;
+            }
+            if ask(self) == Flow::Stop {
+                self.pending.push_front(pending);
+                return false;
+            }
+            self.emit_truncated(&pending);
         }
         // Space before the oldest waiting file is of no use to any search.
         let floor = self.pending.front().map_or(cursor, |p| p.start);
@@ -630,6 +658,7 @@ impl Run<'_, '_> {
             }
             entry.remove();
         }
+        true
     }
 
     /// Reports every waiting file as cut off, without a gap search.
@@ -639,8 +668,15 @@ impl Run<'_, '_> {
         }
     }
 
-    fn resolve(&mut self, pending: &Pending) {
-        match self.reassemble(pending) {
+    /// Reports a waiting file, put together if the rest of it is found.
+    /// Returns `false`, having done nothing, when the source failed under
+    /// the search.
+    fn resolve(&mut self, pending: &Pending) -> bool {
+        let found = self.reassemble(pending);
+        if !self.still_reads(pending.start) {
+            return false;
+        }
+        match found {
             Some((first, second)) => {
                 if let Some(end) = second.end() {
                     self.claimed.insert(second.offset, end);
@@ -651,6 +687,7 @@ impl Run<'_, '_> {
             }
             None => self.emit_truncated(pending),
         }
+        true
     }
 
     /// Looks for the second fragment of a file in two pieces.
@@ -748,6 +785,11 @@ impl Run<'_, '_> {
     }
 
     fn emit(&mut self, format: usize, size: u64, extents: Vec<Extent>, certain: bool) {
+        let item = self.item(format, size, extents, certain);
+        (self.sink)(item);
+    }
+
+    fn item(&self, format: usize, size: u64, extents: Vec<Extent>, certain: bool) -> FoundItem {
         let mut item = FoundItem::new(size, extents, Origin::Carved, State::Deleted);
         item.extents_certain = certain;
         if let Some(format) = self.carver.formats.get(format) {
@@ -756,6 +798,6 @@ impl Run<'_, '_> {
             item.kind = kind;
             item.format = Some(extension.to_owned());
         }
-        (self.sink)(item);
+        item
     }
 }

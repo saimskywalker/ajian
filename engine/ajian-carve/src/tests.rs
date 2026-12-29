@@ -583,7 +583,8 @@ fn only_the_regions_are_searched() {
         last,
         Some(Progress {
             scanned: total,
-            total
+            total,
+            unreadable: 0,
         })
     );
     assert_eq!(stats.bytes_scanned, total);
@@ -681,6 +682,82 @@ fn the_progress_callback_can_stop_the_scan() {
     // The broken file that was waiting for its gap search is not lost.
     assert_eq!(places(&items), [(0, 600), (4096, 1500)]);
     assert_eq!((stats.files_whole, stats.files_truncated), (1, 1));
+}
+
+/// The source refuses every read in the middle of a file, until the progress
+/// callback has answered that the scan stops.
+#[test]
+fn the_file_being_measured_when_the_scan_stops_is_left_out() {
+    use std::sync::atomic::AtomicBool;
+
+    struct Source {
+        inner: MemSource,
+        trigger: u64,
+        stopping: AtomicBool,
+        answered: AtomicBool,
+    }
+    impl ReadAt for Source {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+            // Chunks are read from the start of a MiB; only a format reads
+            // from here.
+            if offset == self.trigger {
+                self.stopping.store(true, Ordering::Relaxed);
+            }
+            if self.stopping.load(Ordering::Relaxed) && !self.answered.load(Ordering::Relaxed) {
+                return Err(ajian_io::Error::Read {
+                    offset,
+                    source: io::Error::other("stopped"),
+                });
+            }
+            self.inner.read_at(offset, buf)
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    let mut data = disk(4 * MIB);
+    put(&mut data, 0, &blob_file(600));
+    // Broken for real, and waiting for its rest when the scan stops.
+    put(&mut data, 4096, &pat_file(3000)[..1500]);
+    // Whole, but reading it ends in the middle.
+    put(&mut data, 64 * 1024, &pat_file(100_000));
+    put(&mut data, 512 * 1024, &blob_file(600));
+    for gap_carving in [true, false] {
+        let source = Source {
+            inner: MemSource::new(data.clone()),
+            trigger: 64 * 1024 + 8 + 4096 * 10,
+            stopping: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
+        };
+        let formats: [&dyn Format; 2] = [&Pat::default(), &BLOB];
+        let mut items = Vec::new();
+        let stats = Carver::new(
+            &formats,
+            Options {
+                gap_carving,
+                ..options()
+            },
+        )
+        .scan(
+            &source,
+            &whole(4 * MIB),
+            &mut |_| {
+                if source.stopping.load(Ordering::Relaxed) {
+                    source.answered.store(true, Ordering::Relaxed);
+                    Flow::Stop
+                } else {
+                    Flow::Continue
+                }
+            },
+            &mut |item| items.push(item),
+        )
+        .unwrap();
+        assert!(stats.stopped);
+        assert_eq!(places(&items), [(0, 600), (4096, 1500)]);
+        assert_eq!(items[1].format.as_deref(), Some("pat"));
+    }
 }
 
 #[test]
