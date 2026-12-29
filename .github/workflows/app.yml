@@ -4,13 +4,13 @@ on:
   pull_request:
     paths:
       - "app/**"
-      - "engine/ajian-ffi/**"
+      - "engine/**"
       - ".github/workflows/app.yml"
   push:
     branches: [main]
     paths:
       - "app/**"
-      - "engine/ajian-ffi/**"
+      - "engine/**"
       - ".github/workflows/app.yml"
 
 permissions:
@@ -114,7 +114,11 @@ jobs:
       - name: Build
         run: flutter build linux --debug
       - name: The engine is in the bundle
-        run: test -f build/linux/x64/debug/bundle/lib/libajian_ffi.so
+        run: |
+          symbols=$(nm -D --defined-only build/linux/x64/debug/bundle/lib/libajian_ffi.so)
+          for name in ajian_call ajian_preview ajian_free; do
+            grep -qw "$name" <<<"$symbols" || { echo "::error::$name is missing"; exit 1; }
+          done
       # The home screen asks for the engine, so a process that has the bundled
       # library mapped has started, built that screen and found the library.
       - name: The app starts and loads the engine
@@ -131,6 +135,10 @@ jobs:
               pid=$(basename "$(dirname "$maps")")
               sleep 5
               cat "$log"
+              if grep -Eq "EXCEPTION CAUGHT|Unhandled Exception" "$log"; then
+                echo "::error::the app started with an error"
+                exit 1
+              fi
               # Fails when the app has crashed since.
               kill "$pid"
               exit 0

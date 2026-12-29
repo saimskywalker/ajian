@@ -36,6 +36,14 @@ static void set_window_icon(GtkWindow* window) {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  // A second start brings the first window forward: two windows would show
+  // each other's scans as stopped.
+  GtkWindow* first =
+      gtk_application_get_active_window(GTK_APPLICATION(application));
+  if (first != nullptr) {
+    gtk_window_present(first);
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -66,8 +74,6 @@ static void my_application_activate(GApplication* application) {
     gtk_window_set_title(window, "Ajian");
   }
 
-  // The layout needs at least this much room (docs/DESIGN.md, section 3).
-  gtk_widget_set_size_request(GTK_WIDGET(window), 1024, 700);
   gtk_window_set_default_size(window, 1280, 860);
   set_window_icon(window);
 
@@ -81,6 +87,9 @@ static void my_application_activate(GApplication* application) {
   // for transparent.
   gdk_rgba_parse(&background_color, "#000000");
   fl_view_set_background_color(view, &background_color);
+  // The layout needs at least this much room (docs/DESIGN.md, section 3). Set
+  // on the view: the window's own size includes the title bar.
+  gtk_widget_set_size_request(GTK_WIDGET(view), 1024, 700);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
@@ -161,5 +170,5 @@ MyApplication* my_application_new() {
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     0, nullptr));
 }

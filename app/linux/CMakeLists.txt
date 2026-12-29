@@ -104,11 +104,16 @@ install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
 # engine/ajian-ffi is built with cargo on every build (cargo itself knows
 # what is up to date) and its library is put with the bundle's own libraries,
 # where lib/engine/native_bridge.dart looks for it.
-find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+find_program(CARGO cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(NOT CARGO)
+  message(FATAL_ERROR "cargo not found: install Rust from https://rustup.rs")
+endif()
 set(ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../engine")
 set(ENGINE_LIBRARY "${ENGINE_DIR}/target/release/libajian_ffi.so")
 add_custom_target(ajian_engine ALL
   COMMAND "${CARGO}" build --release -p ajian-ffi
+    # Whatever the developer's own cargo settings say.
+    --target-dir "${ENGINE_DIR}/target"
   WORKING_DIRECTORY "${ENGINE_DIR}"
   BYPRODUCTS "${ENGINE_LIBRARY}"
   COMMENT "Building the Rust engine"
