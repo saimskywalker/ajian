@@ -177,6 +177,13 @@ class DirectScanController extends Notifier<DirectScan?> {
     DirectScan before,
     ExternalDrive drive,
   ) async {
+    // Those the user saw next to it: none of them is this drive, however
+    // alike they are.
+    final known = {
+      for (final other
+          in ref.read(drivesProvider).value ?? const <ExternalDrive>[])
+        other.registryId,
+    };
     List<ExternalDrive> drives;
     try {
       drives = await ref
@@ -197,7 +204,10 @@ class DirectScanController extends Notifier<DirectScan?> {
       return here;
     }
     // Plugged in again, it may have got another place in the list.
-    final moved = drives.where(same).toList();
+    final moved = drives
+        .where((other) => other.registryId != null)
+        .where((other) => !known.contains(other.registryId) && same(other))
+        .toList();
     if (moved.length == 1) return moved.single;
     state = here == null
         ? null

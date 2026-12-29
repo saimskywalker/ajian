@@ -209,6 +209,15 @@ void main() {
     expect(page.total, info.itemCount);
   }, skip: skip);
 
+  test('a scan given up after its end leaves nothing', () async {
+    final info = await scan(await engine.openImage(image!));
+    final file = File('${work.path}/sessions/${info.id}.ajian');
+    expect(file.existsSync(), isTrue);
+    await engine.cancelScan(info.id);
+    expect(file.existsSync(), isFalse);
+    expect(await engine.sessions(), isEmpty);
+  }, skip: skip);
+
   test('a scan can be stopped and keeps what it found', () async {
     final source = await engine.openImage(image!);
     final info = await engine.startScan(ScanRequest(sourceId: source.id));

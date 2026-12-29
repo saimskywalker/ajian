@@ -339,9 +339,23 @@ void main() {
     expect(engine.drives.last.registryId, 5);
     await fail(AccessFailure.failed);
 
+    // Another stick of the same model was there all the time. With the
+    // first one gone, it is not taken for it.
+    final twin = card('disk8', 6, size: 128);
+    drives.drives = [card('disk7', 5, size: 128), twin];
+    await press('Coba lagi');
+    await fail(AccessFailure.failed);
+    final before = engine.drives.length;
+    drives.drives = [twin];
+    await press('Coba lagi');
+    expect(engine.drives, hasLength(before));
+    // It can still be chosen itself.
+    await press(_scan);
+    await fail(AccessFailure.failed);
+    drives.drives = [];
+
     // Nothing is plugged in: there is nothing to try.
     final last = engine.drives.length;
-    drives.drives = [];
     await press('Coba lagi');
     expect(engine.drives, hasLength(last));
     expect(find.text('Coba lagi'), findsNothing);
@@ -436,7 +450,10 @@ void main() {
     engine.inUse = true;
     await tester.tap(find.text('Lepaskan drive'));
     await settle(tester);
-    expect(find.textContaining('Drive ini masih dibaca'), findsOneWidget);
+    expect(
+      find.textContaining('Masih ada pemindaian atau pemulihan'),
+      findsOneWidget,
+    );
     expect(find.text('Lepaskan drive'), findsOneWidget);
     engine.inUse = false;
     await tester.tap(find.text('Lepaskan drive'));

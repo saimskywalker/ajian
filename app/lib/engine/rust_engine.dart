@@ -278,22 +278,27 @@ class RustEngine implements Engine {
               },
       ),
     );
-    final session = _Session(
-      id: id(),
-      path: path(),
-      source: source,
-      startedAt: started,
-      progress: ScanProgress(
-        sessionId: id(),
-        stage: device != null ? ScanStage.permission : ScanStage.filesystem,
-        status: ScanStatus.running,
-        bytesDone: 0,
-        bytesTotal: source.sizeBytes,
-        found: const {},
-        checked: 0,
-        deep: request.deep,
-      ),
-    )..job = _int(answer['job']);
+    final session =
+        _Session(
+            id: id(),
+            path: path(),
+            source: source,
+            startedAt: started,
+            progress: ScanProgress(
+              sessionId: id(),
+              stage: device != null
+                  ? ScanStage.permission
+                  : ScanStage.filesystem,
+              status: ScanStatus.running,
+              bytesDone: 0,
+              bytesTotal: source.sizeBytes,
+              found: const {},
+              checked: 0,
+              deep: request.deep,
+            ),
+          )
+          ..startedNow = true
+          ..job = _int(answer['job']);
     _sessions[session.id] = session;
     session.timer = Timer.periodic(pollEvery, (_) => _pollScan(session));
     return session.info;
@@ -369,7 +374,12 @@ class RustEngine implements Engine {
     if (over) {
       _endScan(session, status, shown);
       // A drive that did not open left no session file behind.
-      if (access != null) _sessions.remove(session.id);
+      if (access != null) {
+        _sessions.remove(session.id);
+      } else if (session.cancelled) {
+        // It ended before the engine heard that it was given up.
+        unawaited(_discard(session));
+      }
     } else {
       session.emit();
     }
@@ -459,9 +469,23 @@ class RustEngine implements Engine {
   @override
   Future<void> cancelScan(String sessionId) async {
     // The engine may need a moment to end it; it is no session any more.
-    final session = await _of(sessionId)
-      ..cancelled = true;
+    final session = await _of(sessionId);
+    // A session of an earlier run is never thrown away here.
+    if (!session.startedNow) return;
+    session.cancelled = true;
+    if (session.job == null) return _discard(session);
     _tell(session, 'scan_cancel');
+  }
+
+  /// Leaves nothing of a scan that was given up just after it had ended.
+  Future<void> _discard(_Session session) async {
+    _sessions.remove(session.id);
+    session.driveOpen = false;
+    try {
+      await bridge.call({'method': 'session_discard', 'session': session.path});
+    } on EngineFailure catch (error) {
+      debugPrint('Ajian: session_discard: $error');
+    }
   }
 
   @override
@@ -1170,6 +1194,9 @@ class _Session {
 
   /// For a session of a drive: whether the engine has the drive open.
   bool driveOpen = false;
+
+  /// Whether it was scanned in this run of the app.
+  bool startedNow = false;
 
   /// Told to end as if it had never been started.
   bool cancelled = false;
