@@ -12,14 +12,16 @@ use std::path::PathBuf;
 use ajian_carve::{Carver, ExtentReader};
 pub use ajian_carve::{Flow, Progress, Stats as DeepStats};
 use ajian_formats::{Format, Measure};
-use ajian_fs::VolumeInfo;
-use ajian_io::ReadAt;
+use ajian_io::{ReadAt, Window};
 use ajian_model::{Extent, FoundItem, Kind, Provenance, Sourced, State};
 
 mod names;
 pub mod restore;
+mod volumes;
 
 pub use names::Namer;
+use volumes::Search;
+pub use volumes::Volume;
 
 /// The result type of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -109,97 +111,212 @@ impl Default for ScanOptions {
 /// What a scan learned about the source as a whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanSummary {
-    /// The filesystem found on the source, if any.
-    pub volume: Option<VolumeInfo>,
+    /// The filesystems found on the source, one per partition.
+    pub volumes: Vec<Volume>,
     /// How many items were reported.
     pub items: u64,
     /// What the deep scan did, when it ran.
     pub deep: Option<DeepStats>,
+    /// Bytes nobody looked at, because no known filesystem describes them
+    /// and there was no deep scan. Then files may be there that the result
+    /// says nothing about.
+    pub unsearched: u64,
 }
 
 /// Scans `source` and reports every file found to `sink`.
 ///
-/// The filesystem's files come first. A deleted file whose location the
-/// filesystem can only guess is checked against its own structure; when the
-/// guess does not hold, the deep scan gets the chance to find the file
-/// properly, and the name, folder and dates the filesystem knew are then
-/// given to what the deep scan found at the same place.
+/// The filesystems' files come first: those of every partition when the
+/// source has a partition table, or of the source as one volume. A deleted
+/// file whose location the filesystem can only guess is checked against its
+/// own structure; when the guess does not hold, the deep scan gets the
+/// chance to find the file properly, and the name, folder and dates the
+/// filesystem knew are then given to what the deep scan found at the same
+/// place.
 ///
-/// A filesystem that cannot be read is not an error for the scan: the
-/// source is then searched as raw data. `progress` reports the deep scan
-/// and can stop it.
+/// Extents always count from the start of `source`. On a source with more
+/// than one volume, folders start with the volume's name.
+///
+/// A table or a filesystem that cannot be read is not an error for the
+/// scan: that part of the source is then searched as raw data. `progress`
+/// reports the deep scan and can stop it.
 pub fn scan(
     source: &dyn ReadAt,
     options: ScanOptions,
     progress: &mut dyn FnMut(Progress) -> Flow,
     sink: &mut dyn FnMut(FoundItem),
 ) -> Result<ScanSummary> {
-    let formats = ajian_formats::all();
-    let mut items = 0u64;
-    // Deleted files whose guessed location failed the structure check, by
-    // the offset they start at.
-    let mut doubtful: BTreeMap<u64, FoundItem> = BTreeMap::new();
-    let mut known_starts: Vec<u64> = Vec::new();
-    // Space that deleted files known for sure take, and videos in pieces
-    // that wait for the rebuild, with the size the filesystem gave them.
-    let mut claimed: Vec<Extent> = Vec::new();
-    let mut videos: Vec<(FoundItem, Option<u64>)> = Vec::new();
+    let mut scan = Scan {
+        source,
+        deep: options.deep,
+        sink,
+        items: 0,
+        doubtful: BTreeMap::new(),
+        known_starts: Vec::new(),
+        claimed: Vec::new(),
+    };
+    let candidates = volumes::candidates(source);
+    let mut found = Vec::new();
+    for candidate in &candidates {
+        // One bad partition does not keep the others from being read.
+        if let Ok(Some(volume)) = scan.describe(candidate.range, candidate.folder.as_deref()) {
+            found.push(volume);
+        }
+    }
+    if found.is_empty() {
+        match scan.describe(Extent::new(0, source.size()), None) {
+            Ok(volume) => found.extend(volume),
+            // A failing drive may have lost just the sectors that describe
+            // the filesystem; the deep scan can still search the rest.
+            Err(Error::Io(error)) if !options.deep => return Err(Error::Io(error)),
+            Err(_) => {}
+        }
+    }
 
-    let mut from_filesystem = |mut item: FoundItem| {
+    let (mut deep, mut unsearched) = (None, 0);
+    if options.deep {
+        deep = Some(scan.search_all(&volumes::searches(source.size(), &found), progress)?);
+    } else {
+        unsearched = volumes::unsearched(source.size(), &candidates, &found);
+    }
+    // What the deep scan could not improve on is still worth showing.
+    for item in std::mem::take(&mut scan.doubtful).into_values() {
+        scan.report(item);
+    }
+    Ok(ScanSummary {
+        volumes: found,
+        items: scan.items,
+        deep,
+        unsearched,
+    })
+}
+
+/// A scan under way. Every offset counts from the start of the source.
+struct Scan<'a> {
+    source: &'a dyn ReadAt,
+    deep: bool,
+    sink: &'a mut dyn FnMut(FoundItem),
+    items: u64,
+    /// Deleted files whose guessed location failed the structure check, by
+    /// the offset they start at.
+    doubtful: BTreeMap<u64, FoundItem>,
+    known_starts: Vec<u64>,
+    /// Space that deleted files known for sure take.
+    claimed: Vec<Extent>,
+}
+
+impl Scan<'_> {
+    fn report(&mut self, item: FoundItem) {
+        self.items = self.items.saturating_add(1);
+        (self.sink)(item);
+    }
+
+    /// Reads what the filesystem in `range` still describes. `None` when
+    /// none is recognised there.
+    fn describe(&mut self, range: Extent, folder: Option<&str>) -> Result<Option<Volume>> {
+        let window = Window::new(self.source, range.offset, range.len)?;
+        let info = ajian_fs::scan(&window, &mut |mut item| {
+            volumes::place(&mut item, range, folder);
+            self.keep_described(item);
+        });
+        match info {
+            Ok(info) => Ok(info.map(|info| Volume { range, info })),
+            Err(ajian_fs::Error::Io(error)) => Err(Error::Io(error)),
+            Err(ajian_fs::Error::Corrupt(_)) => Ok(None),
+        }
+    }
+
+    fn keep_described(&mut self, mut item: FoundItem) {
         if is_apple_double(&item) {
             item.kind = Kind::Other;
         }
         let start = item.extents.first().map(|extent| extent.offset);
         if let Some(start) = start
-            && options.deep
+            && self.deep
             && item.state == State::Deleted
             && !item.extents_certain
-            && !doubtful.contains_key(&start)
-            && !structure_holds(source, &item)
+            && !self.doubtful.contains_key(&start)
+            && !structure_holds(self.source, &item)
         {
-            doubtful.insert(start, item);
+            self.doubtful.insert(start, item);
             return;
         }
         if let Some(start) = start
             && item.size > 0
         {
-            known_starts.push(start);
+            self.known_starts.push(start);
         }
         if item.state == State::Deleted && item.extents_certain {
-            claimed.extend(item.extents.iter().copied());
+            self.claimed.extend(item.extents.iter().copied());
         }
-        items = items.saturating_add(1);
-        sink(item);
-    };
-    let volume = match ajian_fs::scan(source, &mut from_filesystem) {
-        Ok(volume) => volume,
-        Err(ajian_fs::Error::Io(error)) => return Err(Error::Io(error)),
-        Err(ajian_fs::Error::Corrupt(_)) => None,
-    };
+        self.report(item);
+    }
 
-    let mut deep = None;
-    if options.deep {
-        let (regions, block_size, data_offset) = match &volume {
-            Some(volume) => (
-                volume.unallocated.clone(),
-                volume.cluster_size.max(512),
-                volume.data_offset,
-            ),
-            None => (vec![Extent::new(0, source.size())], 512, 0),
-        };
+    /// Runs the deep scan over every part, as one piece of work with one
+    /// progress.
+    fn search_all(
+        &mut self,
+        searches: &[Search],
+        progress: &mut dyn FnMut(Progress) -> Flow,
+    ) -> Result<DeepStats> {
+        let mut stats = DeepStats::default();
+        let mut left = searches
+            .iter()
+            .fold(0u64, |sum, search| sum.saturating_add(search.len()));
+        for search in searches {
+            left = left.saturating_sub(search.len());
+            let before = stats.bytes_scanned;
+            let part = self.search(search, &mut |part| {
+                progress(Progress {
+                    scanned: before.saturating_add(part.scanned),
+                    total: before.saturating_add(part.total).saturating_add(left),
+                })
+            })?;
+            stats = add(stats, part);
+            if stats.stopped {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Searches one part for files the filesystem has forgotten.
+    fn search(
+        &mut self,
+        search: &Search,
+        progress: &mut dyn FnMut(Progress) -> Flow,
+    ) -> Result<DeepStats> {
+        let formats = ajian_formats::all();
+        let base = search.range.offset;
+        let end = search.range.end().unwrap_or(u64::MAX);
+        // Through a window, so that no file goes on in another partition.
+        let window = Window::new(self.source, base, search.range.len)?;
+        let regions: Vec<Extent> = search
+            .regions
+            .iter()
+            .map(|r| Extent::new(r.offset.saturating_sub(base), r.len))
+            .collect();
         let carver = Carver::new(
             formats,
             ajian_carve::Options {
-                block_size,
-                data_offset,
-                known_starts,
+                block_size: search.block_size,
+                data_offset: search.data_offset.saturating_sub(base),
+                known_starts: self
+                    .known_starts
+                    .iter()
+                    .filter(|start| (base..end).contains(start))
+                    .map(|start| start.saturating_sub(base))
+                    .collect(),
                 ..ajian_carve::Options::default()
             },
         );
+        // Videos in pieces that wait for the rebuild, with the size the
+        // filesystem gave them.
+        let mut videos: Vec<(FoundItem, Option<u64>)> = Vec::new();
         let mut from_raw_data = |mut item: FoundItem| {
+            volumes::place(&mut item, search.range, None);
             let start = item.extents.first().map(|extent| extent.offset);
             let mut size_known = None;
-            match start.and_then(|start| doubtful.remove(&start)) {
+            match start.and_then(|start| self.doubtful.remove(&start)) {
                 Some(described) => {
                     size_known = Some(described.size);
                     item.name = described.name;
@@ -208,56 +325,63 @@ pub fn scan(
                     item.created = described.created;
                     item.deleted_at = described.deleted_at;
                 }
-                None => date_from_content(source, formats, &mut item),
+                None => date_from_content(self.source, formats, &mut item),
             }
             if !item.extents_certain && is_video_container(&item) {
                 videos.push((item, size_known));
                 return;
             }
             if item.extents_certain {
-                claimed.extend(item.extents.iter().copied());
+                self.claimed.extend(item.extents.iter().copied());
             }
-            items = items.saturating_add(1);
-            sink(item);
+            self.report(item);
         };
         let stats = carver
-            .scan(source, &regions, progress, &mut from_raw_data)
+            .scan(&window, &regions, progress, &mut from_raw_data)
             .map_err(Error::Carve)?;
-        deep = Some(stats);
 
         // Videos the filesystem and the deep scan could only find cut off
         // may lie in many pieces; their own index can put them back.
-        let leftovers: Vec<u64> = doubtful
-            .iter()
+        let leftovers: Vec<u64> = self
+            .doubtful
+            .range(base..end)
             .filter(|(_, item)| is_video_container(item))
             .map(|(start, _)| *start)
             .collect();
         for start in leftovers {
-            if let Some(item) = doubtful.remove(&start) {
+            if let Some(item) = self.doubtful.remove(&start) {
                 let size = item.size;
                 videos.push((item, Some(size)));
             }
         }
         if !videos.is_empty() && !stats.stopped {
-            let free = without(&regions, claimed);
-            rebuild_videos(source, &mut videos, &free, block_size, data_offset);
+            let free = without(&search.regions, self.claimed.clone());
+            rebuild_videos(
+                self.source,
+                &mut videos,
+                &free,
+                search.block_size,
+                search.data_offset,
+            );
         }
         for (item, _) in videos {
-            items = items.saturating_add(1);
-            sink(item);
+            self.report(item);
         }
+        Ok(stats)
     }
+}
 
-    // What the deep scan could not improve on is still worth showing.
-    for item in doubtful.into_values() {
-        items = items.saturating_add(1);
-        sink(item);
+/// What two parts of a deep scan did together.
+fn add(a: DeepStats, b: DeepStats) -> DeepStats {
+    DeepStats {
+        bytes_scanned: a.bytes_scanned.saturating_add(b.bytes_scanned),
+        bytes_unreadable: a.bytes_unreadable.saturating_add(b.bytes_unreadable),
+        read_errors: a.read_errors.saturating_add(b.read_errors),
+        files_whole: a.files_whole.saturating_add(b.files_whole),
+        files_truncated: a.files_truncated.saturating_add(b.files_truncated),
+        files_reassembled: a.files_reassembled.saturating_add(b.files_reassembled),
+        stopped: a.stopped || b.stopped,
     }
-    Ok(ScanSummary {
-        volume,
-        items,
-        deep,
-    })
 }
 
 /// Whether the item is a `._name` file that macOS writes next to every file

@@ -13,6 +13,7 @@ ajian-formats = { path = "../ajian-formats" }
 ajian-fs = { path = "../ajian-fs" }
 ajian-io = { path = "../ajian-io" }
 ajian-model = { path = "../ajian-model" }
+ajian-part = { path = "../ajian-part" }
 ajian-rebuild = { path = "../ajian-rebuild" }
 
 [lints]

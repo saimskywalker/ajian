@@ -147,5 +147,5 @@ fn a_source_without_a_filesystem_scans_to_nothing() {
     .unwrap();
     assert_eq!(summary.deep.unwrap().bytes_scanned, 1 << 16);
     assert_eq!((summary.items, seen), (0, 0));
-    assert!(summary.volume.is_none());
+    assert!(summary.volumes.is_empty());
 }

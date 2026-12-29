@@ -228,6 +228,9 @@ pub(crate) struct SessionInfo {
     pub(crate) found: KindCounts,
     /// Whether the scan ran to its end.
     pub(crate) finished: bool,
+    /// Bytes nobody looked at: no known filesystem describes them, and there
+    /// was no deep scan.
+    pub(crate) unsearched: u64,
 }
 
 #[derive(Debug, Serialize)]

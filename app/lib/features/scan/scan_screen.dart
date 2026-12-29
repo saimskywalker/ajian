@@ -63,6 +63,20 @@ class ScanScreen extends ConsumerWidget {
             ),
           ),
         ],
+        if (progress.unsearched > 0) ...[
+          const SizedBox(height: 12),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              l.scanUnsearched(context.fmt.bytes(progress.unsearched)),
+              style: const TextStyle(
+                fontSize: 14,
+                height: 1.45,
+                color: AjianColors.warning,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         _Buttons(progress: progress),
         const SizedBox(height: 28),
@@ -98,6 +112,9 @@ class _ProgressCard extends StatelessWidget {
             ScanStage.filesystem => l.stageFilesystem,
             ScanStage.deep => l.stageDeep,
             ScanStage.healthCheck => l.stageHealth,
+            ScanStage.done when progress.status == ScanStatus.stopped =>
+              l.scanStoppedTitle,
+            ScanStage.done when progress.unsearched > 0 => l.stagePartlyDone,
             ScanStage.done => l.stageDone,
           }, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
           const SizedBox(height: 12),

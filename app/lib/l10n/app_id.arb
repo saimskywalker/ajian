@@ -146,6 +146,15 @@
   "stageDeep": "Mencari file di seluruh permukaan disk",
   "stageHealth": "Mengecek apakah file bisa dibuka",
   "stageDone": "Semua sudah dicek",
+  "stagePartlyDone": "Sebagian belum dicek",
+  "scanUnsearched": "{size} belum dicari, karena susunan file di bagian itu tidak dikenali Ajian. Mungkin masih ada file di sana. Nyalakan “Pindai menyeluruh”, lalu pindai lagi.",
+  "@scanUnsearched": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
   "scanBytes": "{done} dari {total}",
   "@scanBytes": {
     "placeholders": {

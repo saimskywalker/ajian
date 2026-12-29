@@ -44,6 +44,10 @@ pub const MAX_PREVIEW_BYTES: u64 = 32 << 20;
 /// it was stopped or interrupted.
 pub(crate) const FINISHED_STAGE: &str = "finished";
 
+/// The checkpoint that holds how many bytes nobody looked at, when there
+/// are any.
+pub(crate) const UNSEARCHED_STAGE: &str = "unsearched";
+
 /// The checkpoint that holds how many bytes the deep scan dealt with.
 pub(crate) const DEEP_STAGE: &str = "deep";
 
@@ -232,6 +236,10 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
             .checkpoint_of(FINISHED_STAGE)
             .map_err(text)?
             .is_some(),
+        unsearched: session
+            .checkpoint_of(UNSEARCHED_STAGE)
+            .map_err(text)?
+            .unwrap_or(0),
     })
 }
 

@@ -25,6 +25,27 @@ bool _enabled(WidgetTester tester, String label) => tester
     .widget<FilledButton>(find.widgetWithText(FilledButton, label))
     .enabled;
 
+/// Ends its scans with 16 GB that no known filesystem describes.
+class _PartlyReadEngine extends StandInEngine {
+  @override
+  Stream<ScanProgress> watchScan(String sessionId) => super
+      .watchScan(sessionId)
+      .map(
+        (last) => !last.isOver
+            ? last
+            : ScanProgress(
+                sessionId: last.sessionId,
+                stage: last.stage,
+                status: last.status,
+                bytesDone: last.bytesDone,
+                bytesTotal: last.bytesTotal,
+                found: last.found,
+                checked: last.checked,
+                unsearched: 16 * 1000 * 1000 * 1000,
+              ),
+      );
+}
+
 void main() {
   setUpAll(loadAppFonts);
 
@@ -130,6 +151,27 @@ void main() {
     await settle(tester);
     expect(find.text('Jeda'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a scan that left a part out does not say all was checked', (
+    tester,
+  ) async {
+    await pumpRealApp(
+      tester,
+      engine: _PartlyReadEngine(),
+      pickers: FakePickers(imageFile: '/x/kartu.img'),
+    );
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    expect(find.text('Pindai selesai'), findsOneWidget);
+    expect(find.text('Semua sudah dicek'), findsNothing);
+    expect(find.text('Sebagian belum dicek'), findsOneWidget);
+    expect(find.textContaining('16 GB belum dicari'), findsOneWidget);
   });
 
   testWidgets('a file that is no disk image is refused with the reason', (

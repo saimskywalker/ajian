@@ -591,6 +591,41 @@ fn a_scan_keeps_only_the_kinds_asked_for_and_can_skip_the_deep_scan() {
 }
 
 #[test]
+fn a_partition_nobody_looked_at_is_counted_until_a_deep_scan() {
+    let dir = TempDir::new("parts");
+    let fixture = fixture();
+    // An MBR disk: a partition of zeros, then the FAT volume.
+    let (empty, volume) = (100u32, (fixture.image.len() / SECTOR) as u32);
+    let mut disk = vec![0u8; (1 + empty as usize) * SECTOR];
+    for (slot, start, sectors) in [(0, 1, empty), (1, 1 + empty, volume)] {
+        let entry = &mut disk[446 + slot * 16..462 + slot * 16];
+        entry[4] = 6;
+        entry[8..12].copy_from_slice(&start.to_le_bytes());
+        entry[12..16].copy_from_slice(&sectors.to_le_bytes());
+    }
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    disk.extend_from_slice(&fixture.image);
+    let image = dir.path("disk.img");
+    fs::write(&image, &disk).unwrap();
+
+    // The table itself lies next to the empty partition.
+    let unsearched = (1 + empty as usize) * SECTOR;
+    let session = dir.path("quick.ajian");
+    let state = scan(&image, &session, json!({"deep": false}));
+    assert_eq!(state["unsearched"], unsearched);
+    let info = ok(json!({"method": "session_info", "session": session}));
+    assert_eq!(info["unsearched"], unsearched);
+    let items = page(&session, json!({"folder": "Volume 2"}));
+    assert_eq!(items.len(), 4);
+
+    let session = dir.path("deep.ajian");
+    let state = scan(&image, &session, json!({}));
+    assert_eq!(state["unsearched"], 0);
+    let info = ok(json!({"method": "session_info", "session": session}));
+    assert_eq!(info["unsearched"], 0);
+}
+
+#[test]
 fn a_destination_that_holds_the_image_is_refused() {
     let dir = TempDir::new("holds");
     let images = dir.path("images");
