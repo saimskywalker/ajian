@@ -53,7 +53,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 
 | | State |
 |---|---|
-| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows and Linux apps are built in CI but hardly tried |
+| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows and Linux apps have hardly been tried |
 | Deleted files on FAT12/16/32, exFAT and NTFS | Works |
 | Deep scan for JPEG, PNG, HEIC, MP4, MOV, PDF, ZIP and Office files | Works |
 | Copy a card or drive to an image first, then scan it (macOS) | Built, not yet tried on many real cards |
