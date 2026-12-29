@@ -16,13 +16,23 @@ mod query;
 use std::path::Path;
 
 use ajian_model::{Extent, FoundItem, Kind, Sourced};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 pub use error::{Error, Result};
 pub use query::{Filter, Sort};
 
-/// The schema version this build writes and can read.
-const SCHEMA_VERSION: u32 = 1;
+/// The schema version this build writes. It reads this one, and version 1
+/// after adding what that one lacks.
+const SCHEMA_VERSION: u32 = 2;
+
+/// What version 2 added to version 1. Older items know none of it.
+const FROM_1_TO_2: &str = "
+ALTER TABLE items ADD COLUMN modified_offset INTEGER;
+ALTER TABLE items ADD COLUMN created_offset  INTEGER;
+ALTER TABLE items ADD COLUMN device          TEXT;
+ALTER TABLE items ADD COLUMN device_from     INTEGER;
+UPDATE meta SET value = 2 WHERE key = 'schema_version';
+";
 
 /// Bytes one extent takes in the `extents` column: offset, then length, both
 /// little-endian `u64`.
@@ -31,7 +41,7 @@ const EXTENT_BYTES: usize = 16;
 /// The columns of `items`, in the order [`decode_item`] reads them.
 const ITEM_COLUMNS: &str = "id, name, name_from, folder, folder_from, size, kind, state, origin, \
      format, modified, modified_from, created, created_from, deleted_at, deleted_at_from, \
-     extents_certain, health, extents";
+     extents_certain, health, extents, modified_offset, created_offset, device, device_from";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (
@@ -58,7 +68,11 @@ CREATE TABLE items (
     deleted_at_from INTEGER,
     extents_certain INTEGER NOT NULL,
     health          INTEGER NOT NULL DEFAULT 0,
-    extents         BLOB NOT NULL
+    extents         BLOB NOT NULL,
+    modified_offset INTEGER,
+    created_offset  INTEGER,
+    device          TEXT,
+    device_from     INTEGER
 );
 CREATE INDEX items_kind     ON items (kind);
 CREATE INDEX items_folder   ON items (folder);
@@ -214,11 +228,12 @@ impl Session {
         Ok(Self { conn })
     }
 
-    /// Opens the session file at `path`.
+    /// Opens the session file at `path`. A file of an older schema version
+    /// is brought up to date first; what it holds stays as it is.
     ///
     /// # Errors
-    /// [`Error::Version`] when the file was written by another schema
-    /// version; [`Error::Sqlite`] or [`Error::Corrupt`] when it is missing,
+    /// [`Error::Version`] when the file was written by a schema version this
+    /// build does not know; [`Error::Sqlite`] or [`Error::Corrupt`] when it is missing,
     /// not a session file, or damaged.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
@@ -226,11 +241,25 @@ impl Session {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         configure(&conn)?;
-        let session = Self { conn };
-        let found: i64 = session
-            .meta("schema_version")?
-            .ok_or(Error::Corrupt("no schema version"))?;
-        let found = u32::try_from(found).map_err(|_| Error::Corrupt("schema version"))?;
+        let mut session = Self { conn };
+        let mut found = session.version()?;
+        if found == 1 {
+            // Two connections may open an old file at once. The second waits
+            // here for the first and then finds nothing left to do.
+            let tx = session
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let still: i64 = tx.query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )?;
+            if still == 1 {
+                tx.execute_batch(FROM_1_TO_2)?;
+            }
+            tx.commit()?;
+            found = session.version()?;
+        }
         if found != SCHEMA_VERSION {
             return Err(Error::Version {
                 found,
@@ -238,6 +267,14 @@ impl Session {
             });
         }
         Ok(session)
+    }
+
+    /// The schema version the file says it has.
+    fn version(&self) -> Result<u32> {
+        let found: i64 = self
+            .meta("schema_version")?
+            .ok_or(Error::Corrupt("no schema version"))?;
+        u32::try_from(found).map_err(|_| Error::Corrupt("schema version"))
     }
 
     /// What this session scanned.
@@ -282,9 +319,10 @@ impl Session {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO items (name, name_from, folder, folder_from, size, kind, state, \
                  origin, format, modified, modified_from, created, created_from, deleted_at, \
-                 deleted_at_from, extents_certain, health, extents) \
+                 deleted_at_from, extents_certain, health, extents, modified_offset, \
+                 created_offset, device, device_from) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                 ?17, ?18)",
+                 ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
             for item in items {
                 let from = |p: ajian_model::Provenance| codes::provenance(p);
@@ -307,6 +345,10 @@ impl Session {
                     item.extents_certain,
                     codes::health(Health::Unknown),
                     encode_extents(&item.extents),
+                    item.modified_offset,
+                    item.created_offset,
+                    item.device.as_ref().map(|s| s.value.as_str()),
+                    item.device.as_ref().map(|s| from(s.from)),
                 ])?;
                 ids.push(ItemId(tx.last_insert_rowid()));
             }
@@ -557,8 +599,11 @@ fn decode_item(row: &Row<'_>) -> Result<StoredItem> {
         extents: decode_extents(extents)?,
         extents_certain,
         modified: sourced(row, 10)?,
+        modified_offset: row.get(19)?,
         created: sourced(row, 12)?,
+        created_offset: row.get(20)?,
         deleted_at: sourced(row, 14)?,
+        device: sourced(row, 21)?,
         state: codes::to_state(row.get(7)?)?,
         origin: codes::to_origin(row.get(8)?)?,
         kind: codes::to_kind(row.get(6)?)?,
