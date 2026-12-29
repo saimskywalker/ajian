@@ -301,7 +301,7 @@
   "timelineTitle": "Linimasa",
   "allItems": "Semua",
   "withoutFolder": "Tanpa folder",
-  "withoutFolderNote": "\"Tanpa folder\" berisi file yang ditemukan tanpa catatan folder. Nama dan tanggalnya diambil dari isi foto atau video.",
+  "withoutFolderNote": "“Tanpa folder” berisi file yang ditemukan tanpa catatan folder. Nama dan tanggalnya, kalau ada, biasanya diambil dari isi file.",
   "collectionsTitle": "Koleksi",
   "collectionEvent": "{date} · {photos} foto, {videos} video",
   "@collectionEvent": {
@@ -384,7 +384,18 @@
   "provContentPhoto": "dari foto",
   "provContentVideo": "dari video",
   "provContentFile": "dari isi file",
-  "provDerived": "nama dibuat",
+  "provDerived": "nama buatan Ajian",
+  "provZone": "{from}, {zone}",
+  "@provZone": {
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "zone": {
+        "type": "String"
+      }
+    }
+  },
   "provZoneUnknown": "{from}, zona waktu tidak tercatat",
   "@provZoneUnknown": {
     "placeholders": {
@@ -485,7 +496,7 @@
   "explainRepairableFragmented": "Videonya tersimpan terpotong-potong. Rawa Rontek bisa menyusun potongannya kembali.",
   "explainBroken": "Data utamanya sudah tertimpa. File ini tidak bisa dipulihkan, jadi tidak ikut dipilih.",
   "explainUnchecked": "File ini belum selesai dicek. Lencananya muncul begitu pengecekan sampai ke sini.",
-  "carvedNote": "Ditemukan tanpa folder. Nama dibuat Ajian dari catatan di dalam file, dan jam kamera bisa keliru.",
+  "carvedNote": "Ditemukan tanpa folder. Ini bukan nama aslinya: Ajian membuatnya dari keterangan di dalam file. Tanggal di dalamnya bisa keliru kalau jam perangkat salah.",
   "carvedNoName": "Ditemukan tanpa folder dan tanpa nama.",
   "rowFolder": "Folder asli",
   "rowName": "Nama",

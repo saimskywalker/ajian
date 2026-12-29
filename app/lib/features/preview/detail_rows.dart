@@ -132,26 +132,17 @@ class _DetailRow extends StatelessWidget {
         children: [
           Text(label, style: AjianText.small.copyWith(fontSize: 12)),
           const SizedBox(height: 2),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Expanded(
-                child: Text(
-                  value,
-                  style: mono
-                      ? AjianText.mono.copyWith(fontWeight: FontWeight.w500)
-                      : const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                ),
-              ),
-              if (source != null) ...[
-                const SizedBox(width: 8),
-                Text(source!, style: AjianText.small.copyWith(fontSize: 11.5)),
-              ],
-            ],
+          Text(
+            value,
+            style: mono
+                ? AjianText.mono.copyWith(fontWeight: FontWeight.w500)
+                : const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
           ),
+          // On a line of its own, so that it never squeezes the value.
+          if (source != null) ...[
+            const SizedBox(height: 2),
+            Text(source!, style: AjianText.small.copyWith(fontSize: 11.5)),
+          ],
         ],
       ),
     ),

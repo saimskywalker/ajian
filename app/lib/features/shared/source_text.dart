@@ -99,7 +99,7 @@ String timeSource(
     if (offset != 0) offset < 0 ? '-$hours' : '+$hours',
     if (minutes != 0) ':${'$minutes'.padLeft(2, '0')}',
   ].join();
-  return '$from, $zone';
+  return l.provZone(from, zone);
 }
 
 String sessionSummary(AppLocalizations l, Fmt fmt, SessionInfo s) {
