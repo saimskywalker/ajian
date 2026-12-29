@@ -4,6 +4,7 @@ members = [
     "ajian-carve",
     "ajian-core",
     "ajian-dev",
+    "ajian-erase",
     "ajian-ffi",
     "ajian-formats",
     "ajian-fs",

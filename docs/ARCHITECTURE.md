@@ -127,8 +127,8 @@ engine/
 Only `ajian-worker` links C decoders. Only `ajian-broker` and `ajian-erase`
 can write to a device, and `ajian-erase` can only do so through the broker.
 The core crates are `#![forbid(unsafe_code)]`; `ajian-io`, `ajian-devices`,
-`ajian-ffi`, `ajian-broker` and `ajian-worker` need `unsafe` for OS calls and
-FFI and keep it in small, documented modules.
+`ajian-ffi`, `ajian-erase` (Windows only), `ajian-broker` and `ajian-worker`
+need `unsafe` for OS calls and FFI and keep it in small, documented modules.
 
 ## Data model
 
@@ -273,7 +273,25 @@ request with a sample, not code.
 
 ## Lebur Saketi: erase
 
-An erase is a **plan** built in the engine and executed by the broker:
+**Files and folders** the user can delete themselves need no broker.
+`ajian-erase` does it in two steps in the app's own process: `plan` lists
+what would go, what is left alone and why, and what could survive, and
+touches nothing; `erase` acts on that plan only, after the plan's phrase was
+typed (the number of items and a code made from their paths, sizes and
+dates). A folder is opened one path part at a time, and no part may be a link
+or junction; the guard judges the folders that were really opened. Every file
+is opened inside its open folder and compared with the plan (volume, file
+number, size, dates, number of names) through the open handle before the first
+byte is written. A file with other names (hard links) is always left alone. Each file gets its own
+answer: overwritten, overwritten but old contents may remain (with the
+reasons), only deleted, or still there. Filesystem roots, mount points, home
+and system folders and the app's own data are refused.
+
+Not tried yet: files kept by OneDrive or a service like it. By Microsoft's
+description they are ordinary files with a mark, and are treated so; files
+that are only in the cloud are left alone.
+
+For **drives and free space**, an erase is a **plan** built in the engine and executed by the broker:
 
 ```text
 ErasePlan {

@@ -1,0 +1,44 @@
+[package]
+name = "ajian-erase"
+description = "Lebur Saketi: permanently erase files and folders the user chose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Safe wrappers for the calls the standard library does not have: opening,
+# renaming and deleting inside an open folder, so that a folder swapped for a
+# link cannot send an erase somewhere else.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+# Declarations only, for what the standard library does not offer: a file's
+# identity, and renaming and deleting by handle.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+] }
+
+# The proof: scan the image a file was erased on.
+[dev-dependencies]
+ajian-core = { path = "../ajian-core" }
+ajian-io = { path = "../ajian-io" }
+
+# The workspace lints, except that `unsafe` is denied instead of forbidden:
+# `src/sys/windows/ffi.rs` needs it for the Windows calls and allows it for
+# that module only. On every other system the crate forbids it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+cast_possible_truncation = "warn"
