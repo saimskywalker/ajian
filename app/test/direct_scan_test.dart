@@ -293,6 +293,8 @@ void main() {
       ),
       (AccessFailure.replaced, 'Di tempat ini sekarang ada drive lain'),
       (AccessFailure.noCard, 'Tidak ada kartu di pembaca kartu'),
+      (AccessFailure.stillAsking, 'izin Windows yang tadi masih terbuka'),
+      (AccessFailure.sessionPlace, 'menyimpan hasil pindai di folder akun'),
     ]) {
       final engine = PromptEngine(access: access, reason: 'Resource busy');
       final drives = FakeDrives(drives: [fakeCard]);
@@ -309,7 +311,11 @@ void main() {
       expect(find.textContaining('Resource busy'), findsNothing);
       expect(_enabled(tester, 'Coba lagi'), isTrue);
       expect(_enabled(tester, _copy), isTrue);
-      expect(drives.listed > listed, access != AccessFailure.failed);
+      // Only these two say that the list on screen is out of date.
+      expect(
+        drives.listed > listed,
+        access == AccessFailure.replaced || access == AccessFailure.noCard,
+      );
     }
   });
 

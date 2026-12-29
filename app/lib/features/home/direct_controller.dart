@@ -30,6 +30,12 @@ enum DirectPhase {
   /// The card reader is empty.
   noCard,
 
+  /// An earlier prompt is still open.
+  stillAsking,
+
+  /// The folder of the results may be on the drive itself.
+  sessionPlace,
+
   /// The drive could not be opened.
   failed,
 }
@@ -152,6 +158,8 @@ class DirectScanController extends Notifier<DirectScan?> {
           AccessFailure.timedOut => DirectPhase.timedOut,
           AccessFailure.replaced => DirectPhase.replaced,
           AccessFailure.noCard => DirectPhase.noCard,
+          AccessFailure.stillAsking => DirectPhase.stillAsking,
+          AccessFailure.sessionPlace => DirectPhase.sessionPlace,
           AccessFailure.failed => DirectPhase.failed,
         });
         return false;

@@ -367,6 +367,8 @@ enum _RowState {
   timedOut,
   replaced,
   noCard,
+  stillAsking,
+  sessionPlace,
   failed,
 }
 
@@ -401,6 +403,8 @@ class _DriveRow extends ConsumerWidget {
       DirectPhase.timedOut => _RowState.timedOut,
       DirectPhase.replaced => _RowState.replaced,
       DirectPhase.noCard => _RowState.noCard,
+      DirectPhase.stillAsking => _RowState.stillAsking,
+      DirectPhase.sessionPlace => _RowState.sessionPlace,
       DirectPhase.failed => _RowState.failed,
       null => scanning ? _RowState.scanning : _RowState.ready,
     };
@@ -431,6 +435,8 @@ class _DriveRow extends ConsumerWidget {
       _RowState.timedOut => windows ? l.driveTimedOutWindows : l.driveTimedOut,
       _RowState.replaced => l.driveReplaced,
       _RowState.noCard => l.driveNoCard,
+      _RowState.stillAsking => l.driveStillAsking,
+      _RowState.sessionPlace => l.driveSessionPlace,
       _RowState.failed => l.driveFailed,
       _ => null,
     };

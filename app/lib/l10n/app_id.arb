@@ -1265,6 +1265,8 @@
   "driveWaitingHintWindows": "Pilih “Ya” di jendela Windows. Kalau jendelanya tidak terlihat, klik ikon perisai yang berkedip di taskbar. Ajian hanya membaca, tidak menulis apa pun ke drive.",
   "driveRefusedWindows": "Windows tidak memberi izin membaca drive ini. Perlu akun administrator, atau pengelola komputer ini tidak mengizinkannya.",
   "driveTimedOutWindows": "Jendela Windows tidak dijawab sampai batas waktunya, jadi tidak ada yang dibaca.",
+  "driveStillAsking": "Pertanyaan izin Windows yang tadi masih terbuka. Jawab dulu pertanyaan itu (kalau tidak terlihat, klik ikon perisai di taskbar), lalu tekan “Coba lagi”.",
+  "driveSessionPlace": "Ajian menyimpan hasil pindai di folder akun Anda di komputer ini, dan tidak bisa memastikan folder itu ada di luar drive yang mau dipindai. Ini terjadi kalau folder akun ada di drive itu sendiri, di jaringan, di Storage Spaces, atau di disk virtual. Tidak ada yang dibaca atau ditulis.",
   "restoreUnknownDriveWindows": "Ajian tidak bisa memastikan folder itu ada di drive lain, jadi tidak ada file yang ditulis. Folder jaringan, Storage Spaces, dan folder di dalam file image yang terpasang belum bisa dipakai. Pilih folder biasa di drive lain, misalnya di disk komputer ini.",
   "driveCopy": "Salin dulu ke file image",
   "driveKindSd": "Kartu SD",

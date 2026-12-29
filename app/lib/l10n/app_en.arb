@@ -522,6 +522,8 @@
   "driveWaitingHintWindows": "Choose “Yes” in the Windows window. If you cannot see it, click the blinking shield in the taskbar. Ajian only reads and writes nothing to the drive.",
   "driveRefusedWindows": "Windows did not allow reading this drive. It needs an administrator account, or whoever manages this computer does not permit it.",
   "driveTimedOutWindows": "The Windows window was not answered in time, so nothing was read.",
+  "driveStillAsking": "The earlier Windows permission question is still open. Answer that one first (if you cannot see it, click the shield in the taskbar), then press “Try again”.",
+  "driveSessionPlace": "Ajian keeps scan results in your account folder on this computer, and cannot make sure that folder is outside the drive you want to scan. This happens when the account folder is on that drive itself, on a network, in Storage Spaces or on a virtual disk. Nothing was read or written.",
   "restoreUnknownDriveWindows": "Ajian cannot make sure that folder is on another drive, so no files were written. Network folders, Storage Spaces and folders inside a mounted image file cannot be used yet. Choose an ordinary folder on another drive, such as this computer’s own disk.",
   "driveCopy": "Copy to an image file first",
   "driveKindSd": "SD card",
