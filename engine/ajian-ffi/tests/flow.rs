@@ -896,6 +896,18 @@ fn scans_previews_and_restores_a_drive_read_directly() {
     let status = ok(json!({"method": "device_status", "sessions": [moved]}));
     assert_eq!(status["open"], json!([false]));
 
+    // Given up right after its end, a scan leaves nothing either, and the
+    // other session keeps the drive.
+    let late = dir.path("late.ajian");
+    scan_device(&device, &late, true);
+    ok(json!({"method": "session_discard", "session": late}));
+    assert!(!late.exists());
+    let status = ok(json!({"method": "device_status", "sessions": [late, session]}));
+    assert_eq!(status["open"], json!([false, true]));
+    // Only session files are ever removed.
+    error(&json!({"method": "session_discard", "session": device}).to_string());
+    assert_eq!(fs::read(&device).unwrap(), fixture.image);
+
     // Once let go of, the drive is not read again for that session.
     ok(json!({"method": "device_close", "session": session}));
     let status = ok(json!({"method": "device_status", "sessions": [session]}));

@@ -187,7 +187,9 @@ impl ScanJob {
 /// The source as a scan reads it.
 ///
 /// Once the scan is told to stop, every read fails: no pass over the source
-/// goes on, wherever it is. A place that could not be read is not read again
+/// goes on, wherever it is. After the search has taken note of that, it may
+/// read for a moment more: only to say what the files are that it had found
+/// by then. A place that could not be read is not read again
 /// by the same scan: a failing drive may take seconds to say so each time,
 /// and searching for the rest of a file asks for the same place over and
 /// over. A smaller piece of it is still tried. Previews and restores read
@@ -200,7 +202,12 @@ struct ScanSource {
     failures: Mutex<Failures>,
     /// Set once a read failed only because the scan is stopping.
     refused: AtomicBool,
+    /// When the search took note that it is to stop.
+    noted: Mutex<Option<Instant>>,
 }
+
+/// How long a search that stops may still read.
+const WIND_UP: Duration = Duration::from_secs(2);
 
 /// The smallest piece a bad place is narrowed down to: a sector of most
 /// drives.
@@ -214,7 +221,19 @@ impl ScanSource {
             device,
             failures: Mutex::default(),
             refused: AtomicBool::new(false),
+            noted: Mutex::default(),
         }
+    }
+
+    /// The search ends now, and only reports what it has found.
+    fn wind_up(&self) {
+        if !self.job.discard.load(Ordering::Relaxed) {
+            lock(&self.noted).get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn may_read(&self) -> bool {
+        self.job.may_go_on() || lock(&self.noted).is_some_and(|since| since.elapsed() < WIND_UP)
     }
 
     /// Finds what is bad between `start` and `end`, where a read failed, by
@@ -252,7 +271,7 @@ impl ReadAt for ScanSource {
             offset,
             source: io::Error::other(why.to_owned()),
         };
-        if !self.job.may_go_on() {
+        if !self.may_read() {
             self.refused.store(true, Ordering::Relaxed);
             return Err(failed("the scan was stopped"));
         }
@@ -265,6 +284,10 @@ impl ReadAt for ScanSource {
             return Err(failed("this place could not be read before"));
         }
         let result = self.inner.read_at(offset, buf);
+        if let Ok(read) = &result {
+            let read = offset.saturating_add(u64::try_from(*read).unwrap_or(0));
+            lock(&self.failures).came(offset, read);
+        }
         if result.is_err() && !self.device.as_ref().is_some_and(|device| device.gone()) {
             let near = lock(&self.failures).touches(offset, end);
             let (from, to) = if near {
@@ -557,7 +580,7 @@ type Opened = std::result::Result<(Input, Session), Failure>;
 
 /// Removes the session file of a scan that was cancelled, and lets go of
 /// its drive.
-fn discard(session: &Path) {
+pub(crate) fn discard(session: &Path) {
     device::forget(session);
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut path = session.as_os_str().to_owned();
@@ -637,8 +660,14 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         error: None,
     });
     let mut deep_scanned = 0u64;
+    // Of an image. What stopping refuses to read is not unreadable.
+    let mut unreadable = 0u64;
+    let refused = || input.source.refused.load(Ordering::Relaxed);
     let mut progress = |progress: Progress| {
         deep_scanned = progress.scanned;
+        if !refused() {
+            unreadable = progress.unreadable;
+        }
         {
             let mut state = lock(&job.state);
             state.stage = Stage::Deep;
@@ -653,6 +682,7 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         if job.may_go_on() && !input.gone() {
             Flow::Continue
         } else {
+            input.source.wind_up();
             Flow::Stop
         }
     };
@@ -662,8 +692,8 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         }
         // The filesystem pass is told of failed reads only by what is
         // missing: with its last reads refused, it may misjudge a file.
-        let half_read = input.source.refused.load(Ordering::Relaxed);
-        if half_read && lock(&job.state).stage == Stage::Filesystem {
+        // The search leaves such files out itself.
+        if refused() && lock(&job.state).stage == Stage::Filesystem {
             return;
         }
         // It has no other place to wait, either.
@@ -696,8 +726,10 @@ fn run(job: &ScanJob, input: &Input, session: Session, deep: bool, kinds: &[Kind
         Err(_) if job.stopping() => return Ok(false),
         outcome => outcome.map_err(text)?,
     };
-    if input.device.is_none() && !input.source.refused.load(Ordering::Relaxed) {
-        let unreadable = summary.deep.map_or(0, |deep| deep.bytes_unreadable);
+    if input.device.is_none() {
+        if !refused() {
+            unreadable = summary.deep.map_or(0, |deep| deep.bytes_unreadable);
+        }
         note_unreadable(job, &mut session, unreadable);
     }
     let finished = !job.stopping();
@@ -878,6 +910,136 @@ mod tests {
         job.stop();
         assert!(!read(0, 512));
         assert!(source.refused.load(Ordering::Relaxed));
+    }
+
+    /// An image that asks for a stop once something at `trigger` is read.
+    struct Trigger {
+        data: Vec<u8>,
+        trigger: u64,
+        bad: std::ops::Range<u64>,
+        job: Arc<ScanJob>,
+        /// First pause, and stop a little later.
+        pause: bool,
+    }
+
+    impl ReadAt for Trigger {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+            let end = offset + buf.len() as u64;
+            if offset < self.bad.end && self.bad.start < end {
+                return Err(ajian_io::Error::Read {
+                    offset,
+                    source: io::Error::other("bad sector"),
+                });
+            }
+            // The chunks of the search are longer than what a format reads.
+            if (offset..end).contains(&self.trigger) && buf.len() < 512 << 10 {
+                if self.pause {
+                    self.job.set_paused(true);
+                    let job = Arc::clone(&self.job);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(100));
+                        job.stop();
+                    });
+                } else {
+                    self.job.stop();
+                }
+            }
+            let at = usize::try_from(offset).unwrap().min(self.data.len());
+            let len = buf.len().min(self.data.len() - at);
+            buf[..len].copy_from_slice(&self.data[at..at + len]);
+            Ok(len)
+        }
+
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    /// A JPEG with `len` bytes of picture data; cut off without its end.
+    fn jpeg(len: usize, whole: bool) -> Vec<u8> {
+        let mut file = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+        file.extend(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        file.extend([0xFF, 0xDB, 0, 67, 0]);
+        file.extend([1; 64]);
+        file.extend([0xFF, 0xC0, 0, 11, 8, 0, 64, 0, 64, 1, 1, 0x11, 0]);
+        file.extend([0xFF, 0xC4, 0, 20, 0, 1]);
+        file.extend([0; 16]);
+        file.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        file.extend((0..len).map(|i| u8::try_from(i % 251).unwrap()));
+        if whole {
+            file.extend([0xFF, 0xD9]);
+        }
+        file
+    }
+
+    /// A file that is being measured when the scan stops must not be kept
+    /// as one that is cut off there. What was found before stays.
+    #[test]
+    fn stopping_in_the_middle_of_a_file_keeps_no_part_of_it() {
+        let folder = std::env::temp_dir().join(format!("ajian-stop-mid-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        // Picture data ends at such a mark, so the search for the rest of the
+        // broken file is quick.
+        let mut data = [0xFF, 0xD8, 0, 0].repeat((6 << 20) / 4);
+        let (before, cut, long) = (jpeg(5000, true), jpeg(9000, false), jpeg(1 << 20, true));
+        let place = [0usize, 64 << 10, 3 << 20];
+        for (at, file) in place.iter().zip([&before, &cut, &long]) {
+            data[*at..at + file.len()].copy_from_slice(file);
+        }
+        let scan = |name: &str, trigger: u64, pause: bool| {
+            let path = folder.join(name);
+            let info = SourceInfo {
+                name: "x".to_owned(),
+                size: data.len() as u64,
+                identifier: "x".to_owned(),
+                started: 0,
+            };
+            let session = Session::create(&path, &info).unwrap();
+            let job = Arc::new(ScanJob::new(Stage::Filesystem, info.size));
+            let source = Arc::new(Trigger {
+                data: data.clone(),
+                trigger,
+                bad: 2 << 20..(2 << 20) + 4096,
+                job: Arc::clone(&job),
+                pause,
+            });
+            spawn(Arc::clone(&job), &path, true, &[], move |job| {
+                Ok((Input::new(job, source, None), session))
+            })
+            .unwrap();
+            let state = wait(&job, |state| state.stage == Stage::Done);
+            let stored = Session::open(&path).unwrap();
+            let items: Vec<(u64, u64, Option<String>)> = (1..10)
+                .filter_map(|id| stored.item(ajian_session::ItemId(id)).unwrap())
+                .map(|stored| stored.item)
+                .map(|item| (item.extents[0].offset, item.size, item.format))
+                .collect();
+            (state, items)
+        };
+        let (state, all) = scan("all", u64::MAX, false);
+        assert_eq!(state.status, Status::Finished);
+        assert_eq!(state.unreadable, 64 << 10);
+        let mut sizes: Vec<(u64, u64)> = all.iter().map(|item| (item.0, item.1)).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes.len(), 3);
+        assert_eq!(sizes[0], (0, before.len() as u64));
+        assert_eq!(sizes[1].0, 64 << 10);
+        assert!(sizes[1].1 <= cut.len() as u64 + 2, "{sizes:?}");
+        assert_eq!(sizes[2], (3 << 20, long.len() as u64));
+
+        for (name, pause) in [("stop", false), ("pause", true)] {
+            let (state, items) = scan(name, (3 << 20) + (600 << 10), pause);
+            assert_eq!(state.status, Status::Stopped, "{name}");
+            // What could not be read before the stop is still said.
+            assert_eq!(state.unreadable, 64 << 10, "{name}");
+            // Nothing of the long file, and the two others as they were.
+            let mut expected: Vec<_> = all.iter().filter(|item| item.0 < 3 << 20).collect();
+            expected.sort();
+            let mut items: Vec<_> = items.iter().collect();
+            items.sort();
+            assert_eq!(items, expected, "{name}");
+        }
+        let _ = fs::remove_dir_all(&folder);
     }
 
     /// Stopped in the filesystem pass, a scan ends at once, as stopped and

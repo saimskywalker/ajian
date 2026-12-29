@@ -73,6 +73,10 @@ pub(crate) enum Request {
     ScanCancel {
         job: u64,
     },
+    /// The same for a scan that is over already.
+    SessionDiscard {
+        session: PathBuf,
+    },
     /// What a session file scanned and how much it holds.
     SessionInfo {
         session: PathBuf,

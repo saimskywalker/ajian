@@ -172,6 +172,12 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             jobs::scan(job)?.cancel();
             json(())
         }
+        Request::SessionDiscard { session } => {
+            // Nothing else is ever removed.
+            drop(open(&session)?);
+            scan::discard(&session);
+            json(())
+        }
         Request::SessionInfo { session } => json(session_info(&session)?),
         Request::DeviceStatus { sessions } => json(wire::DeviceStatus {
             open: device::are_open(&sessions),

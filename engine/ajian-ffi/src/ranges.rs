@@ -109,6 +109,8 @@ impl Ranges {
 pub(crate) struct Failures {
     /// By start. None holds another, so their ends ascend as well.
     ranges: BTreeMap<u64, u64>,
+    /// How far each was read in pieces since, by its start.
+    read: BTreeMap<u64, u64>,
 }
 
 impl Failures {
@@ -121,9 +123,33 @@ impl Failures {
                 break;
             }
             self.ranges.remove(&from);
+            self.read.remove(&from);
         }
         if self.ranges.len() < MAX_RANGES {
             self.ranges.insert(start, end);
+        }
+    }
+
+    /// Notes that the bytes from `start` up to `end` were read. A range that
+    /// came in pieces after all, one behind the other, is forgotten: whatever
+    /// was wrong has passed.
+    pub(crate) fn came(&mut self, start: u64, end: u64) {
+        let mut before = end;
+        while let Some((&from, &to)) = self.ranges.range(..before).next_back() {
+            if to <= start {
+                break;
+            }
+            before = from;
+            let read = self.read.get(&from).copied().unwrap_or(from);
+            if start > read || end <= read {
+                continue;
+            }
+            if end >= to {
+                self.ranges.remove(&from);
+                self.read.remove(&from);
+            } else {
+                self.read.insert(from, end);
+            }
         }
     }
 
@@ -160,6 +186,23 @@ mod tests {
             failed.ranges.into_iter().collect::<Vec<_>>(),
             [(40, 60), (50, 70)]
         );
+    }
+
+    #[test]
+    fn a_range_that_came_in_pieces_is_forgotten() {
+        let mut failed = Failures::default();
+        failed.add(0, 100);
+        failed.add(50, 160);
+        failed.came(0, 40);
+        failed.came(60, 100);
+        // The bytes from 40 on are missing.
+        assert!(failed.within(0, 100));
+        failed.came(40, 70);
+        failed.came(70, 110);
+        assert!(!failed.within(0, 100) && failed.within(50, 160));
+        failed.came(110, 200);
+        assert!(!failed.touches(0, 200));
+        assert!(failed.read.is_empty());
     }
 
     #[test]
