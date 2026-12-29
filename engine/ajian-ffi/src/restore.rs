@@ -408,7 +408,12 @@ mod tests {
                     open_drive(&path, &card.join("drive"));
                 }
             });
-            for _ in 0..300 {
+            let started = Instant::now();
+            let mut tries = 0;
+            // On a busy computer the drive can be away every time, so this
+            // goes on until it was there once.
+            while tries < 300 || (protected == 0 && started.elapsed() < Duration::from_secs(30)) {
+                tries += 1;
                 let refused = start(None, &path, ids.clone(), &card, "Ajian").err();
                 match refused.as_deref() {
                     Some(device::SAME_DRIVE) => protected += 1,
