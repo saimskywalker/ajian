@@ -88,8 +88,19 @@ only once Windows confirms that it is that drive and can only read. The exit
 code alone is of no use to another process: the handle exists in the app only.
 Not covered: a program of the same user that opens the app's process, takes it
 over or copies the handle out of it, since Windows has no border between
-programs of one user; and, until both programs are signed, one that replaced
-them in a folder the user can write to.
+programs of one user; and a program that replaced the two in a folder the user
+can write to, or that copied the broker next to an `ajian.exe` of its own.
+Signing alone does not close this: a copied broker keeps its signature. The
+feature may therefore only be offered from a signed install in a folder that
+only administrators can write to, with a broker that refuses to run anywhere
+else and serves only a signed app. None of that is built; [PLAN.md](PLAN.md)
+lists it among what must be true before the feature is turned on.
+
+**A changed card** is noticed by the number of card changes the system counts.
+A failing stick that starts anew and a computer that slept probably raise it
+too, so a new number is a suspicion: the size and some remembered sectors are
+compared, and any difference ends the scan (`ajian-ffi/src/watch.rs` says
+which way it errs).
 
 ### ajian-core: the engine
 

@@ -101,6 +101,21 @@ before building the app. It is the product.
       on macOS, UAC broker with handle duplication on Windows) reading a real
       SD card from an unprivileged Flutter app. If a platform cannot hand
       over a handle, it uses broker-served reads.
+- [ ] Reading a drive directly on Windows: written, but switched off
+      (`windowsDrivesOn`), and never run on a real PC. Before it is turned on:
+  - It is only offered from a signed install in a folder that only
+    administrators can write to. The broker checks that it lies there and that
+    the app is signed; a copy of the signed broker next to another `ajian.exe`
+    is not served.
+  - A person has tried it on a real PC with a real card: scan, preview,
+    restore, answering "No", swapping the card, pulling the reader out.
+  - A failing stick is read to the end, and a scan goes on after the computer
+    slept.
+  - A standard user can use it with another person's administrator password.
+  - Pressing the button again while the UAC question is open says so.
+  - A destination on a mounted disk image is refused, also for virtual disks
+    of other makers, which may call themselves SCSI or RAID and so pass for
+    real hardware.
 - [ ] `ajian-devices`: friendly names, medium (HDD, SSD, flash), removable,
       system disk, TRIM, SMART summary.
 - [x] Flutter app shell: Riverpod, go_router, Indonesian and English, the
