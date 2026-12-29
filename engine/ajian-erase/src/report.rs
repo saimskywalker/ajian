@@ -43,6 +43,10 @@ pub enum Obstacle {
     },
     /// The system does not say whether another volume starts here.
     MountUnknown,
+    /// The system gives it the same number as something chosen before. On
+    /// Windows that is the same thing by another path, or its copy on a cloned
+    /// drive; plan it separately to be sure.
+    SameNumber,
     /// More files and folders than one plan can hold; choose fewer at a time.
     TooMany,
     /// The contents are only in the cloud, not on this computer.

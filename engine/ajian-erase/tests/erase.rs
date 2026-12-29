@@ -452,12 +452,17 @@ fn a_share_of_this_computer_is_no_way_around() {
         Some(PathBuf::from(format!(r"\\localhost\C$\{rest}")))
     };
     let Some(shared) = over_share(&file).filter(|path| path.exists()) else {
+        assert!(std::env::var_os("CI").is_none(), "no share of the C: drive");
         eprintln!("skipped: no share of the C: drive");
         return;
     };
     let plan = plan_of(&[shared.as_path()]);
     assert_eq!(plan.items().count(), 1, "{plan:?}");
     assert!(plan.warnings().any(|w| w.remains == Remains::NetworkDrive));
+    // The same number by another path, as on a cloned drive: never in silence.
+    let both = plan_of(&[file.as_path(), shared.as_path()]);
+    assert_eq!(both.items().count(), 1);
+    assert_eq!(both.skipped()[0].why, Obstacle::SameNumber);
     let top = plan_of(&[Path::new(r"\\localhost\C$\")]);
     assert_eq!(top.skipped()[0].why, Obstacle::FilesystemRoot);
     for path in [r"\\localhost\C$\Windows", r"\\localhost\C$\Users"] {

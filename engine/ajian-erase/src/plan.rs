@@ -275,7 +275,7 @@ struct Found {
 
 impl Plan {
     /// Looks through one chosen item. `None` when an item chosen before
-    /// covers it, by the same or another spelling.
+    /// covers it, by the same or, except on Windows, another spelling.
     fn look_through(
         &self,
         planned: &HashSet<Id>,
@@ -295,7 +295,13 @@ impl Plan {
         let folder = dir.stat()?;
         let seen = dir.look(name)?;
         if !seen.is_empty_file() && planned.contains(&seen.id) {
-            return Ok(None);
+            // A cloned drive has the same numbers on Windows. Leaving out the
+            // copy in silence would let the user believe that it was erased.
+            return if cfg!(windows) {
+                Err(Obstacle::SameNumber)
+            } else {
+                Ok(None)
+            };
         }
         self.guard.chosen(seen.id, &above)?;
         if seen.kind == Kind::Link {
