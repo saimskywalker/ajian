@@ -6,6 +6,7 @@ import 'package:ajian/engine/engine.dart';
 import 'package:ajian/features/home/copy_controller.dart';
 import 'package:ajian/features/results/results_controller.dart';
 import 'package:ajian/platform/drives.dart';
+import 'package:ajian/router.dart';
 import 'package:flutter/material.dart' hide Badge;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -170,8 +171,34 @@ void main() {
 
     expect(find.text('Pindai selesai'), findsOneWidget);
     expect(find.text('Semua sudah dicek'), findsNothing);
-    expect(find.text('Sebagian belum dicek'), findsOneWidget);
-    expect(find.textContaining('16 GB belum dicari'), findsOneWidget);
+    expect(find.text('Belum semua dicek'), findsOneWidget);
+    const notice =
+        '16 GB belum ditelusuri karena daftar file di bagian itu tidak bisa '
+        'dibaca Ajian. Mungkin masih ada file di sana. Buka “Pindai baru”, '
+        'centang “Pindai menyeluruh”, lalu mulai pindai.';
+    expect(find.text(notice), findsOneWidget);
+
+    // The results say it as well, also when the session is opened later.
+    _container(tester).read(routerProvider).go(Routes.results);
+    await settle(tester);
+    expect(find.text(notice), findsOneWidget);
+  });
+
+  testWidgets('without the deep scan the end is only called finished', (
+    tester,
+  ) async {
+    await pumpRealApp(tester, pickers: FakePickers(imageFile: '/x/kartu.img'));
+    await tester.tap(find.text('Buka file image'));
+    await settle(tester);
+    await tester.tap(find.text('Pindai menyeluruh'));
+    await settle(tester);
+    await tester.tap(find.text('Mulai pindai'));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    expect(find.text('Semua sudah dicek'), findsNothing);
+    expect(find.text('Pindai selesai'), findsNWidgets(2));
   });
 
   testWidgets('a file that is no disk image is refused with the reason', (

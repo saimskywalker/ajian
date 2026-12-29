@@ -7,6 +7,7 @@ import '../../util/format.dart';
 import '../../widgets/controls.dart';
 import '../restore/plan_panel.dart';
 import '../scan/session_controller.dart';
+import '../shared/unsearched_notice.dart';
 import 'collections_row.dart';
 import 'filter_bar.dart';
 import 'health_chips.dart';
@@ -45,6 +46,10 @@ class ResultsScreen extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ResultsHeader(session: session),
+          if (session.progress.unsearched > 0) ...[
+            const SizedBox(height: 10),
+            UnsearchedNotice(bytes: session.progress.unsearched),
+          ],
           const SizedBox(height: 14),
           const HealthChips(),
           const CollectionsRow(),

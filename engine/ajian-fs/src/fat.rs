@@ -80,6 +80,7 @@ pub(crate) fn scan(
         label: scanner.label.or_else(|| geo.boot_label.clone()),
         cluster_size: geo.cluster_size,
         data_offset: geo.data_offset,
+        clusters: Extent::new(geo.data_offset, clusters.saturating_mul(geo.cluster_size)),
         unallocated,
     }))
 }

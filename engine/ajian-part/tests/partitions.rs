@@ -10,7 +10,7 @@
 )]
 
 use ajian_io::{MemSource, ReadAt};
-use ajian_part::{Error, Partition, PartitionKind, partitions};
+use ajian_part::{Error, Partition, PartitionKind, mbr_with_large_sectors, partitions};
 
 const BASIC_DATA: [u8; 16] = [
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
@@ -233,6 +233,54 @@ fn primary_mbr_partitions_are_listed_in_table_order() {
             part(7000 * 512, 100 * 512, PartitionKind::EfiSystem),
         ]
     );
+}
+
+#[test]
+fn an_mbr_can_be_read_in_sectors_of_4096_bytes() {
+    let mut disk = vec![0u8; 2000 * 4096];
+    put_table(&mut disk, 0, &[(0x07, 256, 700), (0x05, 1000, 900)]);
+    // The link lies at sector 1000 of 4096 bytes.
+    put_table(&mut disk, 8000, &[(0x0B, 63, 500)]);
+    let source = MemSource::new(disk.clone());
+    assert_eq!(
+        mbr_with_large_sectors(&source).unwrap(),
+        [
+            part(256 * 4096, 700 * 4096, PartitionKind::BasicData),
+            part(1063 * 4096, 500 * 4096, PartitionKind::Fat),
+        ]
+    );
+    // Not for a GPT, whose own header settles the sector size.
+    let (gpt, _) = sample_gpt(4096);
+    assert_eq!(mbr_with_large_sectors(&MemSource::new(gpt)).unwrap(), []);
+}
+
+#[test]
+fn a_boot_sector_that_lost_its_jump_is_still_no_table() {
+    for name in [b"EXFAT   ", b"NTFS    "] {
+        let mut disk = vec![0u8; 100 * 512];
+        put_table(&mut disk, 0, &[(0x07, 10, 50)]);
+        disk[3..11].copy_from_slice(name);
+        assert_eq!(list(&disk), []);
+    }
+}
+
+#[test]
+fn reserved_partitions_are_told_from_unknown_ones() {
+    const RESERVED: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
+        0xAE,
+    ];
+    let slots = [
+        (RESERVED, 64, 163, ""),
+        (*b"Hah!IdontNeedEFI", 200, 299, ""),
+        (LINUX, 300, 399, ""),
+    ];
+    let kinds: Vec<_> = list(&gpt_disk(4096, 512, &slots))
+        .iter()
+        .map(|p| p.kind)
+        .collect();
+    let (reserved, unknown) = (PartitionKind::Reserved, PartitionKind::Unknown);
+    assert_eq!(kinds, [reserved, reserved, unknown]);
 }
 
 #[test]

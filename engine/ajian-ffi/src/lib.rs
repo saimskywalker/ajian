@@ -236,6 +236,7 @@ fn session_info(path: &Path) -> Result<wire::SessionInfo> {
             .checkpoint_of(FINISHED_STAGE)
             .map_err(text)?
             .is_some(),
+        deep: session.checkpoint_of(DEEP_STAGE).map_err(text)?.is_some(),
         unsearched: session
             .checkpoint_of(UNSEARCHED_STAGE)
             .map_err(text)?

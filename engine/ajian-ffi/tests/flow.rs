@@ -608,13 +608,13 @@ fn a_partition_nobody_looked_at_is_counted_until_a_deep_scan() {
     let image = dir.path("disk.img");
     fs::write(&image, &disk).unwrap();
 
-    // The table itself lies next to the empty partition.
-    let unsearched = (1 + empty as usize) * SECTOR;
+    let unsearched = empty as usize * SECTOR;
     let session = dir.path("quick.ajian");
     let state = scan(&image, &session, json!({"deep": false}));
     assert_eq!(state["unsearched"], unsearched);
     let info = ok(json!({"method": "session_info", "session": session}));
     assert_eq!(info["unsearched"], unsearched);
+    assert_eq!(info["deep"], false);
     let items = page(&session, json!({"folder": "Volume 2"}));
     assert_eq!(items.len(), 4);
 
@@ -623,6 +623,7 @@ fn a_partition_nobody_looked_at_is_counted_until_a_deep_scan() {
     assert_eq!(state["unsearched"], 0);
     let info = ok(json!({"method": "session_info", "session": session}));
     assert_eq!(info["unsearched"], 0);
+    assert_eq!(info["deep"], true);
 }
 
 #[test]

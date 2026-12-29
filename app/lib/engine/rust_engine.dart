@@ -144,6 +144,7 @@ class RustEngine implements Engine {
             bytesTotal: _int(info['size']),
             found: _kindCounts(info['found']),
             checked: 0,
+            deep: info['deep'] != false,
             unsearched: unsearched,
           ),
         )..finishedAt = file.lastModifiedSync();
@@ -204,6 +205,7 @@ class RustEngine implements Engine {
         bytesTotal: source.sizeBytes,
         found: const {},
         checked: 0,
+        deep: request.deep,
       ),
     )..job = _int(answer['job']);
     _sessions[session.id] = session;
@@ -256,6 +258,7 @@ class RustEngine implements Engine {
       bytesTotal: total,
       found: _kindCounts(state['found']),
       checked: 0,
+      deep: session.progress.deep,
       unsearched: unsearched,
       remaining: status == ScanStatus.running
           ? session.remaining(_clock(), done, total)
@@ -285,6 +288,7 @@ class RustEngine implements Engine {
       bytesTotal: last.bytesTotal,
       found: last.found,
       checked: 0,
+      deep: last.deep,
       unsearched: last.unsearched,
       error: error,
     );

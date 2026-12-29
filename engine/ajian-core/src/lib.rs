@@ -20,8 +20,8 @@ pub mod restore;
 mod volumes;
 
 pub use names::Namer;
-use volumes::Search;
 pub use volumes::Volume;
+use volumes::{Search, Table};
 
 /// The result type of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -154,12 +154,13 @@ pub fn scan(
         known_starts: Vec::new(),
         claimed: Vec::new(),
     };
-    let candidates = volumes::candidates(source);
-    let mut found = Vec::new();
-    for candidate in &candidates {
-        // One bad partition does not keep the others from being read.
-        if let Ok(Some(volume)) = scan.describe(candidate.range, candidate.folder.as_deref()) {
-            found.push(volume);
+    let mut table = Table::read(source);
+    let mut found = scan.describe_all(&table);
+    if found.is_empty() {
+        let large = Table::read_large_sectors(source);
+        found = scan.describe_all(&large);
+        if !found.is_empty() {
+            table = large;
         }
     }
     if found.is_empty() {
@@ -174,9 +175,17 @@ pub fn scan(
 
     let (mut deep, mut unsearched) = (None, 0);
     if options.deep {
-        deep = Some(scan.search_all(&volumes::searches(source.size(), &found), progress)?);
+        let total = source.size();
+        let go_on = &mut || progress(Progress { scanned: 0, total }) == Flow::Continue;
+        deep = Some(match volumes::searches(total, &found, go_on) {
+            Some(searches) => scan.search_all(&searches, progress)?,
+            None => DeepStats {
+                stopped: true,
+                ..DeepStats::default()
+            },
+        });
     } else {
-        unsearched = volumes::unsearched(source.size(), &candidates, &found);
+        unsearched = volumes::unsearched(source.size(), &table, &found);
     }
     // What the deep scan could not improve on is still worth showing.
     for item in std::mem::take(&mut scan.doubtful).into_values() {
@@ -208,6 +217,15 @@ impl Scan<'_> {
     fn report(&mut self, item: FoundItem) {
         self.items = self.items.saturating_add(1);
         (self.sink)(item);
+    }
+
+    /// Reads every partition of `table`. One bad partition does not keep the
+    /// others from being read.
+    fn describe_all(&mut self, table: &Table) -> Vec<Volume> {
+        let candidates = table.candidates.iter();
+        candidates
+            .filter_map(|c| self.describe(c.range, c.folder.as_deref()).ok().flatten())
+            .collect()
     }
 
     /// Reads what the filesystem in `range` still describes. `None` when
@@ -453,11 +471,17 @@ fn rebuild_videos(
 }
 
 /// `regions` without the parts `taken` covers.
-fn without(regions: &[Extent], mut taken: Vec<Extent>) -> Vec<Extent> {
-    // Merged, so that the ends are in order as well.
-    taken.sort_unstable_by_key(|extent| extent.offset);
-    let mut merged: Vec<Extent> = Vec::with_capacity(taken.len());
-    for extent in taken {
+fn without(regions: &[Extent], taken: Vec<Extent>) -> Vec<Extent> {
+    cut(regions, &merged(taken))
+}
+
+/// `extents` in order and without overlaps, so that the ends are in order as
+/// well.
+fn merged(mut extents: Vec<Extent>) -> Vec<Extent> {
+    // Stable, because that is fast for lists that are in order already.
+    extents.sort_by_key(|extent| extent.offset);
+    let mut merged: Vec<Extent> = Vec::with_capacity(extents.len());
+    for extent in extents {
         let end = extent.end().unwrap_or(u64::MAX);
         match merged.last_mut() {
             Some(last) if extent.offset <= last.end().unwrap_or(u64::MAX) => {
@@ -466,7 +490,11 @@ fn without(regions: &[Extent], mut taken: Vec<Extent>) -> Vec<Extent> {
             _ => merged.push(extent),
         }
     }
-    let taken = merged;
+    merged
+}
+
+/// `regions` without the parts `taken` covers, which are [`merged`].
+fn cut(regions: &[Extent], taken: &[Extent]) -> Vec<Extent> {
     let mut out = Vec::new();
     for region in regions {
         let mut from = region.offset;
