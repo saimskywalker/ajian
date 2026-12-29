@@ -25,7 +25,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
 use std::io;
 use std::mem;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -448,8 +448,7 @@ fn bare(name: &str) -> String {
         .collect()
 }
 
-/// The names this computer goes by; `None` when the system does not say all
-/// of them.
+/// The names this computer goes by; `None` for one the system does not say.
 struct OwnNames {
     /// What it calls itself in a network, such as `rinis-mac.lan`.
     host: Option<String>,
@@ -460,13 +459,14 @@ struct OwnNames {
 }
 
 impl OwnNames {
-    /// In the form of [`bare`]; `None` when one is not known.
-    fn all(&self) -> Option<[String; 3]> {
-        Some([
-            bare(self.host.as_deref()?.split('.').next()?),
-            bare(self.local.as_deref()?),
-            bare(self.computer.as_deref()?),
-        ])
+    /// Those that are known, in the form of [`bare`].
+    fn known(&self) -> Vec<String> {
+        let host = self.host.as_deref().and_then(|host| host.split('.').next());
+        [host, self.local.as_deref(), self.computer.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(bare)
+            .collect()
     }
 }
 
@@ -499,11 +499,22 @@ fn is_elsewhere(
         .split_once("._smb._tcp")
         .or_else(|| server.split_once("._afpovertcp._tcp"))
         .map(|(name, _)| name);
+    let own = own.known();
+    let is_address = server.contains(':') || server.parse::<IpAddr>().is_ok();
+    if service.is_none()
+        && !is_address
+        && server
+            .split('.')
+            .next()
+            .is_some_and(|host| own.contains(&bare(host)))
+    {
+        return false;
+    }
     let addresses = resolve(server);
     if addresses.is_empty() {
         // Such a name often has no address of its own to look up. Then it
         // has to be unlike every name of this computer.
-        let (Some(name), Some(own)) = (service, own.all()) else {
+        let Some(name) = service.filter(|_| own.len() == 3) else {
             return false;
         };
         let names = [bare(name), bare(without_counter(name))];
@@ -611,8 +622,6 @@ fn is_on(source: &Chain, mount: io::Result<Mount>) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
-
     use super::*;
 
     #[test]
@@ -761,7 +770,9 @@ mod tests {
         let here: IpAddr = "192.168.1.7".parse().unwrap();
         let resolve = |server: &str| {
             let address = match server {
-                "nas.local" => "192.168.1.9",
+                // The last one is a name of this computer that leads to
+                // another one.
+                "nas.local" | "rinis-macbook.local" => "192.168.1.9",
                 "alias.lan" | "rinis-mac.local" | "RINIS-MAC" => "192.168.1.7",
                 "Answers._smb._tcp.local" | "odd.lan" => "192.168.1.8",
                 "Rini's iMac._afpovertcp._tcp.local" => "192.168.1.9",
@@ -804,6 +815,7 @@ mod tests {
             "alias.lan",
             "rinis-mac.local",
             "RINIS-MAC",
+            "rinis-macbook.local",
             // Each name of this computer, and the one it takes when its own
             // is in use.
             "Rini's Mac._smb._tcp.local",
