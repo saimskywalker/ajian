@@ -563,17 +563,7 @@ fn media_made_to_be_slow_ends_the_search() {
     let slow: Vec<u8> = [0, 0x10, 0, 0x65].repeat(1 << 18);
     let begun = std::time::Instant::now();
     let _ = repair(&slow, Some(&good.data));
-    let nested: Vec<u8> = made::noise(1 << 20, 4)
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            if i % 6 < 5 {
-                [0, 0, 0x40, 0, 0x65][i % 6]
-            } else {
-                b | 1
-            }
-        })
-        .collect();
+    let nested = made::nested(1 << 20);
     let _ = repair(&nested, Some(&good.data));
     assert!(begun.elapsed().as_secs() < 60);
 }

@@ -548,6 +548,7 @@ fn an_index_that_fits_only_the_start_gives_way_to_a_reference() {
     });
     let (_, report) = repair(&data, Some(&other.data)).unwrap();
     assert_eq!(report.method, Method::KeptIndex);
+    assert!(report.guesses.contains(&Guess::ReferenceNotUsed));
 }
 
 #[test]
@@ -595,7 +596,281 @@ fn a_long_stretch_of_sound_keeps_to_the_limits() {
     let report = plan.unwrap().report().clone();
     assert!(report.stopped_early);
     assert_eq!(tools::sound_samples(&report), 40);
-    // The reference has progress of its own.
+    // Learning from the reference and trying it out have progress of their own.
     totals.dedup();
-    assert_eq!(totals.len(), 2);
+    assert_eq!(totals.len(), 3);
+}
+
+/// When the first frame is shown and how the video is edited, in the ticks
+/// of the video.
+fn shown(file: &[u8]) -> (Vec<u32>, Option<(usize, usize)>) {
+    let has_edit = file.windows(4).any(|w| w == b"elst");
+    (tools::delays(file), has_edit.then(|| tools::edit(file)))
+}
+
+#[test]
+fn a_picture_that_starts_late_through_reordering_keeps_its_distance_to_the_sound() {
+    let (made, good) = pair(&Spec {
+        b_frames: true,
+        no_edits: true,
+        ..SPEC
+    });
+    let late = |data: &[u8], reference: &[u8]| {
+        let (file, report) = repair(data, Some(reference)).unwrap();
+        (file, report.guesses.contains(&Guess::SoundStart))
+    };
+    // The same delays as in the recording's own index, and no edit list.
+    let (file, reported) = late(&made.headless(), &good.data);
+    assert!(!reported);
+    assert_eq!(shown(&file), shown(&made.data));
+    assert_eq!(shown(&file), (made.delays.clone(), None));
+
+    // An edit list that takes back half of the delay.
+    let (_, edited) = pair(&Spec {
+        b_frames: true,
+        ..SPEC
+    });
+    let mut data = edited.data.clone();
+    let elst = data.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+    data[elst + 12..elst + 16].copy_from_slice(&500u32.to_be_bytes());
+    let (file, reported) = late(&made.headless(), &data);
+    assert!(!reported);
+    assert_eq!(shown(&file).1.unwrap().1, 500);
+
+    // Two frames need no reordering, so there is no delay to keep.
+    let cut = made.cut(made.video[2].0 - made.media.0);
+    let (_, reported) = late(&cut, &good.data);
+    assert!(reported);
+    // Without sound there is nothing to be apart from.
+    let silent = |spec: &Spec| {
+        pair(&Spec {
+            audio: Audio::None,
+            ..spec.clone()
+        })
+    };
+    let (made, good) = silent(&Spec {
+        b_frames: true,
+        no_edits: true,
+        ..SPEC
+    });
+    assert!(!late(&made.headless(), &good.data).1);
+}
+
+#[test]
+fn a_whole_file_with_sound_that_cannot_be_checked_says_so() {
+    for audio in [Audio::Pcm, Audio::Opus] {
+        let made = make(&Spec { audio, ..SPEC });
+        let error = repair(&made.data, None).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, Error::Unsupported(_)), "{audio:?}: {text}");
+        assert!(text.contains("whole") && text.contains("sound"), "{text}");
+        let error = repair(&unknown_video(&made), None).unwrap_err();
+        assert!(error.to_string().contains("video and sound"), "{error}");
+    }
+    for audio in [Audio::None, Audio::Aac] {
+        let made = make(&Spec { audio, ..SPEC });
+        let outcome = repair(&made.data, None);
+        assert!(matches!(outcome, Err(Error::NothingToRepair)));
+    }
+}
+
+/// Repairs until `stop` says so.
+fn stopped(broken: Vec<u8>, reference: &[u8], mut stop: impl FnMut(u64, u64) -> bool) -> bool {
+    let (broken, good) = (MemSource::new(broken), MemSource::new(reference.to_vec()));
+    let plan = Plan::new(&broken, Some(&good), &Limits::default(), &mut |progress| {
+        if stop(progress.done, progress.total) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    matches!(plan, Err(Error::Cancelled))
+}
+
+#[test]
+fn reading_an_empty_end_can_be_stopped() {
+    let (made, good) = pair(&SPEC);
+    let mut data = made.headless();
+    data.resize(data.len() + (20 << 20), 0);
+    // The end is read twice: for frames, and to see that it is empty.
+    let (size, mut last, mut again) = (data.len() as u64, 0, false);
+    assert!(stopped(data, &good.data, |done, total| {
+        if total == size {
+            again |= done < last;
+            last = done;
+        }
+        again && done > 8 << 20
+    }));
+}
+
+#[test]
+fn learning_from_the_reference_can_be_stopped() {
+    let (made, good) = pair(&SPEC);
+    let size = good.data.len() as u64;
+    assert!(stopped(made.headless(), &good.data, |_, total| total == size));
+}
+
+/// `parts` of the media, each in an `mdat` of its own, without an index.
+fn in_parts(made: &Made, parts: &[&[u8]]) -> Vec<u8> {
+    let mut data = made.data[..made.media.0 - 8].to_vec();
+    for part in parts {
+        data.extend(bx(b"mdat", part));
+    }
+    data
+}
+
+#[test]
+fn a_frame_cut_off_before_more_media_is_not_forgotten() {
+    let (made, good) = pair(&SPEC);
+    let first = &made.data[made.media.0..made.video[20].0 + 40];
+    // Nothing follows: the last frame is the one that was cut.
+    let data = in_parts(&made, &[first, &[0; 64]]);
+    let (_, report) = repair(&data, Some(&good.data)).unwrap();
+    assert_eq!(report.video.as_ref().unwrap().frames, 20);
+    assert!(report.last_frame_cut, "{report:?}");
+    // Frames follow: one is missing between them.
+    let rest = &made.data[made.video[22].0..made.media.1];
+    let data = in_parts(&made, &[first, rest]);
+    let (_, report) = repair(&data, Some(&good.data)).unwrap();
+    assert_eq!(report.video.as_ref().unwrap().frames, 58);
+    assert!(!report.last_frame_cut, "{report:?}");
+    assert_eq!(report.damaged_places, 1, "{report:?}");
+}
+
+#[test]
+fn a_mismatch_is_seen_after_a_long_search() {
+    let good = make(&SPEC);
+    let other = make(&Spec {
+        codec: Codec::Hevc,
+        ..SPEC
+    });
+    let mut data = other.headless();
+    data.extend(made::nested(1 << 20));
+    let error = repair(&data, Some(&good.data)).unwrap_err();
+    assert!(matches!(error, Error::ReferenceMismatch(_)), "{error}");
+}
+
+#[test]
+fn a_few_more_frames_are_not_worth_the_sound_or_the_timing() {
+    let method = |spec: &Spec, at: usize| {
+        let (made, good) = pair(spec);
+        let mut data = made.data.clone();
+        data[made.media.0 - 8..made.media.0 - 4].fill(0);
+        data.drain(made.video[at].0 + 50..made.video[at + 1].0 + 90);
+        let (_, report) = repair(&data, Some(&good.data)).unwrap();
+        // The report says when there was more to have.
+        assert_eq!(
+            report.guesses.contains(&Guess::RebuildGivesLittle),
+            report.method == Method::KeptIndex
+        );
+        report.method
+    };
+    // This sound can be kept, but not found again.
+    let opus = Spec {
+        audio: Audio::Opus,
+        ..SPEC
+    };
+    assert_eq!(method(&opus, 54), Method::KeptIndex);
+    assert_eq!(method(&opus, 14), Method::Rebuilt);
+    // Only the index knows how long each frame is shown.
+    let uneven = Spec {
+        uneven: true,
+        ..SPEC
+    };
+    assert_eq!(method(&uneven, 56), Method::KeptIndex);
+    assert_eq!(method(&uneven, 14), Method::Rebuilt);
+    // With an even frame rate, every frame more is a gain.
+    assert_eq!(method(&SPEC, 56), Method::Rebuilt);
+}
+
+#[test]
+fn sound_that_starts_late_in_the_reference_is_always_reported() {
+    let spec = Spec {
+        b_frames: true,
+        no_edits: true,
+        ..SPEC
+    };
+    let (made, _) = pair(&spec);
+    let repaired = |sound_late: u32| {
+        let (_, good) = pair(&Spec {
+            sound_late,
+            ..spec.clone()
+        });
+        let (file, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+        (shown(&file), report.guesses.contains(&Guess::SoundStart))
+    };
+    // The picture is 33 ms late, so the sound still comes first. The delay of
+    // the picture is in every recording, that of the sound may not be.
+    for (late, reported) in [(0, false), (1, false), (20, true), (33, true), (60, true)] {
+        let whole = (made.delays.clone(), None);
+        assert_eq!(repaired(late), (whole, reported), "{late} ms");
+    }
+    // Two frames need no reordering. That they start with the sound, as in
+    // this reference, is chance.
+    let cut = made.cut(made.video[2].0 - made.media.0);
+    let (_, good) = pair(&Spec {
+        sound_late: 33,
+        ..spec.clone()
+    });
+    let (_, report) = repair(&cut, Some(&good.data)).unwrap();
+    assert!(report.guesses.contains(&Guess::SoundStart));
+}
+
+#[test]
+fn a_coarse_time_scale_does_not_hide_that_sound_starts_late() {
+    let made = make(&SPEC);
+    for (sound_late, reported) in [(0, false), (39, true)] {
+        let mut good = make(&Spec { sound_late, ..SPEC });
+        // The video counts in frames, 25 in a second.
+        let find = |kind: &[u8; 4]| good.data.windows(4).position(|w| w == kind).unwrap() + 4;
+        let (mdhd, stts) = (find(b"mdhd"), find(b"stts"));
+        assert_eq!(be32(&good.data, stts + 4), 1);
+        good.data[mdhd + 12..mdhd + 16].copy_from_slice(&25u32.to_be_bytes());
+        good.data[stts + 12..stts + 16].copy_from_slice(&1u32.to_be_bytes());
+        let (_, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+        assert_eq!(report.guesses.contains(&Guess::SoundStart), reported);
+    }
+}
+
+/// Counts the bytes read from it.
+struct Counted(MemSource, std::sync::atomic::AtomicU64);
+
+impl ajian_io::ReadAt for Counted {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        let read = self.0.read_at(offset, buf)?;
+        self.1
+            .fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(read)
+    }
+
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+}
+
+#[test]
+fn looking_for_other_video_ends_soon() {
+    let good = make(&SPEC);
+    // Each piece of media starts a frame that is far too long for it, and
+    // breaks the rules only at its end.
+    let mut data = good.data[..good.media.0 - 8].to_vec();
+    for _ in 0..100 {
+        data.extend(bx(b"mdat", &[0, 0x80, 0, 0, 0x65, 0xFF, 0xFF, 0xFF]));
+    }
+    let mut rest = vec![0xFF; 9 << 20];
+    rest[(8 << 20) - 1700..(8 << 20) - 1697].copy_from_slice(&[0, 0, 1]);
+    data.extend(bx(b"free", &rest));
+    let broken = Counted(MemSource::new(data), Default::default());
+    let read = || broken.1.load(std::sync::atomic::Ordering::Relaxed);
+    let mut told = 0;
+    let good = MemSource::new(good.data);
+    let plan = Plan::new(&broken, Some(&good), &Limits::default(), &mut |progress| {
+        told = read();
+        tools::go(progress)
+    });
+    // Nobody is asked whether to go on from here.
+    let after = (read() - told) >> 20;
+    assert!(after < 80, "{after} MiB");
+    let error = plan.err().unwrap();
+    assert!(matches!(error, Error::ReferenceMismatch(_)), "{error}");
 }

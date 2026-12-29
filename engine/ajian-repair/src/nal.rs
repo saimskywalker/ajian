@@ -4,7 +4,7 @@
 use crate::bits::unescape;
 use crate::boxes::{be16, leading};
 use crate::reader::{Reader, to_u64};
-use crate::{h264, h265};
+use crate::{Error, h264, h265};
 
 /// How much of a NAL unit is read for its header fields.
 const HEAD: usize = 1024;
@@ -207,7 +207,12 @@ impl Video {
 
     /// Learns from samples whose place and size are known from an index,
     /// and returns those that are one whole picture.
-    pub(crate) fn learn(&mut self, reader: &mut Reader<'_>, known: &[(u64, u64)]) -> Vec<Sample> {
+    pub(crate) fn learn(
+        &mut self,
+        reader: &mut Reader<'_>,
+        known: &[(u64, u64)],
+        tell: &mut dyn FnMut(u64) -> Result<(), Error>,
+    ) -> Result<Vec<Sample>, Error> {
         let (mut kinds, mut starts) = (Vec::new(), Vec::new());
         let mut out = Vec::new();
         let mut largest = 0u64;
@@ -218,7 +223,9 @@ impl Video {
             };
             let mut pos = offset;
             let mut inside = Vec::new();
+            tell(offset)?;
             while let Some((kind, body, len)) = self.unit_at(reader, pos) {
+                tell(pos)?;
                 inside.push(kind);
                 let next = body.saturating_add(len);
                 if len == 0 || next > end {
@@ -262,7 +269,7 @@ impl Video {
         self.kinds = kinds;
         self.starts = starts;
         self.max_sample = largest.saturating_mul(4).clamp(4 << 20, 64 << 20);
-        out
+        Ok(out)
     }
 
     /// The type of the NAL unit whose length is at `pos`, where it starts,
