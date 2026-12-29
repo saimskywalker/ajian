@@ -1058,3 +1058,37 @@ fn a_device_node_scans_and_restores_byte_for_byte() {
     assert!(found > 0, "no originals in {originals}");
     eprintln!("all {found} originals came back byte for byte");
 }
+
+#[test]
+fn a_name_and_a_date_from_inside_the_file_say_so() {
+    use ajian_model::{FoundItem, Origin, Provenance, Sourced, State};
+    let dir = TempDir::new("from-content");
+    let path = dir.path("card.ajian");
+    let info = ajian_session::SourceInfo {
+        name: "card.img".into(),
+        size: 1,
+        identifier: String::new(),
+        started: 0,
+    };
+    let mut session = ajian_session::Session::create(&path, &info).unwrap();
+    let mut item = FoundItem::new(1, vec![], Origin::Carved, State::Deleted);
+    item.name = Some(Sourced::new("a.jpg".into(), Provenance::Derived));
+    item.modified = Some(Sourced::new(60, Provenance::Content));
+    item.modified_offset = Some(420);
+    item.created = Some(Sourced::new(30, Provenance::Content));
+    item.device = Some(Sourced::new("Canon EOS R6".into(), Provenance::Content));
+    session.add_items(&[item]).unwrap();
+    drop(session);
+
+    let item = ok(json!({"method": "item", "session": path, "id": 1}));
+    assert_eq!(item["name"], json!({"value": "a.jpg", "from": "derived"}));
+    assert_eq!(
+        item["modified"],
+        json!({"value": 60, "from": "content", "offset": 420})
+    );
+    assert_eq!(item["created"], json!({"value": 30, "from": "content"}));
+    assert_eq!(
+        item["device"],
+        json!({"value": "Canon EOS R6", "from": "content"})
+    );
+}

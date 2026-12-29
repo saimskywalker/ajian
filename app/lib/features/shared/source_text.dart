@@ -80,6 +80,28 @@ String provenanceText(
   Provenance.derived => l.provDerived,
 };
 
+/// Where a time came from. A time from inside a file is what some clock
+/// showed, so this says which zone that clock was in, or that nobody knows.
+String timeSource(
+  AppLocalizations l,
+  Sourced<DateTime> time, {
+  required Kind kind,
+  SourceKind? source,
+}) {
+  final from = provenanceText(l, time.from, kind: kind, source: source);
+  if (time.from != Provenance.content) return from;
+  final offset = time.offsetMinutes;
+  if (offset == null) return l.provZoneUnknown(from);
+  final hours = offset.abs() ~/ 60;
+  final minutes = offset.abs() % 60;
+  final zone = [
+    'UTC',
+    if (offset != 0) offset < 0 ? '-$hours' : '+$hours',
+    if (minutes != 0) ':${'$minutes'.padLeft(2, '0')}',
+  ].join();
+  return '$from, $zone';
+}
+
 String sessionSummary(AppLocalizations l, Fmt fmt, SessionInfo s) {
   final count = fmt.count(s.itemCount);
   final intact = fmt.count(s.intactCount);

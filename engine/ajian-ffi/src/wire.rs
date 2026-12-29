@@ -366,13 +366,22 @@ pub(crate) struct SessionInfo {
 pub(crate) struct WithSource<T> {
     value: T,
     from: &'static str,
+    /// For a time: how many minutes its clock was ahead of UTC, when the
+    /// file records that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<i16>,
 }
 
 fn with_source<T>(sourced: Option<Sourced<T>>) -> Option<WithSource<T>> {
     sourced.map(|sourced| WithSource {
         value: sourced.value,
         from: provenance_name(sourced.from),
+        offset: None,
     })
+}
+
+fn time(sourced: Option<Sourced<i64>>, offset: Option<i16>) -> Option<WithSource<i64>> {
+    with_source(sourced).map(|time| WithSource { offset, ..time })
 }
 
 /// A found item. Times are seconds since 1970-01-01 UTC.
@@ -389,6 +398,7 @@ pub(crate) struct Item {
     modified: Option<WithSource<i64>>,
     created: Option<WithSource<i64>>,
     deleted_at: Option<WithSource<i64>>,
+    device: Option<WithSource<String>>,
     extents_certain: bool,
     /// What the session says about the contents. Nothing checks them yet,
     /// so this is "unknown" for every item a scan stores.
@@ -415,9 +425,10 @@ impl From<StoredItem> for Item {
                 Origin::Carved => "carved",
             },
             format: item.format,
-            modified: with_source(item.modified),
-            created: with_source(item.created),
+            modified: time(item.modified, item.modified_offset),
+            created: time(item.created, item.created_offset),
             deleted_at: with_source(item.deleted_at),
+            device: with_source(item.device),
             extents_certain: item.extents_certain,
             health: health_name(stored.health),
             fragments: item.extents.len(),
