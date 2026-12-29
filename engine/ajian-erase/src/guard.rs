@@ -22,9 +22,12 @@ pub(crate) enum Reach {
     /// above is protected.
     #[cfg_attr(windows, allow(dead_code))]
     Open,
-    /// Like `Open`, for a folder of home folders: its direct children are
-    /// protected too.
+    /// Like `Open`, for the system's folder of home folders: its direct
+    /// children are protected too.
     Homes,
+    /// A folder that is known to hold one home folder: it and its direct
+    /// children. Anything deeper is up to the folders above.
+    HomeParent,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +48,13 @@ impl Guard {
         if !guard.add(home, Reach::Itself(Obstacle::HomeFolder))? {
             return Err(PlanError::HomeUnknown);
         }
+        // Homes can be kept elsewhere than in the usual folder. Not so when
+        // the home is right below the root, whose children are not homes.
+        if let Some((home, _)) = find(home)?
+            && let Some(parent) = home.parent().filter(|path| path.parent().is_some())
+        {
+            guard.add(parent, Reach::HomeParent)?;
+        }
         for path in app_data {
             guard.add_app(path)?;
         }
@@ -52,13 +62,7 @@ impl Guard {
             path: PathBuf::from("Ajian"),
             kind: error.kind(),
         })?;
-        // On macOS the whole bundle; elsewhere the program's folder, where
-        // its libraries and data are.
-        let bundle = program
-            .ancestors()
-            .find(|path| path.extension().is_some_and(|ext| ext == "app"));
-        guard.add_app(bundle.or(program.parent()).unwrap_or(&program))?;
-        guard.add_app(&program)?;
+        guard.add_app(program_folder(&program).unwrap_or(&program))?;
         Ok(guard)
     }
 
@@ -85,11 +89,11 @@ impl Guard {
         Ok(())
     }
 
-    /// The first rule for a folder counts; system folders are added first.
-    fn rule(&self, id: Id) -> Option<&Reach> {
+    /// The rules for one folder. There can be several.
+    fn rules(&self, id: Id) -> impl Iterator<Item = &Reach> {
         self.rules
             .iter()
-            .find(|(protected, _)| *protected == id)
+            .filter(move |(protected, _)| *protected == id)
             .map(|(_, reach)| reach)
     }
 
@@ -101,11 +105,23 @@ impl Guard {
             return Err(Obstacle::HoldsProtected);
         }
         for (distance, id) in above.iter().enumerate() {
-            match self.rule(*id) {
-                None | Some(Reach::Itself(_)) => {}
-                Some(Reach::Tree(why)) => return Err(why.clone()),
-                Some(Reach::Homes) if distance == 0 => return Err(Obstacle::HomeFolder),
-                Some(Reach::Open | Reach::Homes) => return Ok(()),
+            // Of several rules for a folder, the one that protects most
+            // counts, in whatever order they were added.
+            let (mut homes, mut open) = (false, false);
+            for reach in self.rules(*id) {
+                match reach {
+                    Reach::Tree(why) => return Err(why.clone()),
+                    Reach::Itself(_) => {}
+                    Reach::Open => open = true,
+                    Reach::Homes => (homes, open) = (true, true),
+                    Reach::HomeParent => homes = true,
+                }
+            }
+            if homes && distance == 0 {
+                return Err(Obstacle::HomeFolder);
+            }
+            if open {
+                return Ok(());
             }
         }
         Ok(())
@@ -113,12 +129,29 @@ impl Guard {
 
     /// Whether an item met inside a chosen folder may be erased.
     pub(crate) fn inside(&self, item: Id) -> Result<(), Obstacle> {
-        match self.rule(item) {
+        match self.rules(item).next() {
             None => Ok(()),
             Some(Reach::Tree(why) | Reach::Itself(why)) => Err(why.clone()),
-            Some(Reach::Open | Reach::Homes) => Err(Obstacle::SystemFolder),
+            Some(Reach::Open | Reach::Homes | Reach::HomeParent) => Err(Obstacle::SystemFolder),
         }
     }
+}
+
+/// The folder that is all Ajian's: the bundle on macOS, elsewhere the
+/// program's folder when Ajian's own library is with it. A program file on its
+/// own can lie among the user's files, in Downloads for example.
+pub(crate) fn program_folder(program: &Path) -> Option<&Path> {
+    let bundle = program
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"));
+    bundle.or_else(|| {
+        program.parent().filter(|folder| {
+            ["ajian_ffi.dll", "lib/libajian_ffi.so"]
+                .iter()
+                // When in doubt, protect.
+                .any(|library| folder.join(library).try_exists().unwrap_or(true))
+        })
+    })
 }
 
 fn unprotected(path: &Path, error: &io::Error) -> PlanError {

@@ -19,6 +19,7 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
 ] }
 
 # The proof: scan the image a file was erased on.

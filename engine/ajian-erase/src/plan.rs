@@ -31,11 +31,12 @@ impl Room {
         path_bytes: 128 << 20,
     };
 
-    fn take(&mut self, path: &Path) -> Result<(), Obstacle> {
+    /// Makes room for `entries` whose paths have `path_bytes` together.
+    fn take(&mut self, entries: usize, path_bytes: usize) -> Result<(), Obstacle> {
         let left = |room: usize, used: usize| room.checked_sub(used).ok_or(Obstacle::TooMany);
         *self = Self {
-            entries: left(self.entries, 1)?,
-            path_bytes: left(self.path_bytes, path.as_os_str().len())?,
+            entries: left(self.entries, entries)?,
+            path_bytes: left(self.path_bytes, path_bytes)?,
         };
         Ok(())
     }
@@ -127,7 +128,8 @@ impl Plan {
     }
 
     /// What the user has to type to confirm: `LEBUR`, the number of items,
-    /// and a short code that is different for every other plan.
+    /// and a short code made from the items, so that the phrase of another
+    /// plan does not fit, bar a coincidence of one in 16 million.
     #[must_use]
     pub fn phrase(&self) -> String {
         // Guards against mix-ups, not against forgery: a `Plan` cannot be
@@ -309,6 +311,7 @@ impl Plan {
             doubts: BTreeMap::new(),
             room,
         };
+        walk.room.take(1, path.as_os_str().len())?;
         walk.item(&dir, &folder, name, path, seen, 0)?;
         Ok(Some(Found {
             target: Target {
@@ -332,7 +335,8 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Adds `name` in the open folder `dir`, and everything below it.
+    /// Adds `name` in the open folder `dir`, and everything below it. The
+    /// room for `name` itself has been taken already.
     fn item(
         &mut self,
         dir: &Dir,
@@ -371,10 +375,16 @@ impl Walk<'_> {
                     return Err(Obstacle::Changed);
                 }
                 let names = child.names(self.room.entries)?;
+                // All of them at once: the lists of every folder on the way
+                // down are in memory together.
+                let above = path.as_os_str().len().saturating_add(1);
+                let path_bytes = names.iter().fold(0usize, |sum, name| {
+                    sum.saturating_add(above).saturating_add(name.len())
+                });
+                self.room.take(names.len(), path_bytes)?;
                 Some((child, opened, names))
             }
         };
-        self.room.take(&path)?;
         self.items.push(Item {
             path: Arc::from(path.as_path()),
             kind,
@@ -396,7 +406,6 @@ impl Walk<'_> {
                 // Half a list would be a wrong list.
                 Err(Obstacle::TooMany) => return Err(Obstacle::TooMany),
                 Err(why) => {
-                    self.room.take(&below)?;
                     self.skipped.push(Skipped { path: below, why });
                 }
             }
@@ -421,7 +430,7 @@ impl Walk<'_> {
         if seen.compressed {
             doubts.insert(Remains::Compressed);
         }
-        if looks_synced(path) {
+        if seen.synced || looks_synced(path) {
             doubts.insert(Remains::SyncedFolder);
         }
         for remains in doubts {

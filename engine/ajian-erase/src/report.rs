@@ -131,7 +131,8 @@ pub enum Remains {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Overwritten in place and deleted, with nothing known that would keep
-    /// the old contents. The strongest answer there is for a single file.
+    /// the old contents. The strongest answer there is for a single file, but
+    /// no proof: a drive can hide where it writes.
     Overwritten,
     /// Overwritten and deleted, but old contents may still exist.
     MayRemain(Vec<Remains>),

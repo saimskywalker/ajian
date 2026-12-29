@@ -19,6 +19,10 @@ pub(crate) use windows::{
 };
 
 /// A file or folder, whatever it is called: the volume and its number there.
+///
+/// Linux makes up the numbers on FAT and exFAT volumes and may give a file
+/// another one when it has not been used for a while. Such a file is then
+/// refused as changed; a new plan helps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Id {
     pub(crate) volume: u64,
@@ -49,14 +53,16 @@ pub(crate) struct Stat {
     pub(crate) size: u64,
     /// Modification time, in the system's own units.
     pub(crate) modified: (i64, i64),
-    /// When anything about it last changed (Unix; zero elsewhere). Programs
-    /// cannot set this one, so it also gives away a new file that was given
+    /// When anything about it last changed. Programs do not normally set
+    /// this one, so it also gives away a new file that was given
     /// the number of an old one.
     pub(crate) changed: (i64, i64),
     pub(crate) links: u64,
     /// Bytes of storage set aside for the contents.
     pub(crate) allocated: u64,
     pub(crate) compressed: bool,
+    /// Marked by a sync service (Windows).
+    pub(crate) synced: bool,
     /// A flag or attribute that rules out erasing it.
     pub(crate) blocked: Option<Obstacle>,
     /// Marked as belonging to the operating system (Windows).

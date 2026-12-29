@@ -287,6 +287,10 @@ answer: overwritten, overwritten but old contents may remain (with the
 reasons), only deleted, or still there. Filesystem roots, mount points, home
 and system folders and the app's own data are refused.
 
+Not tried yet: files kept by OneDrive or a service like it. By Microsoft's
+description they are ordinary files with a mark, and are treated so; files
+that are only in the cloud are left alone.
+
 For **drives and free space**, an erase is a **plan** built in the engine and executed by the broker:
 
 ```text

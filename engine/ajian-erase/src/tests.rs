@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::erase::meaningless_name;
-use crate::guard::{Guard, Reach};
+use crate::guard::{Guard, Reach, program_folder};
 use crate::plan::{Plan, PlanError, Room, looks_synced, plan_with};
 use crate::report::Obstacle;
 use crate::sys::{Dir, look};
@@ -33,7 +33,6 @@ impl TempDir {
         for folder in [
             "disk/system/bin",
             "disk/system/shared",
-            "disk/system/service",
             "disk/users/me/photos",
             "disk/users/me/.ajian/sessions",
             "disk/users/other",
@@ -43,7 +42,6 @@ impl TempDir {
         for file in [
             "disk/system/bin/tool",
             "disk/system/shared/a.txt",
-            "disk/system/service/a.txt",
             "disk/users/me/photos/a.jpg",
             "disk/users/me/.ajian/sessions/1.db",
         ] {
@@ -117,11 +115,75 @@ fn what_is_in_the_home_folder_can_be_chosen() {
     }
 }
 
+/// Like the home of Windows' own account, in `C:\Windows\System32\config`.
 #[test]
 fn a_home_inside_a_system_folder_does_not_open_it() {
     let dir = TempDir::new();
-    let plan = dir.plan_as("disk/system/service", "disk/system/service/a.txt");
-    assert_eq!(refusal(&plan), Obstacle::SystemFolder);
+    let config = dir.at("disk/system/config");
+    for name in ["RegBack", "profile"] {
+        fs::create_dir_all(config.join(name)).unwrap();
+        fs::write(config.join(name).join("a.txt"), b"x").unwrap();
+    }
+    // Next to a home is refused as a home, everything else as the system's.
+    for (path, why) in [
+        ("disk/system/bin/tool", Obstacle::SystemFolder),
+        ("disk/system/config", Obstacle::SystemFolder),
+        ("disk/system/config/RegBack", Obstacle::HomeFolder),
+        ("disk/system/config/RegBack/a.txt", Obstacle::SystemFolder),
+        ("disk/system/config/profile", Obstacle::HomeFolder),
+        ("disk/system/config/profile/a.txt", Obstacle::SystemFolder),
+    ] {
+        let plan = dir.plan_as("disk/system/config/profile", path);
+        assert_eq!(refusal(&plan), why, "{path}");
+    }
+}
+
+#[test]
+fn a_home_in_an_unusual_place_protects_its_neighbours_only() {
+    let dir = TempDir::new();
+    let users = dir.at("disk/users");
+    fs::write(users.join("other/a.txt"), b"x").unwrap();
+    let plan = |path: &str| {
+        // Without the rule for the system's own folder of homes.
+        let guard = Guard::new(&users.join("me"), &[]).unwrap();
+        plan_with(&[users.join(path)], guard, ROOM)
+    };
+    assert_eq!(refusal(&plan("other")), Obstacle::HomeFolder);
+    assert_eq!(plan("other/a.txt").items().count(), 1);
+    assert_eq!(plan("me/photos").items().count(), 2);
+}
+
+#[test]
+fn a_protected_tree_wins_in_any_order() {
+    let dir = TempDir::new();
+    let system = dir.at("disk/system");
+    let tree = Reach::Tree(Obstacle::SystemFolder);
+    for other in [Reach::Open, Reach::Homes, Reach::HomeParent] {
+        for rules in [[&tree, &other], [&other, &tree]] {
+            let mut guard = Guard::default();
+            for reach in rules {
+                assert!(guard.add(&system, reach.clone()).unwrap());
+            }
+            let plan = plan_with(&[system.join("bin/tool")], guard, ROOM);
+            assert_eq!(refusal(&plan), Obstacle::SystemFolder, "{rules:?}");
+        }
+    }
+}
+
+#[test]
+fn a_program_among_other_files_does_not_claim_its_folder() {
+    let dir = TempDir::empty();
+    let program = dir.at("ajian");
+    fs::write(&program, b"program").unwrap();
+    assert_eq!(program_folder(&program), None);
+    fs::create_dir(dir.at("lib")).unwrap();
+    fs::write(dir.at("lib/libajian_ffi.so"), b"library").unwrap();
+    assert_eq!(program_folder(&program), Some(dir.0.as_path()));
+    let in_bundle = dir.at("Ajian.app/Contents/MacOS/ajian");
+    assert_eq!(
+        program_folder(&in_bundle),
+        Some(dir.at("Ajian.app").as_path())
+    );
 }
 
 #[test]
@@ -222,7 +284,7 @@ fn a_plan_that_would_grow_too_big_is_refused_whole() {
 }
 
 #[test]
-fn an_unknown_mount_is_not_the_same_mount() {
+fn another_or_an_unknown_mount_is_refused() {
     let dir = TempDir::empty();
     let folder = look(&dir.0).unwrap();
     let with = |mount| {

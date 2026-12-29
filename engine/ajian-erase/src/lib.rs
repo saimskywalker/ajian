@@ -21,6 +21,11 @@
 //! A file with other names (hard links) is always left alone, because
 //! overwriting it would reach outside the chosen folder.
 //!
+//! Files that OneDrive or a service like it keeps on this computer count as
+//! ordinary files that are synchronised; those that are only in the cloud are
+//! left alone. This follows Microsoft's description and has **not been tried**
+//! with OneDrive itself.
+//!
 //! Whole drives, partitions and free space are not handled here.
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]

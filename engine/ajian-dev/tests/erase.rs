@@ -67,6 +67,8 @@ fn a_phrase_for_an_older_plan_erases_nothing() {
     let dir = TempDir::new();
     let file = dir.file("a.txt");
     let old = phrase(&erase(None, &file));
+    // Until the clock of the filesystem has moved on.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     fs::remove_file(&file).unwrap();
     fs::write(&file, "b.txt").unwrap();
     assert!(!erase(Some(&old), &file).status.success());

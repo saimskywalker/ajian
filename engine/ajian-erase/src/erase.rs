@@ -236,7 +236,7 @@ impl Run<'_> {
             touched: false,
             doubts: dir.volume_doubts(),
         };
-        if looks_synced(&item.path) {
+        if item.seen.synced || looks_synced(&item.path) {
             wipe.doubts.insert(Remains::SyncedFolder);
         }
         let overwritten = match wipe.contents(item) {
@@ -376,13 +376,15 @@ impl Wipe<'_, '_> {
     }
 }
 
-/// Opens a planned file for writing, and makes sure through the open file
+/// Opens a planned file, and makes sure through the open file
 /// that it is the one the plan saw.
 fn open_checked(dir: &Dir, name: &OsStr, item: &Item) -> Result<File, Obstacle> {
     if !dir.look(name)?.unchanged(&item.seen) {
         return Err(Obstacle::Changed);
     }
-    let file = dir.open_file(name)?;
+    // A compressed file is not overwritten. A Mac would unpack it on opening
+    // it for writing: a second copy on the drive, and new dates.
+    let file = dir.open_file(name, !item.seen.compressed)?;
     if !sys::stat_of(&file)?.unchanged(&item.seen) {
         return Err(Obstacle::Changed);
     }

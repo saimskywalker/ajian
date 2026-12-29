@@ -244,6 +244,44 @@ fn a_file_that_changed_since_the_plan_is_left_alone() {
     assert_eq!(fs::read(dir.0.join("moved.txt")).unwrap(), b"one");
 }
 
+/// Waits until the clock of any filesystem used here has moved on.
+fn a_moment() {
+    std::thread::sleep(std::time::Duration::from_millis(20));
+}
+
+fn set_modified(path: &Path, date: std::time::SystemTime) {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(date).unwrap();
+}
+
+/// The new file can even get the number of the old one.
+#[test]
+fn a_new_file_with_the_same_name_size_and_date_is_not_the_same() {
+    let dir = TempDir::new("new");
+    let file = dir.file("a.txt", b"one");
+    let plan = plan_of(&[&file]);
+    let date = fs::metadata(&file).unwrap().modified().unwrap();
+    a_moment();
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"two").unwrap();
+    set_modified(&file, date);
+    assert_eq!(why_kept(&run(&plan), &file), Obstacle::Changed);
+    assert_eq!(fs::read(&file).unwrap(), b"two");
+}
+
+#[test]
+fn a_file_written_over_with_its_old_date_has_changed() {
+    let dir = TempDir::new("over");
+    let file = dir.file("a.txt", b"one");
+    let plan = plan_of(&[&file]);
+    let date = fs::metadata(&file).unwrap().modified().unwrap();
+    a_moment();
+    fs::write(&file, b"two").unwrap();
+    set_modified(&file, date);
+    assert_eq!(why_kept(&run(&plan), &file), Obstacle::Changed);
+    assert_eq!(fs::read(&file).unwrap(), b"two");
+}
+
 #[test]
 fn a_file_that_vanished_does_not_stop_the_rest() {
     let dir = TempDir::new("vanished");
@@ -265,6 +303,7 @@ fn the_phrase_belongs_to_one_plan() {
     assert_eq!(phrase, plan_of(&[&one]).phrase());
     assert_ne!(phrase, plan_of(&[&two]).phrase());
     // The same name with other contents is another plan too.
+    a_moment();
     fs::remove_file(&one).unwrap();
     fs::write(&one, b"other siz").unwrap();
     let later = plan_of(&[&one]);
@@ -371,6 +410,60 @@ fn sync_folders_and_the_storage_are_warned_about() {
     };
     for (doubt, _) in warned {
         assert!(remains.contains(&doubt), "{doubt:?} missing: {remains:?}");
+    }
+}
+
+/// Opening such a file for writing unpacks it and changes its dates.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_compressed_file_is_only_deleted() {
+    use std::os::macos::fs::MetadataExt;
+    let dir = TempDir::new("compressed");
+    let plain = dir.file("plain.txt", &b"the same again ".repeat(10_000));
+    let packed = dir.0.join("packed.txt");
+    let made = std::process::Command::new("/usr/bin/ditto")
+        .args(["--noclone", "--hfsCompression"])
+        .args([&plain, &packed])
+        .status();
+    assert!(made.unwrap().success());
+    // UF_COMPRESSED
+    assert_ne!(fs::metadata(&packed).unwrap().st_flags() & 0x20, 0);
+    let plan = plan_of(&[&packed]);
+    let report = run(&plan);
+    let Outcome::DeletedOnly(remains) = outcome(&report, &packed) else {
+        panic!("{report:?}");
+    };
+    assert!(remains.contains(&Remains::Compressed));
+    assert!(!packed.exists());
+}
+
+/// Plans only. Never erase in this test.
+#[cfg(windows)]
+#[test]
+fn a_share_of_this_computer_is_no_way_around() {
+    let dir = TempDir::new("share");
+    let file = dir.file("d/a.txt", b"x");
+    let over_share = |path: &Path| {
+        let path = path
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned();
+        let rest = path.strip_prefix(r"C:\")?;
+        Some(PathBuf::from(format!(r"\\localhost\C$\{rest}")))
+    };
+    let Some(shared) = over_share(&file).filter(|path| path.exists()) else {
+        eprintln!("skipped: no share of the C: drive");
+        return;
+    };
+    let plan = plan_of(&[shared.as_path()]);
+    assert_eq!(plan.items().count(), 1, "{plan:?}");
+    assert!(plan.warnings().any(|w| w.remains == Remains::NetworkDrive));
+    let top = plan_of(&[Path::new(r"\\localhost\C$\")]);
+    assert_eq!(top.skipped()[0].why, Obstacle::FilesystemRoot);
+    for path in [r"\\localhost\C$\Windows", r"\\localhost\C$\Users"] {
+        let plan = plan_of(&[Path::new(path)]);
+        assert_eq!(plan.items().count(), 0, "{path}");
+        assert_eq!(plan.skipped()[0].why, Obstacle::SystemFolder, "{path}");
     }
 }
 
@@ -557,21 +650,6 @@ mod unix {
         assert_eq!(fs::read(&planned).unwrap(), b"planned");
     }
 
-    #[test]
-    fn a_new_file_that_looks_the_same_is_not_the_same() {
-        let dir = TempDir::new("reused");
-        let file = dir.file("a.txt", b"one");
-        let plan = plan_of(&[&file]);
-        let date = fs::metadata(&file).unwrap().modified().unwrap();
-        // The same number even: written over in place, with the old date.
-        fs::write(&file, b"two").unwrap();
-        let open = File::options().write(true).open(&file).unwrap();
-        open.set_modified(date).unwrap();
-        drop(open);
-        assert_eq!(why_kept(&run(&plan), &file), Obstacle::Changed);
-        assert_eq!(fs::read(&file).unwrap(), b"two");
-    }
-
     /// Runs the plan and calls `then` once, when `done` says so.
     fn run_with(plan: &Plan, done: impl Fn(Progress) -> bool, then: impl Fn()) -> Report {
         let mut waiting = true;
@@ -586,12 +664,32 @@ mod unix {
     }
 
     #[test]
-    fn a_file_that_can_no_longer_be_deleted_is_reported_as_lost() {
-        let dir = TempDir::new("lost");
+    fn a_file_moved_away_meanwhile_is_reported_as_lost() {
+        let dir = TempDir::new("moved");
+        let file = dir.file("a.txt", b"contents");
+        let aside = dir.0.join("aside.txt");
+        let report = run_with(
+            &plan_of(&[&file]),
+            |progress| progress.bytes_done > 0,
+            || fs::rename(&file, &aside).unwrap(),
+        );
+        assert_eq!(
+            *outcome(&report, &file),
+            Outcome::Kept {
+                why: Obstacle::Missing,
+                contents_lost: true,
+                left_as: None,
+            }
+        );
+        assert_eq!(fs::read(&aside).unwrap(), b"");
+    }
+
+    /// The administrator may delete anywhere, so for one this checks nothing.
+    #[test]
+    fn a_file_cut_off_without_a_write_is_reported_as_lost() {
+        let dir = TempDir::new("cut");
         dir.file("d/a.txt", b"a");
-        let full = dir.file("d/b.txt", b"contents");
-        // Nothing but a hole: cut off without a single write.
-        let hole = dir.0.join("d/c.bin");
+        let hole = dir.0.join("d/b.bin");
         File::create(&hole).unwrap().set_len(1 << 20).unwrap();
         let folder = dir.0.join("d");
         let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
@@ -600,19 +698,18 @@ mod unix {
         let administrator = File::create(folder.join("probe")).is_ok();
         mode(0o755);
         if administrator {
+            eprintln!("skipped: running as administrator");
             return;
         }
-        for file in [&full, &hole] {
-            let Outcome::Kept {
-                contents_lost: true,
-                left_as: None,
-                ..
-            } = outcome(&report, file)
-            else {
-                panic!("{report:?}");
-            };
-            assert!(file.exists());
-        }
+        let Outcome::Kept {
+            contents_lost: true,
+            left_as: None,
+            ..
+        } = outcome(&report, &hole)
+        else {
+            panic!("{report:?}");
+        };
+        assert!(hole.exists());
     }
 
     #[test]

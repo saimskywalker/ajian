@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_STANDARD_INFO,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileStandardInfo,
-    FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileIdInfo, FileRenameInfo, FileStandardInfo, FileStreamInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, SetFileInformationByHandle,
 };
 
 use super::Id;
@@ -29,7 +30,10 @@ pub(super) struct Info {
     pub(super) id: Id,
     pub(super) attributes: u32,
     pub(super) size: u64,
+    /// The kind of reparse point; only means something with that attribute.
+    pub(super) reparse_tag: u32,
     pub(super) modified: i64,
+    pub(super) changed: i64,
     pub(super) links: u64,
     pub(super) allocated: u64,
 }
@@ -73,16 +77,19 @@ pub(super) fn info(file: &File) -> io::Result<Info> {
     // SAFETY: an open handle and a live structure of the type it fills.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut basic) })?;
 
+    // The short serial number, because it is the same when the volume is
+    // reached through a network share, and the guard must know it then too.
+    let volume = u64::from(basic.dwVolumeSerialNumber);
     // 128-bit numbers, which ReFS needs. FAT does not have them.
     let mut wide = FILE_ID_INFO::default();
     // SAFETY: `FILE_ID_INFO` is the structure of `FileIdInfo`.
     let id = match unsafe { query(file, FileIdInfo, &mut wide) } {
         Ok(()) => Id {
-            volume: wide.VolumeSerialNumber,
+            volume,
             file: u128::from_le_bytes(wide.FileId.Identifier),
         },
         Err(_) => Id {
-            volume: u64::from(basic.dwVolumeSerialNumber),
+            volume,
             file: u128::from(join(basic.nFileIndexHigh, basic.nFileIndexLow)),
         },
     };
@@ -90,6 +97,17 @@ pub(super) fn info(file: &File) -> io::Result<Info> {
     let mut standard = FILE_STANDARD_INFO::default();
     // SAFETY: `FILE_STANDARD_INFO` is the structure of `FileStandardInfo`.
     unsafe { query(file, FileStandardInfo, &mut standard) }?;
+
+    let mut times = FILE_BASIC_INFO::default();
+    // SAFETY: `FILE_BASIC_INFO` is the structure of `FileBasicInfo`.
+    unsafe { query(file, FileBasicInfo, &mut times) }?;
+
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    if basic.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // SAFETY: `FILE_ATTRIBUTE_TAG_INFO` is the structure of
+        // `FileAttributeTagInfo`.
+        unsafe { query(file, FileAttributeTagInfo, &mut tag) }?;
+    }
 
     let modified = join(
         basic.ftLastWriteTime.dwHighDateTime,
@@ -99,7 +117,9 @@ pub(super) fn info(file: &File) -> io::Result<Info> {
         id,
         attributes: basic.dwFileAttributes,
         size: join(basic.nFileSizeHigh, basic.nFileSizeLow),
+        reparse_tag: tag.ReparseTag,
         modified: modified.cast_signed(),
+        changed: times.ChangeTime,
         links: u64::from(basic.nNumberOfLinks),
         allocated: u64::try_from(standard.AllocationSize).unwrap_or(0),
     })

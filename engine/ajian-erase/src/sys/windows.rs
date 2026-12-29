@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::ops::Range;
-use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
@@ -26,6 +26,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE,
+};
+use windows_sys::Win32::System::SystemServices::{
+    IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK,
 };
 
 use super::{Id, Kind, NotDiscarded, Stat};
@@ -118,13 +122,12 @@ impl Dir {
         true
     }
 
-    /// Opens a file for writing and deleting, for this program alone. Fails
-    /// when another program has it open.
-    pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, Obstacle> {
+    /// Opens a file for deleting, and for writing when asked, for this program
+    /// alone. Fails when another program has it open.
+    pub(crate) fn open_file(&self, name: &OsStr, write: bool) -> Result<File, Obstacle> {
         let path = self.path.join(name);
-        let file = as_itself(GENERIC_READ | GENERIC_WRITE | DELETE)
-            .share_mode(0)
-            .open(&path)?;
+        let access = GENERIC_READ | DELETE | if write { GENERIC_WRITE } else { 0 };
+        let file = as_itself(access).share_mode(0).open(&path)?;
         check_path(&file, &path)?;
         Ok(file)
     }
@@ -203,11 +206,21 @@ fn as_itself(access: u32) -> OpenOptions {
 /// Whether the open file or folder really is at `path`, and not somewhere
 /// that a junction on the way led to.
 fn check_path(handle: &File, path: &Path) -> Result<(), Obstacle> {
-    if ffi::final_path(handle)? == path {
+    if same_path(&ffi::final_path(handle)?, path) {
         Ok(())
     } else {
         Err(Obstacle::Changed)
     }
+}
+
+/// Windows writes the top of a network share with or without a `\` at the
+/// end. No other path has one.
+fn same_path(one: &Path, other: &Path) -> bool {
+    let plain = |path: &Path| {
+        let path = path.as_os_str().as_encoded_bytes();
+        path.strip_suffix(br"\").unwrap_or(path).to_vec()
+    };
+    plain(one) == plain(other)
 }
 
 /// Splits a chosen path into its real folder and its real name, so that short
@@ -251,23 +264,26 @@ fn describe(handle: &File, path: &Path) -> io::Result<Stat> {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let has = |attributes: u32| info.attributes & attributes != 0;
-    let file_type = handle.metadata()?.file_type();
-    let kind = if has(FILE_ATTRIBUTE_REPARSE_POINT) {
-        if file_type.is_symlink() || file_type.is_symlink_dir() || file_type.is_symlink_file() {
+    let ordinary = if has(FILE_ATTRIBUTE_DIRECTORY) {
+        Kind::Folder
+    } else {
+        Kind::File
+    };
+    let tag = has(FILE_ATTRIBUTE_REPARSE_POINT).then_some(info.reparse_tag);
+    let synced = tag.is_some_and(is_cloud_tag);
+    let kind = match tag {
+        None => ordinary,
+        Some(IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT) => {
             // A junction and a mounted volume differ only in the target.
             match fs::read_link(path) {
                 Ok(target) if target.to_string_lossy().contains("Volume{") => Kind::Mount,
                 Ok(_) => Kind::Link,
                 Err(_) => Kind::Special,
             }
-        } else {
-            // Deduplicated, archived, or kept by a cloud service.
-            Kind::Special
         }
-    } else if has(FILE_ATTRIBUTE_DIRECTORY) {
-        Kind::Folder
-    } else {
-        Kind::File
+        Some(_) if synced => ordinary,
+        // Deduplicated, archived, or something unknown.
+        Some(_) => Kind::Special,
     };
     let cloud_only = has(FILE_ATTRIBUTE_OFFLINE
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
@@ -287,13 +303,21 @@ fn describe(handle: &File, path: &Path) -> io::Result<Stat> {
         kind,
         size: info.size,
         modified: (info.modified, 0),
-        changed: (0, 0),
+        changed: (info.changed, 0),
         links: info.links,
         allocated: info.allocated,
         compressed: has(FILE_ATTRIBUTE_COMPRESSED),
+        synced,
         blocked,
         system: has(FILE_ATTRIBUTE_SYSTEM),
     })
+}
+
+/// OneDrive and services like it mark every file and folder they look after,
+/// also those that are stored here in full; the attributes for "not here" tell
+/// the others apart. The tags differ only in the bits of the mask.
+fn is_cloud_tag(tag: u32) -> bool {
+    tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
 }
 
 /// Flushes a file to the drive.
@@ -337,9 +361,6 @@ pub(crate) fn protected(home: &Path) -> Vec<(PathBuf, Reach)> {
     let mut users = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
     users.push(r"\Users");
     rules.push((PathBuf::from(users), Reach::Homes));
-    if let Some(moved) = home.parent().filter(|path| path.parent().is_some()) {
-        rules.push((moved.to_path_buf(), Reach::Homes));
-    }
     rules
 }
 
@@ -386,7 +407,7 @@ mod tests {
         let file = OsStr::new("a.txt");
         let changed = Some(Obstacle::Changed);
         assert_eq!(open.look(file).err(), changed);
-        assert_eq!(open.open_file(file).err(), changed);
+        assert_eq!(open.open_file(file, true).err(), changed);
         assert_eq!(open.open_dir(OsStr::new("sub")).err(), changed);
         assert_eq!(open.names(10).err(), changed);
         let seen = look(&dir.at(r"victim\a.txt")).unwrap();
@@ -394,6 +415,33 @@ mod tests {
         assert_eq!((Some(failure.why), failure.left_as), (changed, None));
         assert_eq!(fs::read(dir.at(r"victim\a.txt")).unwrap(), b"keep");
         fs::remove_dir(dir.at("d")).unwrap();
+    }
+
+    #[test]
+    fn only_cloud_tags_count_as_ordinary() {
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_601A, 0x9000_F01A] {
+            assert!(is_cloud_tag(tag), "{tag:#x}");
+        }
+        // Junction, link, deduplicated, WSL link, unknown.
+        for tag in [
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+            0x8000_0013,
+            0xA000_001D,
+            0x9000_001B,
+            0,
+        ] {
+            assert!(!is_cloud_tag(tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn a_separator_at_the_end_makes_no_other_path() {
+        let same = |one: &str, other: &str| same_path(Path::new(one), Path::new(other));
+        assert!(same(r"\\?\UNC\host\C$", r"\\?\UNC\host\C$\"));
+        assert!(same(r"\\?\C:\", r"\\?\C:\"));
+        assert!(!same(r"\\?\C:\a", r"\\?\C:\b"));
+        assert!(!same(r"\\?\C:\a", r"\\?\C:\a\b"));
     }
 
     #[test]

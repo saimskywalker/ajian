@@ -163,13 +163,14 @@ struct DiskFacts<'a> {
 }
 
 impl DiskFacts<'_> {
-    /// Whether this is a hard disk that writes in place.
+    /// Whether this is a hard disk that, by all it says, writes in place.
     ///
     /// The kernel's "rotational" flag alone is not enough: USB sticks, virtual
     /// and mapped disks, and flash that reports nothing have it too. The disk
-    /// has to be on a SATA port and name its speed. Shingled disks, which
-    /// write elsewhere first, have zones or support discard. Any missing
-    /// answer is a no.
+    /// has to be on a SATA port and name its speed. Most shingled disks, which
+    /// write elsewhere first, give themselves away by zones or by supporting
+    /// discard, but not all, and the flash cache of a hybrid disk is not
+    /// visible here at all. Any missing answer is a no.
     fn is_plain_hard_disk(&self) -> bool {
         let on_port = |start: &str| {
             self.place.components().any(|part| {

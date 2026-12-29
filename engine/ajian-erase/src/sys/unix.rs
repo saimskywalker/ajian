@@ -107,11 +107,15 @@ impl Dir {
             && rustix::fs::accessat(&self.fd, name, Access::WRITE_OK, AtFlags::empty()).is_ok()
     }
 
-    /// Opens a file for writing. Does not follow a link, and does not wait
-    /// if the name has become a pipe.
-    pub(crate) fn open_file(&self, name: &OsStr) -> Result<File, Obstacle> {
-        let flags =
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    /// Opens a file, for writing or only to hold on to it. Does not follow a
+    /// link, and does not wait if the name has become a pipe.
+    pub(crate) fn open_file(&self, name: &OsStr, write: bool) -> Result<File, Obstacle> {
+        let access = if write {
+            OFlags::WRONLY
+        } else {
+            OFlags::RDONLY
+        };
+        let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
         let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(swapped)?;
         Ok(File::from(fd))
     }
@@ -254,6 +258,7 @@ fn describe(stat: &rustix::fs::Stat, mount: Option<u64>) -> Stat {
         links: stat.st_nlink as u64,
         allocated: (stat.st_blocks as u64).saturating_mul(512),
         compressed,
+        synced: false,
         blocked,
         system: false,
     }
