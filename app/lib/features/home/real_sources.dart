@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -77,7 +78,10 @@ class _RealSourcesState extends ConsumerState<RealSources>
       setState(() => _error = null);
       return source;
     } on Object catch (error) {
-      debugPrint('Ajian: the image file: $error');
+      // The error's own words may hold a path.
+      debugPrint(
+        'Ajian: the image file: ${kDebugMode ? error : error.runtimeType}',
+      );
       if (mounted) setState(() => _error = l.imageOpenFailed);
       return null;
     }
@@ -103,7 +107,10 @@ class _RealSourcesState extends ConsumerState<RealSources>
           );
       if (mounted) context.go(Routes.scan);
     } on Object catch (error) {
-      debugPrint('Ajian: the start of the scan: $error');
+      // The error's own words may hold a path.
+      debugPrint(
+        'Ajian: the start of the scan: ${kDebugMode ? error : error.runtimeType}',
+      );
       if (mounted) setState(() => _error = l.scanStartFailed);
     }
   }

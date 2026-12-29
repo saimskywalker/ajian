@@ -7,10 +7,11 @@ import '../../theme/tokens.dart';
 import '../../util/format.dart';
 import 'erase_controller.dart';
 import 'erase_widgets.dart';
+import 'interruptions.dart';
 
 /// The last step before the erase: the plan's phrase has to be typed, then
-/// a countdown runs that can be cancelled. Leaving the page ends both, and a
-/// question on top of it, such as the one before closing, ends the countdown.
+/// a countdown runs that can be cancelled. Leaving the page ends both, and the
+/// countdown also ends when the person may no longer see it.
 class EraseConfirm extends ConsumerStatefulWidget {
   const EraseConfirm({super.key, required this.flow});
 
@@ -29,15 +30,33 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
   Timer? _timer;
   int? _left;
 
+  /// Whether the last countdown ended without the person cancelling it.
+  bool _interrupted = false;
+
+  late final Interruptions _interruptions = ref.read(interruptionsProvider);
+  late final AppLifecycleListener _lifecycle;
+
   @override
   void initState() {
     super.initState();
     _typed.addListener(() => setState(() {}));
+    _interruptions.addListener(_interrupt);
+    _lifecycle = AppLifecycleListener(
+      onStateChange: (state) {
+        // Without the focus the window may still be in sight.
+        final seen =
+            state == AppLifecycleState.resumed ||
+            state == AppLifecycleState.inactive;
+        if (!seen) _interrupt();
+      },
+    );
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _interruptions.removeListener(_interrupt);
+    _lifecycle.dispose();
     _typed.dispose();
     _field.dispose();
     _cancel.dispose();
@@ -46,21 +65,27 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
 
   void _start() {
     if (_left != null) return;
-    setState(() => _left = EraseConfirm.countdown);
+    setState(() {
+      _left = EraseConfirm.countdown;
+      _interrupted = false;
+    });
     // A key still held down lands on the button that cancels.
     _cancel.requestFocus();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      // Nobody sees the countdown there, nor the button that cancels it.
-      if (Navigator.of(context, rootNavigator: true).canPop()) {
-        timer.cancel();
-        setState(() => _left = null);
-        return;
-      }
       final left = _left! - 1;
       setState(() => _left = left > 0 ? left : null);
       if (left > 0) return;
       timer.cancel();
       unawaited(ref.read(eraseProvider.notifier).erase(_typed.text));
+    });
+  }
+
+  void _interrupt() {
+    if (_left == null) return;
+    _timer?.cancel();
+    setState(() {
+      _left = null;
+      _interrupted = true;
     });
   }
 
@@ -120,6 +145,9 @@ class _EraseConfirmState extends ConsumerState<EraseConfirm> {
             if (left != null) ...[
               const SizedBox(height: 12),
               EraseNotice(l.lsCountdown('$left')),
+            ] else if (_interrupted) ...[
+              const SizedBox(height: 12),
+              EraseNotice(l.lsCountdownEnded),
             ] else if (widget.flow.failed) ...[
               const SizedBox(height: 12),
               EraseNotice(l.lsStartFailed),

@@ -183,7 +183,8 @@ private final class ExitQuestion {
     alert.addButton(withTitle: words["quit"] ?? "").hasDestructiveAction = true
     self.alert = alert
     let done = { [weak self] (response: NSApplication.ModalResponse) in
-      self?.alert = nil
+      // A newer question may have taken its place.
+      if self?.alert === alert { self?.alert = nil }
       answer(response == .alertSecondButtonReturn)
     }
     NSApp.activate(ignoringOtherApps: true)
