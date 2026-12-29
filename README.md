@@ -55,7 +55,7 @@ limits are described in [`bench/README.md`](bench/README.md).
 
 | | State |
 |---|---|
-| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows and Linux apps have hardly been tried |
+| Scan a disk image (`.img`, `.dd`, `.iso`, `.bin`, raw `.dmg`) and restore from it | Works on macOS; the Windows and Linux apps are built in CI but hardly tried |
 | Deleted files on FAT12/16/32, exFAT and NTFS | Works |
 | Deep scan for JPEG, PNG, HEIC, MP4, MOV, PDF, ZIP and Office files | Works |
 | Copy a card or drive to an image first, then scan it (macOS) | Built, not yet tried on many real cards |
@@ -79,7 +79,7 @@ flutter pub get
 flutter run -d macos        # or -d windows, -d linux
 ```
 
-On Linux, first install `clang cmake ninja-build pkg-config libgtk-3-dev`.
+On Ubuntu or Debian, first install `clang cmake ninja-build pkg-config libgtk-3-dev`.
 
 To look around with sample data and no disk:
 
