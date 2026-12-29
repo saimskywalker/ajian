@@ -240,7 +240,9 @@ fn write_and_verify(
     }
 
     if let Some(modified) = &item.modified
-        && let Ok(seconds) = u64::try_from(modified.value)
+        // The clock's time and what it was ahead of UTC give the moment.
+        && let ahead = i64::from(item.modified_offset.unwrap_or(0)).saturating_mul(60)
+        && let Ok(seconds) = u64::try_from(modified.value.saturating_sub(ahead))
         && let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
     {
         // A date the destination cannot store is not a failed restore.

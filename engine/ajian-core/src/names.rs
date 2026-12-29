@@ -6,9 +6,37 @@ use std::path::PathBuf;
 use ajian_model::{FoundItem, Origin};
 
 /// Names that Windows reserves for devices, whatever the extension.
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+const RESERVED: [&str; 30] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+    "CONIN$",
+    "CONOUT$",
 ];
 
 /// The longest name part kept, in characters.
@@ -94,7 +122,7 @@ fn fallback_name(item: &FoundItem) -> String {
 }
 
 /// One path part made safe, or `None` when nothing usable is left.
-fn safe_part(part: &str) -> Option<String> {
+pub(crate) fn safe_part(part: &str) -> Option<String> {
     let cleaned: String = part
         .chars()
         .map(|c| match c {
@@ -108,7 +136,7 @@ fn safe_part(part: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    let stem = cleaned.split('.').next().unwrap_or(cleaned);
+    let stem = cleaned.split('.').next().unwrap_or(cleaned).trim_end();
     if RESERVED
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(stem))
@@ -233,6 +261,8 @@ mod tests {
     #[test]
     fn device_names_and_bad_characters_are_made_safe() {
         assert_eq!(safe_part("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(safe_part("con .txt").as_deref(), Some("_con .txt"));
+        assert_eq!(safe_part("LPT\u{b2}").as_deref(), Some("_LPT\u{b2}"));
         assert_eq!(safe_part("a<b>:c?.jpg").as_deref(), Some("a_b__c_.jpg"));
         assert_eq!(safe_part("name. . ").as_deref(), Some("name"));
         assert_eq!(safe_part(" .. "), None);

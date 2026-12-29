@@ -13,8 +13,9 @@ use ajian_carve::{Carver, ExtentReader};
 pub use ajian_carve::{Flow, Progress, Stats as DeepStats};
 use ajian_formats::{Format, Measure};
 use ajian_io::{ReadAt, Window};
-use ajian_model::{Extent, FoundItem, Kind, Provenance, Sourced, State};
+use ajian_model::{Extent, FoundItem, Kind, Origin, State};
 
+mod content;
 mod names;
 pub mod restore;
 mod volumes;
@@ -229,7 +230,12 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn report(&mut self, item: FoundItem) {
+    /// Hands `item` on. A file that no filesystem names is asked for its own
+    /// name first: here, where its pieces are already put together.
+    fn report(&mut self, mut item: FoundItem) {
+        if item.origin == Origin::Carved && item.name.is_none() {
+            content::describe(self.source, &mut item);
+        }
         self.items = self.items.saturating_add(1);
         (self.sink)(item);
     }
@@ -353,16 +359,13 @@ impl Scan<'_> {
             volumes::place(&mut item, search.range, None);
             let start = item.extents.first().map(|extent| extent.offset);
             let mut size_known = None;
-            match start.and_then(|start| self.doubtful.remove(&start)) {
-                Some(described) => {
-                    size_known = Some(described.size);
-                    item.name = described.name;
-                    item.folder = described.folder;
-                    item.modified = described.modified;
-                    item.created = described.created;
-                    item.deleted_at = described.deleted_at;
-                }
-                None => date_from_content(self.source, formats, &mut item),
+            if let Some(described) = start.and_then(|start| self.doubtful.remove(&start)) {
+                size_known = Some(described.size);
+                item.name = described.name;
+                item.folder = described.folder;
+                item.modified = described.modified;
+                item.created = described.created;
+                item.deleted_at = described.deleted_at;
             }
             if !item.extents_certain && is_video_container(&item) {
                 videos.push((item, size_known));
@@ -585,23 +588,10 @@ fn starts_like(reader: &dyn ReadAt, format: &dyn Format) -> bool {
     })
 }
 
-/// Gives a carved file the date it records about itself, so that it sorts
-/// and restores with the day the photo or video was taken.
-fn date_from_content(source: &dyn ReadAt, formats: &[&dyn Format], item: &mut FoundItem) {
-    let reader = ExtentReader::new(source, &item.extents, item.size);
-    // The recorded extension may be a more specific one (`docx` from a ZIP
-    // archive), so the format is found by how the file starts.
-    let Some(format) = formats.iter().find(|format| starts_like(&reader, **format)) else {
-        return;
-    };
-    if let Some(taken) = format.metadata(&reader, 0, item.size).taken {
-        item.modified = Some(Sourced::new(taken, Provenance::Content));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ajian_model::{Provenance, Sourced};
 
     fn named(name: &str) -> FoundItem {
         let mut item = FoundItem::new(
