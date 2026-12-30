@@ -76,7 +76,9 @@ jobs:
         run: flutter build windows --debug
       - name: The engine is in the bundle
         shell: bash
-        run: test -f build/windows/x64/runner/Debug/ajian_ffi.dll
+        run: |
+          test -f build/windows/x64/runner/Debug/ajian_ffi.dll
+          test -f build/windows/x64/runner/Debug/ajian-broker.exe
 
   linux:
     name: Build (Linux)
