@@ -16,6 +16,34 @@ first carver, so every change shows whether it made recovery better or worse.
 where recovery works best and where the "video will not play" complaints come
 from. Internal SSDs and snapshots come after version 1.
 
+## Where we are (30 December 2026)
+
+Works in `main`: recovering from disk images on FAT, exFAT and NTFS, reading a
+card directly on macOS, repairing cut-off MP4 and MOV videos, and erasing files
+and folders. CI builds the Windows and Linux apps and starts the Linux one.
+Reading a card directly on Windows is written but switched off.
+
+Not proven yet: real cards, footage from real cameras, and the Windows and Linux
+apps in a person's hands. There is no download.
+
+Next, in this order:
+
+1. Finish what is half done: the warning for doubtful video repairs
+   ([#20](https://github.com/saimskywalker/ajian/issues/20)) and saving what can
+   be read on bad sectors ([#21](https://github.com/saimskywalker/ajian/issues/21)).
+2. Try real hardware: cards on macOS
+   ([#22](https://github.com/saimskywalker/ajian/issues/22)), Windows and Linux
+   ([#25](https://github.com/saimskywalker/ajian/issues/25)), camera footage
+   ([#26](https://github.com/saimskywalker/ajian/issues/26)).
+3. Signed packages ([#24](https://github.com/saimskywalker/ajian/issues/24)), then
+   reading drives on Windows
+   ([#23](https://github.com/saimskywalker/ajian/issues/23)).
+4. Health from a real decode
+   ([#27](https://github.com/saimskywalker/ajian/issues/27)) and folders after a
+   quick format ([#28](https://github.com/saimskywalker/ajian/issues/28)).
+
+The rest is in the [issues](https://github.com/saimskywalker/ajian/issues).
+
 ## Sprint 0: Foundations
 
 - [x] Rust workspace (`engine/`), edition 2024, strict lints
@@ -89,8 +117,8 @@ before building the app. It is the product.
 
 ## Sprint 4: NTFS and the Recycle Bin
 
-- [ ] NTFS: deleted MFT records with names, folders and runlists; MFT mirror;
-      resident files; deletion dates and names from `$UsnJrnl`; orphan MFT
+- [x] NTFS: deleted MFT records with names and folders; MFT mirror.
+- [ ] NTFS, remaining: deletion dates and names from `$UsnJrnl`; orphan MFT
       records after a format.
 - [ ] Windows Recycle Bin (`$I` files: original path, deletion time).
 - [ ] Chance estimator: medium, TRIM state, filesystem, free space.
