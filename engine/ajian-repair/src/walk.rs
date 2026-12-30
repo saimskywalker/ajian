@@ -16,6 +16,8 @@ const MIN_SEARCH: u64 = 8 << 20;
 const TAIL_SEARCH: u64 = 256 << 10;
 /// The start of a frame that is needed to recognise it.
 const HEADER: u64 = 64;
+/// How long the parameter sets before a frame usually are at most.
+const SETS: u64 = 512;
 /// How often progress is reported.
 pub(crate) const REPORT_EVERY: u64 = 8 << 20;
 /// The same for work done in one place, which is many times more in media that
@@ -68,8 +70,8 @@ pub(crate) struct Walked {
     pub(crate) audio_places: Vec<(u64, u64)>,
     /// The last frame runs past the end of the file.
     pub(crate) cut: bool,
-    /// Frames in stretches without damage that hold no picture which
-    /// contradicts the reference.
+    /// Frames in stretches that hold no picture which contradicts the
+    /// reference, or that may be of another recording than that picture.
     pub(crate) undisputed: usize,
     /// Whether the first stretch with frames holds one that does.
     pub(crate) starts_disputed: Option<bool>,
@@ -101,10 +103,27 @@ struct Walker<'r, 's, 'd, 'p> {
     /// Where and with how much work left progress was reported last.
     told: Option<(u64, u64)>,
     out: Walked,
-    /// Frames since the last damage, and whether one there contradicts the
-    /// reference.
+    /// Frames in this stretch, and whether it starts with a picture that
+    /// contradicts the reference.
     stretch: usize,
     disputed: bool,
+    /// How many of them come before a gap that may hide the edge of something
+    /// else. `None` when there is no such gap.
+    sure: Option<usize>,
+    /// The stretch starts with a key frame that contradicts nothing.
+    own_key: bool,
+    /// The first frame came with sets that agree with the reference's.
+    brings_sets: bool,
+    /// Where the last video frame ended.
+    ended: u64,
+    /// The next frame is part of a picture that contradicts the reference.
+    theirs: bool,
+    /// Frames since the last such picture, and between each two of them.
+    apart: Option<usize>,
+    spacings: Vec<usize>,
+    /// Frames in all, and before the first such gap, of the disputed
+    /// stretches that have one.
+    loose: Vec<(usize, usize)>,
     last_number: Option<u32>,
     /// The display order of the last reference picture, and how often the
     /// order started again.
@@ -150,6 +169,14 @@ pub(crate) fn walk(
         out: Walked::default(),
         stretch: 0,
         disputed: false,
+        sure: None,
+        own_key: false,
+        brings_sets: false,
+        ended: 0,
+        theirs: false,
+        apart: None,
+        spacings: Vec::new(),
+        loose: Vec::new(),
         last_number: None,
         last_order: 0,
         epoch: 0,
@@ -164,6 +191,7 @@ pub(crate) fn walk(
         walker.range(start, end)?;
         walker.end_stretch(false);
     }
+    walker.judge_loose();
     // The last stretch of sound or video may have no counterpart yet.
     walker.compare_clocks(1_000_000);
     if walker.odd
@@ -283,7 +311,7 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 continue;
             }
             if let Some(next) = self.search(pos, end)? {
-                self.gap(pos, next);
+                self.gap(pos, next, end)?;
                 pos = next;
                 continue;
             }
@@ -301,7 +329,7 @@ impl<'r> Walker<'r, '_, '_, '_> {
     /// Accounts for `pos..end`, after which nothing follows.
     fn tail(&mut self, pos: u64, end: u64) -> Result<(), Error> {
         let taken = self.pcm_tail(pos, end);
-        if let Some(start) = self.aac_before(pos, end) {
+        if let Some(start) = self.aac_before(pos, end, end)? {
             let skipped = start.saturating_sub(pos);
             self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
             let fit = self.reference.layout.fit_any(skipped);
@@ -389,10 +417,26 @@ impl<'r> Walker<'r, '_, '_, '_> {
         if self.record {
             self.out.video_places.push((offset, sample.size));
         }
-        self.stretch = self.stretch.saturating_add(1);
-        self.out.agrees |= sample.agrees;
-        self.video.accept(sample, self.skipped);
         let picture = &sample.picture;
+        if picture.sync && !self.theirs && !self.skipped {
+            // A recording that has its sets in the media has them here. Right
+            // after damage they may be lost.
+            self.look_back(offset, sample);
+            if !self.theirs {
+                self.end_stretch(false);
+                self.own_key = true;
+            }
+        }
+        self.theirs = false;
+        self.ended = offset.saturating_add(sample.size);
+        self.stretch = self.stretch.saturating_add(1);
+        self.apart = self.apart.map(|apart| apart.saturating_add(1));
+        self.out.agrees |= sample.agrees;
+        // A recording with sets in the media has them from the first frame on.
+        // After any sign of something else they may be of that.
+        self.brings_sets |= self.out.video_sizes.is_empty() && sample.agrees;
+        let doubtful = !self.brings_sets || self.out.skips > 0 || self.video.conflict.is_some();
+        self.video.accept(sample, doubtful);
         if !picture.follows(&mut self.last_number) {
             self.out.jumps = self.out.jumps.saturating_add(1);
         }
@@ -412,7 +456,9 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 // seem to belong far back start a new count.
                 let step = self.reference.step.unwrap_or(2);
                 let back = step.saturating_mul(i64::try_from(WAITING).unwrap_or(0));
-                if self.skipped && near < self.last_order.saturating_sub(back) {
+                // And no key frame is shown before one stored ahead of it.
+                let other = picture.sync && near < self.last_order;
+                if other || (self.skipped && near < self.last_order.saturating_sub(back)) {
                     self.restart();
                     nearest(0, value, bits)
                 } else {
@@ -437,6 +483,20 @@ impl<'r> Walker<'r, '_, '_, '_> {
             self.out.sync.push(number);
         }
         self.push_run(false, offset, 1, sample.size);
+    }
+
+    /// Looks for sets right before the key frame at `offset`. They may have
+    /// been taken for the end of the sound or of other data.
+    fn look_back(&mut self, offset: u64, sample: &Sample) {
+        if sample.agrees {
+            return;
+        }
+        let end = offset.saturating_add(sample.size);
+        let from = self.ended.max(offset.saturating_sub(SETS));
+        for at in from..offset {
+            self.video.sample_at(self.reader, at, end);
+        }
+        self.dispute(from, offset, Fit::Known, 0);
     }
 
     /// Starts counting the display order again.
@@ -524,6 +584,10 @@ impl<'r> Walker<'r, '_, '_, '_> {
                     }
                     // No frame follows that confirms where the sound ends.
                     self.out.last_sound |= self.pcm() && !silent && next == end;
+                    let layout = &self.reference.layout;
+                    if layout.may_hide(Fit::Known, totals(gap).1) {
+                        self.loosen();
+                    }
                     self.take(gap, pos, &frames);
                     return Some(next);
                 }
@@ -706,7 +770,9 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 // After a long way, chance finds are likely, and so are
                 // single frames of older recordings.
                 // The frames that follow may need the sets of this one.
-                let before = sample.has_sets().then(|| self.video.clone());
+                let before = sample
+                    .has_sets()
+                    .then(|| self.video.doubtful_sets(self.reader));
                 self.video.accept(&sample, true);
                 let holds =
                     (at < near && self.plausible_after(next, end)) || self.followed(next, end);
@@ -748,21 +814,23 @@ impl<'r> Walker<'r, '_, '_, '_> {
             || self.aac_frame(pos, end).is_some()
     }
 
-    /// Accounts for `from..to`, which lies between frames and holds no video.
-    fn gap(&mut self, from: u64, to: u64) {
-        let start = self.aac_before(from, to).unwrap_or(to);
+    /// Accounts for `from..to`, which lies between frames and holds no video,
+    /// in media that ends at `end`.
+    fn gap(&mut self, from: u64, to: u64, end: u64) -> Result<(), Error> {
+        let start = self.aac_before(from, to, end)?.unwrap_or(to);
         let skipped = start.saturating_sub(from);
         self.out.skipped_bytes = self.out.skipped_bytes.saturating_add(skipped);
         let fit = self.reference.layout.fit(self.sound, skipped);
-        self.dispute(from, to, matches!(fit, Fit::Unknown));
+        self.dispute(from, to, fit, skipped);
         self.account(fit, skipped);
+        Ok(())
     }
 
     /// Divides the recording at the gap `from..to` into stretches that belong
     /// together. Parts of another video are cut off somewhere, so there is
-    /// damage at their edges. A picture that follows without damage belongs to
-    /// the same recording as those before it.
-    fn dispute(&mut self, from: u64, to: u64, damage: bool) {
+    /// damage at their edges, or a gap that only looks usual. A picture that
+    /// follows without either belongs to the same recording as those before.
+    fn dispute(&mut self, from: u64, to: u64, fit: Fit, skipped: u64) {
         let ahead = self.video.conflict.as_mut().map(|known| &mut known.ahead);
         let mut first = None;
         if let Some(ahead) = ahead {
@@ -773,31 +841,64 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 first = first.or((at >= from).then_some((at, slice)));
             }
         }
-        match first {
-            // A camera that writes its sets into the media does so from the
-            // first picture on. Where that has none, later ones prove nothing.
-            Some((at, slice))
-                if at == from && to <= slice && (self.stretch == 0 || self.out.skips > 0) =>
-            {
-                self.disputed = true;
-            }
+        if let Some((at, slice)) = first {
             // What follows a picture that is itself lost proves nothing, and
             // neither does what lies in a slice that was cut off.
-            Some((_, slice)) => self.end_stretch(to <= slice),
-            None if damage => self.end_stretch(false),
-            None => {}
+            self.theirs = to <= slice;
+            if self.theirs {
+                // A camera that writes its sets into the media does so before
+                // every key frame. Where one has none, later ones prove
+                // nothing about it.
+                if at == from && !self.own_key {
+                    self.disputed = true;
+                    self.sure = self.sure.map(|_| 0);
+                }
+                self.spacings.extend(self.apart.replace(0));
+            }
+            self.end_stretch(self.theirs);
+        } else if fit == Fit::Unknown {
+            self.end_stretch(false);
+        } else if self.reference.layout.may_hide(fit, skipped) {
+            self.loosen();
         }
     }
 
-    /// Counts the frames since the last damage. `disputed` is about those that
-    /// follow.
+    /// Notes a gap that may hide the edge of something else.
+    fn loosen(&mut self) {
+        self.sure.get_or_insert(self.stretch);
+    }
+
+    /// Ends the stretch before the next frame. `disputed` is about the frames
+    /// that follow.
     fn end_stretch(&mut self, disputed: bool) {
         let before = std::mem::replace(&mut self.disputed, disputed);
         let frames = std::mem::take(&mut self.stretch);
+        let sure = self.sure.take();
+        self.own_key = false;
         if frames > 0 {
             self.out.starts_disputed.get_or_insert(before);
-            if !before {
-                self.out.undisputed = self.out.undisputed.saturating_add(frames);
+            match (before, sure) {
+                (true, Some(sure)) => self.loose.push((frames, sure)),
+                (true, None) => {}
+                (false, _) => self.out.undisputed = self.out.undisputed.saturating_add(frames),
+            }
+        }
+    }
+
+    /// Decides about the disputed stretches with gaps that may hide an edge.
+    /// Pictures that contradict the reference at regular distances are the key
+    /// frames of one recording, and the frames between them are too. Where
+    /// they are not, only the frames before such a gap are disputed.
+    fn judge_loose(&mut self) {
+        self.spacings.sort_unstable();
+        let middle = self.spacings.get(self.spacings.len() >> 1).copied();
+        let usual = middle
+            .filter(|_| self.spacings.len() >= 2)
+            .map_or(0, |usual| usual.saturating_add(usual >> 2));
+        for &(frames, sure) in &self.loose {
+            if frames > usual {
+                let free = frames.saturating_sub(sure);
+                self.out.undisputed = self.out.undisputed.saturating_add(free);
             }
         }
     }
@@ -825,9 +926,11 @@ impl<'r> Walker<'r, '_, '_, '_> {
     }
 
     /// Takes sound that ends exactly at `to` and starts somewhere after
-    /// `from`, and returns where it starts.
-    fn aac_before(&mut self, from: u64, to: u64) -> Option<u64> {
-        self.aac()?;
+    /// `from`, and returns where it starts. The media ends at `end`.
+    fn aac_before(&mut self, from: u64, to: u64, end: u64) -> Result<Option<u64>, Error> {
+        if self.aac().is_none() {
+            return Ok(None);
+        }
         let from = from.max(to.saturating_sub(TAIL_SEARCH));
         // A wrong start can fall into step with the real frames. Of the
         // starts that work, the one that gives the most usual number of
@@ -835,6 +938,7 @@ impl<'r> Walker<'r, '_, '_, '_> {
         // swallows a whole frame.
         let mut best: Option<(usize, u64, Vec<u32>)> = None;
         for at in from.saturating_add(1)..to {
+            self.tell(to, end)?;
             if self.reader.spent() {
                 break;
             }
@@ -847,9 +951,11 @@ impl<'r> Walker<'r, '_, '_, '_> {
                 best = Some((place, at, sizes));
             }
         }
-        let (_, at, sizes) = best?;
+        let Some((_, at, sizes)) = best else {
+            return Ok(None);
+        };
         self.push_aac(at, &sizes);
-        Some(at)
+        Ok(Some(at))
     }
 
     /// The sizes of AAC frames that fill `from..to` exactly.

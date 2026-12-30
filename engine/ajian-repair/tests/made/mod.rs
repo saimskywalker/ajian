@@ -88,7 +88,7 @@ pub enum Audio {
     Opus,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Spec {
     pub codec: Codec,
     pub audio: Audio,
@@ -121,6 +121,12 @@ pub struct Spec {
     /// The picture parameter sets of an H.264 recording say that pictures
     /// are coded another way, which the slices then keep to.
     pub plain_coding: bool,
+    /// The key frames of an H.265 recording do not start the numbers again.
+    pub open_groups: bool,
+    /// Bits without a meaning in the slices of an H.265 recording.
+    pub extra_bits: usize,
+    /// Frames in a video chunk.
+    pub per_chunk: usize,
     /// The profile that an H.264 recording names.
     pub profile: u32,
     /// Bytes of a third, unknown track after every video chunk.
@@ -164,6 +170,9 @@ pub const SPEC: Spec = Spec {
     profile: 77,
     group: 12,
     plain_coding: false,
+    open_groups: false,
+    extra_bits: 0,
+    per_chunk: PER_CHUNK,
     other: 0,
     other_varies: 0,
     other_every: 1,
@@ -235,13 +244,13 @@ fn hevc_sps(spec: &Spec, id: u32) -> Vec<u8> {
     nal(&[0x42, 1], &b.bytes())
 }
 
-fn hevc_pps(id: u32) -> Vec<u8> {
+fn hevc_pps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
     b.ue(id)
         .ue(0)
         .u(1, 0)
         .u(1, 0)
-        .u(3, 0)
+        .u(3, spec.extra_bits as u32)
         .u(8, 0x55)
         .align(true);
     nal(&[0x44, 1], &b.bytes())
@@ -315,13 +324,23 @@ fn frame(
                     let blocks = spec.width.div_ceil(64) * spec.height.div_ceil(64);
                     b.u((blocks - 1).ilog2() + 1, blocks / spec.slices * slice);
                 }
+                for _ in 0..spec.extra_bits {
+                    b.u(1, 0);
+                }
                 b.ue(if key { 2 } else { u32::from(!b_frame) });
-                if !key {
-                    b.u(8, shown % 256);
+                let first = if spec.open_groups {
+                    number / spec.group * spec.group
+                } else {
+                    0
+                };
+                if !key || spec.open_groups {
+                    b.u(8, (first as u32 + shown) % 256);
                 }
                 b.u(1, 1).align(false);
                 vec![
-                    if key {
+                    if key && spec.open_groups {
+                        21 << 1
+                    } else if key {
                         19 << 1
                     } else if b_frame {
                         0
@@ -509,7 +528,11 @@ pub fn make(spec: &Spec) -> Made {
             avc_pps(spec, 0),
             avc_pps(spec, spec.pps_id),
         ],
-        Codec::Hevc => vec![hevc_sps(spec, 0), hevc_pps(0), hevc_pps(spec.pps_id)],
+        Codec::Hevc => vec![
+            hevc_sps(spec, 0),
+            hevc_pps(spec, 0),
+            hevc_pps(spec, spec.pps_id),
+        ],
     };
     for number in 0..spec.frames {
         let place = number % spec.group;
@@ -557,8 +580,8 @@ pub fn make(spec: &Spec) -> Made {
             frame_num += 1;
         }
         video.push((at, start + media.len() - at));
-        if (number + 1) % PER_CHUNK == 0 || number + 1 == spec.frames {
-            let chunk = number / PER_CHUNK;
+        if (number + 1) % spec.per_chunk == 0 || number + 1 == spec.frames {
+            let chunk = number / spec.per_chunk;
             let mut unknown = |media: &mut Vec<u8>, salt: u64| {
                 let here = if spec.other_alone {
                     chunk % 3 == 1
@@ -657,7 +680,7 @@ pub fn make(spec: &Spec) -> Made {
         } else {
             0
         },
-        stbl(entry, &video, PER_CHUNK, times, &extra),
+        stbl(entry, &video, spec.per_chunk, times, &extra),
     );
     match spec.audio {
         Audio::None => {}

@@ -190,8 +190,8 @@ pub(crate) struct Sets {
     /// Those that came with pictures of the recording. They come before the
     /// ones in the index with the same number.
     taken: Vec<Pps>,
-    /// Those that came with a picture right after damage, which may be of
-    /// another recording. They are tried last.
+    /// Those that came with a picture after damage, which may be of another
+    /// recording. They are tried last.
     doubtful: Vec<Pps>,
 }
 
@@ -208,6 +208,16 @@ impl Sets {
             self.taken.retain(|old| old.id != new.id);
             self.taken.push(new.clone());
         }
+    }
+
+    /// Those that may be of another recording.
+    pub(crate) fn doubtful(&self) -> &[Pps] {
+        &self.doubtful
+    }
+
+    /// Goes back to those of an earlier time.
+    pub(crate) fn doubt(&mut self, before: Vec<Pps>) {
+        self.doubtful = before;
     }
 
     /// How many sets a slice may have to be compared with.

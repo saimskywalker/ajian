@@ -17,6 +17,10 @@ pub(crate) enum Piece {
     Other(u64),
 }
 
+/// With more sizes of other data than this in the gaps of the reference, a
+/// size that is among them proves nothing.
+const FEW_SIZES: usize = 4;
+
 /// How well a gap in a recording agrees with the reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fit {
@@ -38,6 +42,8 @@ pub(crate) struct Layout {
     totals: Vec<(u64, u64)>,
     /// Many gaps have a size of their own.
     varied: bool,
+    /// There are so many sizes that a random one may be among them.
+    many: bool,
     /// The most bytes in a gap.
     pub(crate) longest: u64,
     /// The most sound bytes in a row, the end of the file included.
@@ -115,6 +121,8 @@ impl Layout {
         let single = sizes.chunk_by(|a, b| a == b).filter(|same| same.len() == 1);
         layout.varied = single.count().saturating_mul(8) > sizes.len();
         layout.totals.dedup();
+        sizes.dedup();
+        layout.many = sizes.len() > FEW_SIZES;
         layout.longest = gaps.iter().map(|gap| length(gap)).max().unwrap_or(0);
         layout.longest_sound = gaps
             .iter()
@@ -154,6 +162,12 @@ impl Layout {
         } else {
             Fit::Unknown
         }
+    }
+
+    /// Whether a gap with `other` unexplained bytes that fits like `fit` may
+    /// still be the edge of something else, because its size says little.
+    pub(crate) fn may_hide(&self, fit: Fit, other: u64) -> bool {
+        other > 0 && (fit == Fit::Possible || self.many)
     }
 
     /// Whether the reference has gaps with this many samples of sound, or

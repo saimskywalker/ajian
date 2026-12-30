@@ -120,8 +120,8 @@ pub(crate) struct Sets {
     /// Those that came with pictures of the recording. They come before the
     /// ones in the index with the same number.
     taken: Vec<Pps>,
-    /// Those that came with a picture right after damage, which may be of
-    /// another recording. They are tried last.
+    /// Those that came with a picture after damage, which may be of another
+    /// recording. They are tried last.
     doubtful: Vec<Pps>,
 }
 
@@ -138,6 +138,16 @@ impl Sets {
             self.taken.retain(|old| old.id != new.id);
             self.taken.push(new.clone());
         }
+    }
+
+    /// Those that may be of another recording.
+    pub(crate) fn doubtful(&self) -> &[Pps] {
+        &self.doubtful
+    }
+
+    /// Goes back to those of an earlier time.
+    pub(crate) fn doubt(&mut self, before: Vec<Pps>) {
+        self.doubtful = before;
     }
 
     /// How many sets a slice may have to be compared with.
@@ -232,4 +242,53 @@ fn read_slice(nal: &[u8], pps: &Pps, sps: &Sps) -> Option<Picture> {
         reference: anchor,
         field: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_from_after_damage_are_tried_last() {
+        let sps = |id, order_bits| Sps {
+            id,
+            chroma: 1,
+            separate_planes: false,
+            depth: 0,
+            order_bits,
+            width: 640,
+            height: 360,
+            blocks: 60,
+        };
+        // The number of bits tells which sets were used.
+        let pps = |sps| Pps {
+            id: 0,
+            sps,
+            dependent: false,
+            output_flag: false,
+            extra_bits: 0,
+        };
+        let mut sets = Sets {
+            sps: vec![sps(0, 4), sps(1, 5), sps(2, 6)],
+            pps: vec![pps(0)],
+            ..Sets::default()
+        };
+        // A P slice: the first one, its set and type, and then its number.
+        let nal = [0x02, 1, 0b1101_0101, 0xFF, 0xFF];
+        let used = |sets: &Sets, extra: &[Pps]| match sets.slice(&nal, extra)?.order {
+            Order::Low { bits, .. } => Some(bits),
+            _ => None,
+        };
+        assert_eq!(used(&sets, &[]), Some(4));
+        sets.take(&pps(1), true);
+        assert_eq!(used(&sets, &[]), Some(4));
+        sets.take(&pps(1), false);
+        assert_eq!(used(&sets, &[]), Some(5));
+        sets.take(&pps(2), true);
+        assert_eq!(used(&sets, &[]), Some(5));
+        assert_eq!(used(&sets, &[pps(2)]), Some(6));
+        sets.pps.clear();
+        sets.taken.clear();
+        assert_eq!(used(&sets, &[]), Some(6));
+    }
 }

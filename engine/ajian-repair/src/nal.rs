@@ -68,7 +68,7 @@ enum Sets {
 
 /// Picture parameter sets that came with one picture, one of each number.
 #[derive(Debug, Clone, Default)]
-struct NewPps {
+pub(crate) struct NewPps {
     avc: Vec<h264::Pps>,
     hevc: Vec<h265::Pps>,
 }
@@ -696,26 +696,40 @@ impl Video {
         }
     }
 
-    /// Takes over the parameter sets that came with an accepted sample.
-    /// Right after damage the sample may be of another recording.
-    pub(crate) fn accept(&mut self, sample: &Sample, after_damage: bool) {
+    /// Takes over the parameter sets that came with an accepted sample, which
+    /// are `doubtful` where the sample may be of another recording.
+    pub(crate) fn accept(&mut self, sample: &Sample, doubtful: bool) {
         match &mut self.sets {
             Sets::Avc(sets) => {
                 for new in &sample.pps.avc {
-                    sets.take(new, after_damage);
+                    sets.take(new, doubtful);
                 }
             }
             Sets::Hevc(sets) => {
                 for new in &sample.pps.hevc {
-                    sets.take(new, after_damage);
+                    sets.take(new, doubtful);
                 }
             }
         }
     }
 
-    /// Goes back to the parameter sets of `before`, from an earlier time.
-    pub(crate) fn restore(&mut self, before: Self) {
-        self.sets = before.sets;
+    /// The parameter sets that may be of another recording.
+    pub(crate) fn doubtful_sets(&self, reader: &mut Reader<'_>) -> NewPps {
+        let mut sets = NewPps::default();
+        match &self.sets {
+            Sets::Avc(own) => sets.avc = own.doubtful().to_vec(),
+            Sets::Hevc(own) => sets.hevc = own.doubtful().to_vec(),
+        }
+        reader.spend(to_u64(sets.count().saturating_mul(UNIT_COST)));
+        sets
+    }
+
+    /// Goes back to what [`Self::doubtful_sets`] gave at an earlier time.
+    pub(crate) fn restore(&mut self, before: NewPps) {
+        match &mut self.sets {
+            Sets::Avc(sets) => sets.doubt(before.avc),
+            Sets::Hevc(sets) => sets.doubt(before.hevc),
+        }
     }
 
     /// Whether the NAL unit lengths from `pos` lead exactly to `end`.
