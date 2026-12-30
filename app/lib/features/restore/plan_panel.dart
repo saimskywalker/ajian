@@ -331,7 +331,7 @@ class _Actions extends ConsumerWidget {
     if (request == null || destination == null || source == null) return;
     final started = ref
         .read(restoreRunProvider.notifier)
-        .start(request, destination, source);
+        .start(request.marking(context.l10n.partialMark), destination, source);
     if (started) context.go(Routes.restore);
   }
 
@@ -344,10 +344,25 @@ class _Actions extends ConsumerWidget {
     );
     final onSource = ref.watch(destinationOnSourceProvider);
     final ready = plan.count > 0 && destination != null && !onSource;
+    final fragile = ref.watch(
+      sessionProvider.select((s) => (s?.progress.unreadableBytes ?? 0) > 0),
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (fragile) ...[
+          NoteWithIcon(
+            icon: Icons.warning_amber_rounded,
+            text: l.fragileDrive,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.45,
+              color: AjianColors.warning,
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         FilledButton(
           onPressed: ready ? () => _restore(context, ref) : null,
           child: Text(

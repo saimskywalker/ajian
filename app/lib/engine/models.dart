@@ -703,6 +703,7 @@ class RestoreRequest {
     required this.selection,
     this.includePartial = false,
     this.layout = RestoreLayout.original,
+    this.partialMark = 'partial',
   });
 
   final String sessionId;
@@ -712,6 +713,19 @@ class RestoreRequest {
   /// Also save chosen partial files, into `_Sebagian`.
   final bool includePartial;
   final RestoreLayout layout;
+
+  /// What stands in brackets in the name of a file that could not be read
+  /// completely, in the user's language.
+  final String partialMark;
+
+  RestoreRequest marking(String partialMark) => RestoreRequest(
+    sessionId: sessionId,
+    query: query,
+    selection: selection,
+    includePartial: includePartial,
+    layout: layout,
+    partialMark: partialMark,
+  );
 }
 
 /// What a restore would do, before anything is written.
@@ -757,6 +771,27 @@ enum SkipReason {
   unreadable,
 }
 
+/// A file that was written with gaps, because the drive could not give all
+/// of it. This is not [Health.partial], which is about what was found.
+class GappedFile {
+  const GappedFile({
+    required this.path,
+    required this.missingBytes,
+    this.startMissing = false,
+  });
+
+  final String path;
+
+  /// How much of it is missing, and zero in the file.
+  final int missingBytes;
+
+  /// Whether the start is missing. Few programs open such a file.
+  final bool startMissing;
+
+  /// The file's name, on whichever system the path is from.
+  String get name => path.substring(path.lastIndexOf(RegExp(r'[/\\]')) + 1);
+}
+
 /// What a restore did.
 class RestoreSummary {
   const RestoreSummary({
@@ -764,14 +799,19 @@ class RestoreSummary {
     required this.verified,
     required this.bytes,
     required this.folder,
+    this.gapped = const [],
     this.skipped = const {},
     this.failure,
   });
 
+  /// Files saved whole, and their size.
   final int saved;
 
-  /// Files read back and hashed after writing.
+  /// Those of them that were read back and compared with the source.
   final int verified;
+
+  /// Files saved with gaps. They count neither as saved nor as verified.
+  final List<GappedFile> gapped;
   final int bytes;
 
   /// The session folder inside the destination.
@@ -791,6 +831,7 @@ class RestoreProgress {
     required this.bytesDone,
     required this.bytesTotal,
     this.currentName,
+    this.retrying = false,
     this.summary,
   });
 
@@ -799,6 +840,9 @@ class RestoreProgress {
   final int bytesDone;
   final int bytesTotal;
   final String? currentName;
+
+  /// Whether the whole files are done, and the damaged ones are read again.
+  final bool retrying;
   final RestoreSummary? summary;
 
   double get fraction =>

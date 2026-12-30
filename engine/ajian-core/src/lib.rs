@@ -3,7 +3,8 @@
 //! [`scan`] runs every stage that can find files on a source and reports
 //! them as they turn up: first what the filesystem still describes, then
 //! what the deep scan finds in free space. [`restore`] copies a found file to another disk and
-//! reads it back to prove the copy is what the source holds.
+//! reads it back to prove the copy is what the source holds. [`rescue`] saves
+//! what can be read of a file that lies on bad places.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +18,7 @@ use ajian_model::{Extent, FoundItem, Kind, Origin, State};
 
 mod content;
 mod names;
+pub mod rescue;
 pub mod restore;
 mod volumes;
 
@@ -57,6 +59,10 @@ pub enum Error {
         /// The file that differs.
         path: PathBuf,
     },
+    /// Too little of a damaged file could be read to keep it.
+    TooDamaged,
+    /// The caller asked to stop. No file was left behind.
+    Stopped,
 }
 
 impl fmt::Display for Error {
@@ -70,6 +76,8 @@ impl fmt::Display for Error {
             Self::OtherVolume { path } => {
                 write!(f, "{} is on another volume than before", path.display())
             }
+            Self::TooDamaged => write!(f, "too little of the file could be read"),
+            Self::Stopped => write!(f, "stopped before the file was done"),
             Self::VerifyFailed { path } => {
                 write!(
                     f,
@@ -88,7 +96,11 @@ impl std::error::Error for Error {
             Self::Fs(error) => Some(error),
             Self::Carve(error) => Some(error),
             Self::Write { error, .. } => Some(error),
-            Self::BadExtents | Self::OtherVolume { .. } | Self::VerifyFailed { .. } => None,
+            Self::BadExtents
+            | Self::OtherVolume { .. }
+            | Self::TooDamaged
+            | Self::Stopped
+            | Self::VerifyFailed { .. } => None,
         }
     }
 }

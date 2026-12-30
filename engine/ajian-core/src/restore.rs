@@ -11,10 +11,10 @@ use ajian_model::FoundItem;
 use crate::{Error, Namer, Result};
 
 /// How much is copied at a time.
-const CHUNK: usize = 1 << 20;
+pub(crate) const CHUNK: usize = 1 << 20;
 
 /// How many names are tried for one file.
-const MAX_NAMES: u32 = 1000;
+pub(crate) const MAX_NAMES: u32 = 1000;
 
 /// Calls `visit` with the item's bytes in file order, in pieces of at most
 /// [`CHUNK`] bytes, and stops early when `visit` returns `false`.
@@ -48,7 +48,7 @@ fn for_each_chunk(
 }
 
 /// Checks that the item's extents lie inside the source and cover its size.
-fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
+pub(crate) fn check_extents(source: &dyn ReadAt, item: &FoundItem) -> Result<()> {
     let mut covered = 0u64;
     for extent in &item.extents {
         let end = extent.end().ok_or(Error::BadExtents)?;
@@ -206,38 +206,57 @@ pub fn restore_on(
         path: dest.to_path_buf(),
         error,
     };
-    let elsewhere = || Error::OtherVolume {
-        path: dest.to_path_buf(),
-    };
-    if let Some(parent) = dest.parent() {
-        // Before anything is made there. The file is checked once more when
-        // it is open: only then can nothing change any more.
-        if let Some(volume) = volume
-            && !volume.leads_here(parent).map_err(write_error)?
-        {
-            return Err(elsewhere());
-        }
-        fs::create_dir_all(parent).map_err(|error| Error::Write {
-            path: parent.to_path_buf(),
-            error,
-        })?;
-    }
+    make_parent(volume, dest)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest)
         .map_err(write_error)?;
-    let outcome = match volume.map_or(Ok(true), |volume| volume.holds(&file)) {
-        Ok(true) => write_and_verify(source, item, dest, &mut file),
-        Ok(false) => Err(elsewhere()),
-        Err(error) => Err(write_error(error)),
-    };
+    let outcome =
+        is_held(volume, &file, dest).and_then(|()| write_and_verify(source, item, dest, &mut file));
     drop(file);
     if outcome.is_err() {
         // Best effort: the error that matters is the one already in hand.
         let _ = fs::remove_file(dest);
     }
     outcome
+}
+
+/// Makes the folder that `dest` goes into, on `volume` only.
+pub(crate) fn make_parent(volume: Option<&Volume>, dest: &Path) -> Result<()> {
+    let Some(parent) = dest.parent() else {
+        return Ok(());
+    };
+    // Before anything is made there. The file is checked once more when it
+    // is open: only then can nothing change any more.
+    if let Some(volume) = volume
+        && !volume.leads_here(parent).map_err(|error| Error::Write {
+            path: dest.to_path_buf(),
+            error,
+        })?
+    {
+        return Err(Error::OtherVolume {
+            path: dest.to_path_buf(),
+        });
+    }
+    fs::create_dir_all(parent).map_err(|error| Error::Write {
+        path: parent.to_path_buf(),
+        error,
+    })
+}
+
+/// Fails unless the open `file`, which is at `dest`, is on `volume`.
+pub(crate) fn is_held(volume: Option<&Volume>, file: &File, dest: &Path) -> Result<()> {
+    match volume.map_or(Ok(true), |volume| volume.holds(file)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::OtherVolume {
+            path: dest.to_path_buf(),
+        }),
+        Err(error) => Err(Error::Write {
+            path: dest.to_path_buf(),
+            error,
+        }),
+    }
 }
 
 fn write_and_verify(
@@ -278,6 +297,12 @@ fn write_and_verify(
         });
     }
 
+    set_modified(item, file);
+    Ok(item.size)
+}
+
+/// Gives `file` the item's modification time when it has one.
+pub(crate) fn set_modified(item: &FoundItem, file: &File) {
     if let Some(modified) = &item.modified
         // The clock's time and what it was ahead of UTC give the moment.
         && let ahead = i64::from(item.modified_offset.unwrap_or(0)).saturating_mul(60)
@@ -287,7 +312,6 @@ fn write_and_verify(
         // A date the destination cannot store is not a failed restore.
         let _ = file.set_modified(time);
     }
-    Ok(item.size)
 }
 
 /// Whether restoring into `dest` would write to the place being recovered:

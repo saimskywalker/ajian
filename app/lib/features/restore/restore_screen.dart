@@ -108,7 +108,17 @@ class _Running extends ConsumerWidget {
           ),
         ),
         const SizedBox(height: 14),
-        Text(l.restoreNote, style: AjianText.muted),
+        if (progress.retrying)
+          Semantics(
+            liveRegion: true,
+            child: NoteWithIcon(
+              icon: Icons.healing_outlined,
+              text: l.restoreRetrying,
+              style: AjianText.muted.copyWith(height: 1.45),
+            ),
+          )
+        else
+          Text(l.restoreNote, style: AjianText.muted),
         const SizedBox(height: 16),
         Align(
           alignment: Alignment.centerLeft,
@@ -121,6 +131,77 @@ class _Running extends ConsumerWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// The files that were saved with gaps, apart from the whole ones: with an
+/// icon and words, not only another colour.
+class _Gapped extends StatelessWidget {
+  const _Gapped({required this.files});
+
+  final List<GappedFile> files;
+
+  /// How many are named; the marks in the names lead to the others.
+  static const _shown = 20;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l10n;
+    final fmt = context.fmt;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AjianColors.partialBg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          NoteWithIcon(
+            icon: Icons.incomplete_circle,
+            text: l.donePartial(fmt.count(files.length)),
+            style: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: AjianColors.partialFg,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            l.donePartialNote,
+            style: const TextStyle(fontSize: 13, height: 1.45),
+          ),
+          for (final file in files.take(_shown)) ...[
+            const SizedBox(height: 8),
+            MergeSemantics(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(file.name, style: AjianText.mono),
+                  Text(
+                    file.startMissing
+                        ? l.partialMissingStart(fmt.bytes(file.missingBytes))
+                        : l.partialMissing(fmt.bytes(file.missingBytes)),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: AjianColors.partialFg,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (files.length > _shown) ...[
+            const SizedBox(height: 8),
+            Text(
+              l.partialMore(fmt.count(files.length - _shown)),
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -163,6 +244,10 @@ class _Finished extends ConsumerWidget {
                   color: AjianColors.intactFg,
                 ),
               ),
+              if (summary.gapped.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                _Gapped(files: summary.gapped),
+              ],
               if (summary.failure case final failure?) ...[
                 const SizedBox(height: 12),
                 Text(
@@ -185,6 +270,13 @@ class _Finished extends ConsumerWidget {
                     height: 1.45,
                     color: AjianColors.warning,
                   ),
+                ),
+              ],
+              if (summary.gapped.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  l.fragileDrive,
+                  style: AjianText.muted.copyWith(height: 1.45),
                 ),
               ],
               const SizedBox(height: 16),

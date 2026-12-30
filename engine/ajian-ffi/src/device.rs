@@ -243,7 +243,15 @@ struct Watched {
     /// `None` where the open file ends with its card.
     #[cfg(any(windows, test))]
     watch: Option<Watch>,
+    /// What goes wrong with the drive, in tests.
+    #[cfg(test)]
+    fault: Mutex<Option<Fault>>,
 }
+
+/// The error of a read of the bytes from the first number up to the second,
+/// if it fails.
+#[cfg(test)]
+pub(crate) type Fault = Box<dyn FnMut(u64, u64) -> Option<io::Error> + Send>;
 
 impl Watched {
     /// Watches the card `identity` names, if it can be changed.
@@ -268,7 +276,12 @@ impl Watched {
             }
             _ => None,
         };
-        Ok(Self { drive, watch })
+        Ok(Self {
+            drive,
+            watch,
+            #[cfg(test)]
+            fault: Mutex::default(),
+        })
     }
 
     #[cfg(not(windows))]
@@ -282,6 +295,8 @@ impl Watched {
             drive,
             #[cfg(test)]
             watch: None,
+            #[cfg(test)]
+            fault: Mutex::default(),
         })
     }
 
@@ -303,6 +318,12 @@ impl Watched {
 
 impl ReadAt for Watched {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        #[cfg(test)]
+        if let Some(fault) = lock(&self.fault).as_mut()
+            && let Some(source) = fault(offset, offset + buf.len() as u64)
+        {
+            return Err(ajian_io::Error::Read { offset, source });
+        }
         #[cfg(any(windows, test))]
         if let Some(watch) = &self.watch {
             let failed = |source| ajian_io::Error::Read { offset, source };
@@ -491,6 +512,35 @@ impl Device {
         Some(replaced)
     }
 
+    /// Whether a read failed with `error` because that place is bad, while
+    /// the drive is there and reads elsewhere. In doubt it is not: who asks
+    /// fills such places with zeros, and a drive that is unplugged, swapped,
+    /// asleep or stuck must never end as a file of zeros.
+    ///
+    /// Three things have to agree: the system's error is one of a bad sector,
+    /// the drive under the name is certainly the same one, and one of the
+    /// places in `good`, which should be readable, gives its data right now.
+    pub(crate) fn is_bad_place(&self, error: &ajian_io::Error, good: &[u64]) -> bool {
+        let ajian_io::Error::Read { source, .. } = error else {
+            return false;
+        };
+        if self.gone() || self.left(error) || !is_bad_sector(source) {
+            return false;
+        }
+        for at in good {
+            // Past the cache: what it remembers says nothing about now.
+            match self.reader.inner().read_at(*at, &mut [0u8; 1]) {
+                // Asked last, so that the answer covers the read.
+                Ok(1) => return self.replaced() == Some(false),
+                Err(error) if self.left(&error) => return false,
+                Ok(_) | Err(_) => {}
+            }
+        }
+        // Nothing reads: maybe it is dying, maybe it has gone already.
+        self.replaced();
+        false
+    }
+
     /// Whether `error` means the device is gone and not that an area of it
     /// is bad; remembers it if so. Some readers answer a pulled card with a
     /// plain I/O error: when the disk no longer knows its own size either,
@@ -518,6 +568,19 @@ fn is_disconnect(error: &io::Error) -> bool {
 #[cfg(windows)]
 fn is_disconnect(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(media::is_disconnect)
+}
+
+/// Whether the system's error can mean a bad place.
+#[cfg(unix)]
+fn is_bad_sector(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EIO)
+}
+
+#[cfg(windows)]
+fn is_bad_sector(error: &io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(ajian_broker::disk::is_bad_sector)
 }
 
 impl ReadAt for Device {
@@ -916,6 +979,13 @@ pub(crate) fn is_open(session: &Path) -> Option<bool> {
 }
 
 /// As if the drive of `session` had been pulled out.
+/// Lets the reads of a session's drive fail as `fault` says, in tests.
+#[cfg(test)]
+pub(crate) fn set_fault(session: &Path, fault: Option<Fault>) {
+    let device = kept(session).unwrap();
+    *lock(&device.reader.inner().inner().fault) = fault;
+}
+
 #[cfg(test)]
 pub(crate) fn pull_out(session: &Path) {
     kept(session).unwrap().gone.store(true, Ordering::Relaxed);
@@ -1154,6 +1224,7 @@ mod tests {
         let watched = Watched {
             drive,
             watch: Some(watch),
+            fault: Mutex::default(),
         };
         device.reader = Cached::new(Aligned::new(watched, 512), CACHE_BLOCK, CACHE_BLOCKS);
         device
@@ -1199,6 +1270,112 @@ mod tests {
         assert_eq!(device.unreadable(), 16);
         assert_eq!(device.read_at(0, &mut buf).unwrap(), 16);
         assert_eq!(device.unreadable(), 0);
+    }
+
+    /// A failed read of `code` that the drive `device` gave at some place.
+    #[cfg(unix)]
+    fn failure(code: i32) -> ajian_io::Error {
+        ajian_io::Error::Read {
+            offset: 4096,
+            source: io::Error::from_raw_os_error(code),
+        }
+    }
+
+    /// Lets every read of `device` fail that touches one of `places`.
+    #[cfg(unix)]
+    fn fail_at(device: &Device, places: &'static [u64], code: i32) {
+        *lock(&device.reader.inner().inner().fault) = Some(Box::new(move |start, end| {
+            let hit = places.iter().any(|at| (start..end).contains(at));
+            hit.then(|| io::Error::from_raw_os_error(code))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_place_is_bad_only_while_the_drive_proves_that_it_is_there() {
+        let folder = Folder::new("bad-place");
+        let device = opened(&folder, 4 * CACHE_BLOCK);
+        let bad = failure(libc::EIO);
+        assert!(device.is_bad_place(&bad, &[0]));
+        // Nothing to prove it with.
+        assert!(!device.is_bad_place(&bad, &[]));
+        // Any one place that reads is enough, and one past the end is none.
+        fail_at(&device, &[0, 8192], libc::EIO);
+        assert!(!device.is_bad_place(&bad, &[0, 8192]));
+        assert!(!device.is_bad_place(&bad, &[0, 1 << 40]));
+        assert!(device.is_bad_place(&bad, &[0, 8192, 65536]));
+        // The cache remembers this place; the drive does not give it now.
+        fail_at(&device, &[], libc::EIO);
+        assert_eq!(device.read_at(8192, &mut [0u8; 16]).unwrap(), 16);
+        fail_at(&device, &[8192], libc::EIO);
+        assert_eq!(device.read_at(8192, &mut [0u8; 16]).unwrap(), 16);
+        assert!(!device.is_bad_place(&bad, &[8192]));
+        assert!(!device.gone());
+
+        // Errors of a drive that is busy, asleep or not to be read now, and
+        // failures that are not from the system.
+        fail_at(&device, &[], libc::EIO);
+        for code in [
+            libc::EBUSY,
+            libc::ETIMEDOUT,
+            libc::EAGAIN,
+            libc::EACCES,
+            libc::EBADF,
+            libc::EINVAL,
+        ] {
+            assert!(!device.is_bad_place(&failure(code), &[0]), "{code}");
+        }
+        for source in [
+            io::Error::other("the drive does not say which card it holds"),
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+        ] {
+            let error = ajian_io::Error::Read { offset: 0, source };
+            assert!(!device.is_bad_place(&error, &[0]), "{error}");
+        }
+        let outside = ajian_io::Error::OutOfBounds {
+            offset: 0,
+            len: 1,
+            size: 0,
+        };
+        assert!(!device.is_bad_place(&outside, &[0]));
+        assert!(!device.gone());
+
+        // That the drive has left may be said by the place that should read.
+        fail_at(&device, &[0], libc::ENXIO);
+        assert!(!device.is_bad_place(&bad, &[0, 65536]));
+        assert!(device.gone());
+        fail_at(&device, &[], libc::EIO);
+        assert!(!device.is_bad_place(&bad, &[0]));
+    }
+
+    /// The error is that of a bad sector, and the open file goes on reading.
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_drive_has_no_bad_places() {
+        let bad = failure(libc::EIO);
+        let folder = Folder::new("bad-swapped");
+        let device = opened(&folder, 4 * CACHE_BLOCK);
+        assert!(device.is_bad_place(&bad, &[0]));
+        fs::rename(device.path(), folder.0.join("away")).unwrap();
+        fs::write(device.path(), vec![1u8; 4 * CACHE_BLOCK]).unwrap();
+        assert!(!device.is_bad_place(&bad, &[0]));
+        assert!(device.gone());
+
+        // A reader that keeps its name, as on Windows.
+        let folder = Folder::new("bad-card");
+        let reader = Slot::new(vec![7u8; 4 * CACHE_BLOCK]);
+        let device = watched(&folder, &reader);
+        assert!(device.is_bad_place(&bad, &[0]));
+        // It does not say which card it holds: no proof.
+        reader.set(|fake| fake.answers = vec![Count::Failed("busy".to_owned()); 8].into());
+        assert!(!device.is_bad_place(&bad, &[0]));
+        assert!(!device.gone());
+        reader.set(|fake| {
+            fake.answers.clear();
+            fake.count += 1;
+        });
+        assert!(!device.is_bad_place(&bad, &[0]));
+        assert!(device.gone());
     }
 
     #[test]

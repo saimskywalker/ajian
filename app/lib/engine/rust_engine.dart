@@ -963,6 +963,7 @@ class RustEngine implements Engine {
             'ids': [for (final item in files) item.id],
             'dest': destination,
             'folder': _folderName(_clock(), session.source.model),
+            'partial_mark': request.partialMark,
           }),
         );
       } on EngineFailure catch (error) {
@@ -1015,13 +1016,14 @@ class RustEngine implements Engine {
               bytesDone: _int(state['bytes_done']),
               bytesTotal: _int(state['bytes_total']),
               currentName: state['current'] as String?,
+              retrying: state['retrying'] == true,
             ),
           );
           return;
         }
+        final results = (state['results'] as List).map(_map).toList();
         if (kDebugMode) {
-          for (final entry in state['results'] as List) {
-            final result = _map(entry);
+          for (final result in results) {
             if (result['error'] case final String error) {
               logError(
                 'an item',
@@ -1040,11 +1042,18 @@ class RustEngine implements Engine {
         finish(
           RestoreSummary(
             saved: saved,
-            // The engine reads every file back and compares it with the
-            // source before it counts the file as saved.
-            verified: saved,
+            verified: _int(state['verified']),
             bytes: _int(state['saved_bytes']),
             folder: folder,
+            gapped: [
+              for (final result in results)
+                if (_int(result['missing']) case final missing when missing > 0)
+                  GappedFile(
+                    path: result['path'] as String,
+                    missingBytes: missing,
+                    startMissing: result['start_missing'] == true,
+                  ),
+            ],
             skipped: {
               ...left,
               if (failed > 0) SkipReason.writeFailed: failed,

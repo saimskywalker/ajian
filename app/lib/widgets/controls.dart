@@ -204,3 +204,27 @@ class SimplePage extends StatelessWidget {
     ),
   );
 }
+
+/// A text with an icon before it that only repeats what the text says.
+class NoteWithIcon extends StatelessWidget {
+  const NoteWithIcon({
+    super.key,
+    required this.icon,
+    required this.text,
+    required this.style,
+  });
+
+  final IconData icon;
+  final String text;
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Icon(icon, size: 20, color: style.color),
+      const SizedBox(width: 8),
+      Expanded(child: Text(text, style: style)),
+    ],
+  );
+}

@@ -101,7 +101,8 @@ dark theme with the same tokens follows before the public release.
   memory may use a cache file, encrypted with a key held in memory and
   deleted on close.
 - **Restored files are exact.** Never scaled or re-encoded: byte-for-byte
-  what was found, verified by hash after writing.
+  what was found, verified by hash after writing. A file with places the
+  drive could not read says "(partial)" in its name and in the summary.
 
 ## 6. Words
 

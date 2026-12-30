@@ -140,6 +140,17 @@ pub fn extents(answer: &[u8]) -> Option<Vec<u32>> {
 /// `ERROR_MEDIA_CHANGED`.
 pub const MEDIA_CHANGED: i32 = 1110;
 
+/// Whether the error `code` of a read can mean a bad place on the drive. Some
+/// readers say the same of a card that was pulled out, so this alone proves
+/// nothing. What a drive says that sleeps, hangs or is busy is not here, such
+/// as ERROR_NOT_READY (21) and ERROR_SEM_TIMEOUT (121).
+#[must_use]
+pub const fn is_bad_sector(code: i32) -> bool {
+    // ERROR_CRC, ERROR_SECTOR_NOT_FOUND, ERROR_DEVICE_HARDWARE_ERROR,
+    // ERROR_IO_DEVICE.
+    matches!(code, 23 | 27 | 483 | 1117)
+}
+
 /// Whether the Windows error `code` says that the device behind a handle is
 /// no longer the one that was opened: it does not exist any more, or its
 /// card was changed or taken out.
@@ -272,6 +283,21 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A code that means both would write zeros for a drive that has gone.
+    #[test]
+    fn bad_sectors_are_told_from_drives_that_are_not_there() {
+        for code in [23, 27, 483, 1117] {
+            assert!(is_bad_sector(code) && !is_disconnect(code), "{code}");
+        }
+        // Not ready, busy, timed out, aborted, access denied, wrong disk,
+        // failing for no reason given, and everything that says it has gone.
+        for code in [
+            21, 170, 121, 1460, 995, 5, 34, 31, 1, 6, 87, 2, 3, 55, 433, 1110, 1112, 1167, 1617,
+        ] {
+            assert!(!is_bad_sector(code), "{code}");
+        }
     }
 
     #[test]

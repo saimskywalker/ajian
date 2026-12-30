@@ -644,6 +644,42 @@
       }
     }
   },
+  "restoreRetrying": "File lain sudah selesai. Sekarang Ajian membaca ulang file di bagian drive yang rusak. Ini bisa lama, dan boleh dibatalkan: yang sudah tersimpan tetap aman.",
+  "partialMark": "sebagian",
+  "donePartial": "{count} file tersimpan sebagian",
+  "@donePartial": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "donePartialNote": "Ada bagian file yang tidak bisa dibaca dari drive. Bagian itu diisi nol, jadi file ini tidak utuh dan mungkin tidak bisa dibuka. Namanya diberi tanda \"(sebagian)\".",
+  "partialMissing": "{size} hilang",
+  "@partialMissing": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "partialMissingStart": "{size} hilang, termasuk awal file: biasanya tidak bisa dibuka",
+  "@partialMissingStart": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "partialMore": "dan {count} file lagi",
+  "@partialMore": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "fragileDrive": "Drive ini punya bagian yang tidak bisa dibaca, dan bisa makin rusak setiap kali dipakai. Pulihkan dulu file yang paling penting.",
   "doneFolder": "Disimpan di",
   "skippedTitle": "Yang tidak ikut disimpan",
   "skipPartial": "{count} file \"Sebagian\" tidak diminta",

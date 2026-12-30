@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use ajian_core::Namer;
+use ajian_core::rescue::{Damaged, Effort, Guard, Rescued, restore_in_part};
 use ajian_core::restore::{Volume, dest_holds_source, restore_into};
 use ajian_io::ReadAt;
 use ajian_session::{ItemId, Session};
@@ -29,6 +30,35 @@ struct FileResult {
     /// Whether that is because the source could not be read; otherwise the
     /// destination is to blame.
     unreadable: bool,
+    /// How many bytes of the written file could not be read, and are zero in
+    /// it. Such a file is not whole, and `path` says so too.
+    missing: u64,
+    /// Whether the start of the file is among them.
+    start_missing: bool,
+}
+
+impl FileResult {
+    fn failed(id: i64, error: String, unreadable: bool) -> Self {
+        Self {
+            id,
+            path: None,
+            error: Some(error),
+            unreadable,
+            missing: 0,
+            start_missing: false,
+        }
+    }
+
+    fn written(id: i64, path: &Path) -> Self {
+        Self {
+            id,
+            path: Some(path.to_string_lossy().into_owned()),
+            error: None,
+            unreadable: false,
+            missing: 0,
+            start_missing: false,
+        }
+    }
 }
 
 /// The state of a restore, as the app polls it.
@@ -41,9 +71,19 @@ pub(crate) struct RestoreState {
     bytes_total: u64,
     /// The file being written.
     current: Option<String>,
-    /// Files written and read back equal to the source.
+    /// Files written whole.
     saved: u64,
     saved_bytes: u64,
+    /// Those of them that were compared with a second reading of the source.
+    /// One that was read only after an error is not read once more.
+    verified: u64,
+    /// Files written with gaps. Not counted in `saved`.
+    partial: u64,
+    /// How many bytes are missing in those.
+    missing_bytes: u64,
+    /// Whether the whole files are done, and the damaged ones are being read
+    /// again.
+    retrying: bool,
     failed: u64,
     /// Those of the failed ones the source could not give.
     unreadable: u64,
@@ -81,23 +121,36 @@ impl RestoreJob {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    fn record(&self, size: u64, result: FileResult, saved: Option<u64>) {
+    /// Notes what became of a file of `size` bytes; `verified` when it was
+    /// compared with the source.
+    fn record(&self, size: u64, result: FileResult, verified: bool) {
         let mut state = lock(&self.state);
         state.files_done = state.files_done.saturating_add(1);
         state.bytes_done = state.bytes_done.saturating_add(size);
-        match saved {
-            Some(bytes) => {
-                state.saved = state.saved.saturating_add(1);
-                state.saved_bytes = state.saved_bytes.saturating_add(bytes);
+        if result.path.is_none() {
+            state.failed = state.failed.saturating_add(1);
+            if result.unreadable {
+                state.unreadable = state.unreadable.saturating_add(1);
             }
-            None => {
-                state.failed = state.failed.saturating_add(1);
-                if result.unreadable {
-                    state.unreadable = state.unreadable.saturating_add(1);
-                }
+        } else if result.missing > 0 {
+            state.partial = state.partial.saturating_add(1);
+            state.missing_bytes = state.missing_bytes.saturating_add(result.missing);
+        } else {
+            state.saved = state.saved.saturating_add(1);
+            state.saved_bytes = state.saved_bytes.saturating_add(size);
+            if verified {
+                state.verified = state.verified.saturating_add(1);
             }
         }
         state.results.push(result);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_current(&self, relative: &Path) {
+        lock(&self.state).current = Some(relative.to_string_lossy().into_owned());
     }
 }
 
@@ -147,6 +200,7 @@ pub(crate) fn start(
     ids: Vec<i64>,
     dest: &Path,
     folder: &str,
+    partial_mark: String,
 ) -> Result<Started> {
     // Before it is opened: nobody may remove it from here on.
     let session_in_use = SessionInUse::new(session_path);
@@ -197,7 +251,11 @@ pub(crate) fn start(
                     device.as_deref(),
                     &session,
                     &ids,
-                    (&target, volume.as_ref()),
+                    Target {
+                        folder: &target,
+                        volume: volume.as_ref(),
+                        mark: &partial_mark,
+                    },
                 )
             }));
             // Before the job says it is done: the app may let go of the drive
@@ -210,7 +268,7 @@ pub(crate) fn start(
                 Err(_) => Some("the restore failed unexpectedly".to_owned()),
             };
             state.current = None;
-            state.cancelled = job.cancel.load(Ordering::Relaxed);
+            state.cancelled = job.is_cancelled();
             state.done = true;
         });
     if let Err(error) = spawned {
@@ -220,14 +278,74 @@ pub(crate) fn start(
     Ok(Started { job: id, folder })
 }
 
+/// Where the files go.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    folder: &'a Path,
+    volume: Option<&'a Volume>,
+    /// The mark in the name of a file with gaps.
+    mark: &'a str,
+}
+
+/// The source, until the restore is cancelled: a large file, or a slow drive,
+/// must not hold that up.
+struct Cancellable<'a> {
+    source: &'a dyn ReadAt,
+    job: &'a RestoreJob,
+}
+
+impl ReadAt for Cancellable<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> ajian_io::Result<usize> {
+        if self.job.is_cancelled() {
+            return Err(ajian_io::Error::Read {
+                offset,
+                source: io::Error::other("the restore was cancelled"),
+            });
+        }
+        self.source.read_at(offset, buf)
+    }
+
+    fn size(&self) -> u64 {
+        self.source.size()
+    }
+}
+
+/// Tells a bad place from a drive that is not there.
+struct Judge<'a> {
+    job: &'a RestoreJob,
+    /// `None` for an image file: nobody can say what its errors mean, so
+    /// nothing is saved in part from one.
+    device: Option<&'a Device>,
+    /// Where the last whole file starts.
+    read_before: Option<u64>,
+}
+
+impl Guard for Judge<'_> {
+    fn is_bad_place(&mut self, error: &ajian_io::Error, good: Option<u64>) -> bool {
+        let Some(device) = self.device else {
+            return false;
+        };
+        let middle = device.size().checked_div(2);
+        let places = [good, self.read_before, Some(0), middle];
+        let places: Vec<u64> = places.into_iter().flatten().collect();
+        !self.job.is_cancelled() && device.is_bad_place(error, &places)
+    }
+
+    fn go_on(&mut self) -> bool {
+        !self.job.is_cancelled()
+    }
+}
+
 /// Restores into the folder of `target`, as long as that is on its volume.
+/// The files that lie on bad places come last: reading those can finish off a
+/// failing drive.
 fn run(
     job: &RestoreJob,
     source: &dyn ReadAt,
     device: Option<&Device>,
     session: &Session,
     ids: &[i64],
-    (target, volume): (&Path, Option<&Volume>),
+    target: Target<'_>,
 ) -> Result<()> {
     // The whole size first, so the progress has an end from the start.
     let mut total = 0u64;
@@ -238,72 +356,131 @@ fn run(
     }
     lock(&job.state).bytes_total = total;
 
+    let source = &Cancellable { source, job };
+    let mut judge = Judge {
+        job,
+        device,
+        read_before: None,
+    };
     let mut namer = Namer::new();
-    for id in ids {
-        if job.cancel.load(Ordering::Relaxed) {
-            break;
+    let mut damaged = Vec::new();
+    for &id in ids {
+        if job.is_cancelled() {
+            return Ok(());
         }
-        let failed = |error: String, unreadable: bool| FileResult {
-            id: *id,
-            path: None,
-            error: Some(error),
-            unreadable,
-        };
-        let item = match session.item(ItemId(*id)) {
+        let item = match session.item(ItemId(id)) {
             Ok(Some(stored)) => stored.item,
             Ok(None) => {
-                job.record(
-                    0,
-                    failed("the session has no such item".to_owned(), true),
-                    None,
-                );
+                let error = "the session has no such item".to_owned();
+                job.record(0, FileResult::failed(id, error, true), false);
                 continue;
             }
             Err(error) => {
-                job.record(0, failed(text(error), true), None);
+                job.record(0, FileResult::failed(id, text(error), true), false);
                 continue;
             }
         };
         if device.is_some_and(Device::gone) {
             // Nothing more can be read; each file says so without a try.
-            job.record(item.size, failed(DISCONNECTED.to_owned(), true), None);
+            let left = FileResult::failed(id, DISCONNECTED.to_owned(), true);
+            job.record(item.size, left, false);
             continue;
         }
-        let mut naming = |relative: &Path| {
-            lock(&job.state).current = Some(relative.to_string_lossy().into_owned());
+        let mut relative = PathBuf::new();
+        let mut naming = |name: &Path| {
+            job.set_current(name);
+            name.clone_into(&mut relative);
         };
         // This never overwrites, and reads the file back to compare it with
         // the source before it reports success.
-        let (path, outcome) = restore_into(volume, source, &item, target, &mut namer, &mut naming);
+        let (path, outcome) = restore_into(
+            target.volume,
+            source,
+            &item,
+            target.folder,
+            &mut namer,
+            &mut naming,
+        );
         match outcome {
-            Ok(bytes) => job.record(
-                item.size,
-                FileResult {
-                    id: *id,
-                    path: Some(path.to_string_lossy().into_owned()),
-                    error: None,
-                    unreadable: false,
-                },
-                Some(bytes),
-            ),
-            Err(error) => {
-                let unreadable = matches!(
-                    error,
-                    ajian_core::Error::Io(_) | ajian_core::Error::BadExtents
-                );
-                let elsewhere = matches!(error, ajian_core::Error::OtherVolume { .. });
-                let error = text(error);
-                job.record(item.size, failed(error.clone(), unreadable), None);
-                if elsewhere {
-                    // What is there now was never checked, and may be the
-                    // drive being read.
-                    return Err(error);
-                }
+            Ok(_) => {
+                judge.read_before = item.extents.first().map(|extent| extent.offset);
+                job.record(item.size, FileResult::written(id, &path), true);
             }
+            // Only this file was cut short, and nothing of it is left.
+            Err(_) if job.is_cancelled() => return Ok(()),
+            Err(ajian_core::Error::Io(error)) if judge.is_bad_place(&error, None) => {
+                damaged.push((id, item.size, relative));
+            }
+            Err(error) => record_failure(job, id, item.size, error)?,
+        }
+    }
+
+    if !damaged.is_empty() {
+        lock(&job.state).retrying = true;
+    }
+    let mut effort = Effort::RESTORE;
+    for (id, size, whole) in damaged {
+        if job.is_cancelled() {
+            return Ok(());
+        }
+        if device.is_some_and(Device::gone) {
+            let left = FileResult::failed(id, DISCONNECTED.to_owned(), true);
+            job.record(size, left, false);
+            continue;
+        }
+        let Ok(Some(stored)) = session.item(ItemId(id)) else {
+            let error = "the session has no such item".to_owned();
+            job.record(size, FileResult::failed(id, error, true), false);
+            continue;
+        };
+        job.set_current(&whole);
+        let file = Damaged {
+            item: &stored.item,
+            folder: target.folder,
+            volume: target.volume,
+            whole: &whole,
+            mark: target.mark,
+        };
+        match restore_in_part(source, file, &mut namer, &mut effort, &mut judge) {
+            Ok(Rescued {
+                path,
+                missing,
+                start_missing,
+            }) => {
+                let result = FileResult {
+                    missing,
+                    start_missing,
+                    ..FileResult::written(id, &path)
+                };
+                job.record(size, result, false);
+            }
+            Err(_) if job.is_cancelled() => return Ok(()),
+            Err(error) => record_failure(job, id, size, error)?,
         }
     }
     if device.is_some_and(Device::gone) {
         return Err(DISCONNECTED.to_owned());
+    }
+    Ok(())
+}
+
+/// Notes why a file was not written. Fails when nothing more may be written.
+fn record_failure(job: &RestoreJob, id: i64, size: u64, error: ajian_core::Error) -> Result<()> {
+    let unreadable = matches!(
+        error,
+        ajian_core::Error::Io(_) | ajian_core::Error::BadExtents | ajian_core::Error::TooDamaged
+    );
+    let elsewhere = matches!(error, ajian_core::Error::OtherVolume { .. });
+    let error = text(error);
+    job.record(
+        size,
+        FileResult::failed(id, error.clone(), unreadable),
+        false,
+    );
+    if elsewhere {
+        // What is there now was never checked, and may be the drive being
+        // read.
+        return Err(error);
     }
     Ok(())
 }
@@ -320,6 +497,14 @@ mod tests {
 
     struct Folder(PathBuf);
 
+    fn to<'a>(folder: &'a Path, volume: Option<&'a Volume>) -> Target<'a> {
+        Target {
+            folder,
+            volume,
+            mark: "partial",
+        }
+    }
+
     impl Drop for Folder {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -334,24 +519,29 @@ mod tests {
     /// A session of a stand-in drive with one item per kilobyte, and the
     /// drive open.
     fn session(name: &str) -> (Folder, PathBuf, Vec<i64>) {
+        session_of(name, 1024)
+    }
+
+    /// As [`session`], with four files of `len` bytes.
+    fn session_of(name: &str, len: u64) -> (Folder, PathBuf, Vec<i64>) {
         let folder =
             std::env::temp_dir().join(format!("ajian-restore-{name}-{}", std::process::id()));
         fs::create_dir_all(folder.join("out")).unwrap();
         fs::create_dir_all(folder.join("card")).unwrap();
         let drive = folder.join("card").join("drive");
-        fs::write(&drive, vec![7u8; 4096]).unwrap();
+        fs::write(&drive, vec![7u8; usize::try_from(4 * len).unwrap()]).unwrap();
         let path = folder.join("one.ajian");
         let info = SourceInfo {
             name: "x".to_owned(),
-            size: 4096,
+            size: 4 * len,
             identifier: format!("{IDENTIFIER_PREFIX}{}", drive.display()),
             started: 0,
         };
         let items: Vec<FoundItem> = (0..4)
             .map(|n| {
                 FoundItem::new(
-                    1024,
-                    vec![Extent::new(n * 1024, 1024)],
+                    len,
+                    vec![Extent::new(n * len, len)],
                     Origin::Filesystem,
                     State::Deleted,
                 )
@@ -385,7 +575,15 @@ mod tests {
         // Even for a destination that would be refused as well.
         for dest in [&folder.0.join("card"), &new] {
             device::pull_out(&path);
-            let refused = start(None, &path, ids.clone(), dest, "Ajian").err();
+            let refused = start(
+                None,
+                &path,
+                ids.clone(),
+                dest,
+                "Ajian",
+                "partial".to_owned(),
+            )
+            .err();
             assert_eq!(refused.as_deref(), Some(device::NOT_OPEN));
             assert!(!new.exists());
             open_drive(&path, &folder.0.join("card").join("drive"));
@@ -415,7 +613,15 @@ mod tests {
             // every time. So this goes on until it was there once.
             while tries < 300 || (protected == 0 && started.elapsed() < Duration::from_secs(30)) {
                 tries += 1;
-                let refused = start(None, &path, ids.clone(), &card, "Ajian").err();
+                let refused = start(
+                    None,
+                    &path,
+                    ids.clone(),
+                    &card,
+                    "Ajian",
+                    "partial".to_owned(),
+                )
+                .err();
                 match refused.as_deref() {
                     Some(device::SAME_DRIVE) => protected += 1,
                     Some(device::NOT_OPEN) => {}
@@ -442,7 +648,15 @@ mod tests {
         let (folder, path, ids) = session("restoring");
         // Enough work to be still at it.
         let many = ids.repeat(5000);
-        let started = start(None, &path, many, &folder.0.join("out"), "Ajian").unwrap();
+        let started = start(
+            None,
+            &path,
+            many,
+            &folder.0.join("out"),
+            "Ajian",
+            "partial".to_owned(),
+        )
+        .unwrap();
         let job = jobs::restore(started.job).unwrap();
         let refused = crate::scan::discard_ended(&path).unwrap_err();
         assert!(refused.contains("still uses"), "{refused}");
@@ -473,7 +687,7 @@ mod tests {
             source.device.as_deref(),
             &opened,
             &ids,
-            (&out, Some(&checked)),
+            to(&out, Some(&checked)),
         );
         assert!(ended.unwrap_err().contains("another volume"));
         let state = job.snapshot();
@@ -492,7 +706,15 @@ mod tests {
             .unwrap()
             .set_len(2048)
             .unwrap();
-        let started = start(None, &path, ids, &folder.0.join("out"), "Ajian").unwrap();
+        let started = start(
+            None,
+            &path,
+            ids,
+            &folder.0.join("out"),
+            "Ajian",
+            "partial".to_owned(),
+        )
+        .unwrap();
         let state = wait(started.job);
         assert_eq!((state.saved, state.failed, state.unreadable), (2, 2, 2));
         assert_eq!(state.error, None);
@@ -516,12 +738,278 @@ mod tests {
             source.device.as_deref(),
             &opened,
             &ids,
-            (&out, None),
+            to(&out, None),
         );
         assert_eq!(ended, Err(DISCONNECTED.to_owned()));
         let state = job.snapshot();
         assert_eq!((state.saved, state.failed, state.unreadable), (0, 4, 4));
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        device::release(&path).unwrap();
+    }
+
+    const MIB: u64 = 1 << 20;
+    /// In the second of four files of a megabyte.
+    const BAD: u64 = MIB + 5000;
+
+    fn job() -> Arc<RestoreJob> {
+        Arc::new(RestoreJob {
+            cancel: AtomicBool::new(false),
+            state: Mutex::default(),
+        })
+    }
+
+    /// Runs `job` to its end on this thread.
+    fn run_here(job: &RestoreJob, path: &Path, ids: &[i64], out: &Path) -> Result<()> {
+        let opened = Session::open(path).unwrap();
+        let source = device::source_of(path, &opened, None).unwrap();
+        run(
+            job,
+            source.reader.as_ref(),
+            source.device.as_deref(),
+            &opened,
+            ids,
+            to(out, None),
+        )
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn error(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    /// The error of a bad sector, on this system.
+    #[cfg(unix)]
+    const BAD_SECTOR: i32 = libc::EIO;
+    #[cfg(windows)]
+    const BAD_SECTOR: i32 = 23;
+
+    fn bad_at(place: u64) -> Option<device::Fault> {
+        Some(Box::new(move |start, end| {
+            (start..end).contains(&place).then(|| error(BAD_SECTOR))
+        }))
+    }
+
+    #[test]
+    fn a_damaged_file_is_saved_last_and_never_said_to_be_whole() {
+        let (folder, path, ids) = session_of("damaged", MIB);
+        device::set_fault(&path, bad_at(BAD));
+        let out = folder.0.join("out");
+        let state = |mark: &str| {
+            let started = start(None, &path, ids.clone(), &out, "Ajian", mark.to_owned()).unwrap();
+            (wait(started.job), PathBuf::from(started.folder))
+        };
+        let (first, into) = state("sebagian");
+        assert_eq!((first.saved, first.verified, first.partial), (3, 3, 1));
+        assert_eq!((first.failed, first.unreadable), (0, 0));
+        assert_eq!((first.missing_bytes, first.saved_bytes), (4096, 3 * MIB));
+        assert_eq!((first.files_done, first.bytes_done), (4, 4 * MIB));
+        assert_eq!(first.error, None);
+        // The damaged one was second, and is dealt with last.
+        let order: Vec<i64> = first.results.iter().map(|result| result.id).collect();
+        assert_eq!(order, [ids[0], ids[2], ids[3], ids[1]]);
+        let last = first.results.last().unwrap();
+        assert_eq!((last.missing, last.start_missing), (4096, false));
+        assert!(last.error.is_none() && !last.unreadable);
+        assert!(first.results[..3].iter().all(|result| result.missing == 0));
+        let saved = last.path.clone().unwrap();
+        assert!(
+            saved.ends_with("file_000000100000 (sebagian).bin"),
+            "{saved}"
+        );
+        let data = fs::read(&saved).unwrap();
+        let zeros: Vec<usize> = (0..data.len()).filter(|at| data[*at] == 0).collect();
+        assert_eq!((zeros[0], zeros.len()), (4096, 4096));
+        assert_eq!(u64::try_from(data.len()).unwrap(), MIB);
+
+        // Once more: another folder, the same outcome, and the first one is
+        // left as it was, whatever a restore that was cut off left there.
+        fs::write(into.join("~ajian-1.tmp"), b"half").unwrap();
+        let before = names(&into);
+        let (again, second) = state("sebagian");
+        assert_ne!(into, second);
+        assert_eq!((again.saved, again.partial), (3, 1));
+        assert_eq!(names(&into), before);
+        assert_eq!(names(&second).len(), 4);
+        assert!(names(&second).contains(&"file_000000100000 (sebagian).bin".to_owned()));
+        device::release(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_reads_at_the_second_try_is_whole_but_not_verified() {
+        let (folder, path, ids) = session_of("second-try", MIB);
+        let mut failures = 3;
+        device::set_fault(
+            &path,
+            Some(Box::new(move |start, end| {
+                let fails = (start..end).contains(&BAD) && failures > 0;
+                failures -= i32::from(fails);
+                fails.then(|| error(BAD_SECTOR))
+            })),
+        );
+        let out = folder.0.join("out");
+        let job = job();
+        assert_eq!(run_here(&job, &path, &ids, &out), Ok(()));
+        let state = job.snapshot();
+        assert_eq!((state.saved, state.verified, state.partial), (4, 3, 0));
+        assert_eq!(state.saved_bytes, 4 * MIB);
+        assert!(names(&out).contains(&"file_000000100000.bin".to_owned()));
+        assert!(!names(&out).iter().any(|name| name.contains("partial")));
+        device::release(&path).unwrap();
+    }
+
+    /// The most important one. At whichever read the drive goes away, and
+    /// however it says so, no file of zeros is made for it.
+    #[test]
+    fn a_drive_that_goes_away_is_never_taken_for_bad_places() {
+        #[cfg(unix)]
+        let codes = [libc::ENXIO, libc::ENODEV, libc::EIO, libc::ETIMEDOUT];
+        #[cfg(windows)]
+        let codes = [55, 433, 1110, 1112, 1167, 1617, 21, 121, 23, 1117];
+        for code in codes {
+            // From the read with this number on nothing comes any more.
+            for from in 0..60u32 {
+                let (folder, path, ids) = session_of(&format!("away-{code}-{from}"), MIB);
+                let mut reads = 0;
+                device::set_fault(
+                    &path,
+                    Some(Box::new(move |start, end| {
+                        reads += 1;
+                        if reads > from {
+                            Some(error(code))
+                        } else {
+                            (start..end).contains(&BAD).then(|| error(BAD_SECTOR))
+                        }
+                    })),
+                );
+                let out = folder.0.join("out");
+                let job = job();
+                let ended = run_here(&job, &path, &ids, &out);
+                let state = job.snapshot();
+                let files = names(&out);
+                assert!(!files.iter().any(|name| name.contains("tmp")), "{files:?}");
+                assert_eq!(files.len() as u64, state.saved + state.partial);
+                for name in &files {
+                    let data = fs::read(out.join(name)).unwrap();
+                    let zeros = data.iter().filter(|byte| **byte == 0).count();
+                    let real = if name.contains("(partial)") { 4096 } else { 0 };
+                    assert_eq!(zeros, real, "{name}, {code} from read {from}");
+                }
+                assert_eq!(state.files_done, 4);
+                // The last file fails or was done before that.
+                assert_eq!(state.partial + state.failed + state.saved, 4);
+                if state.failed > 0 && is_gone_code(code) {
+                    assert_eq!(ended, Err(DISCONNECTED.to_owned()));
+                }
+                device::release(&path).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_gone_code(code: i32) -> bool {
+        [libc::ENXIO, libc::ENODEV].contains(&code)
+    }
+    #[cfg(windows)]
+    fn is_gone_code(code: i32) -> bool {
+        ajian_broker::disk::is_disconnect(code)
+    }
+
+    /// The drive is another one from some read on, and that one has bad
+    /// places as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_is_swapped_is_never_taken_for_bad_places() {
+        for from in 0..40u32 {
+            let (folder, path, ids) = session_of(&format!("swapped-{from}"), MIB);
+            let drive = folder.0.join("card").join("drive");
+            let mut reads = 0;
+            device::set_fault(
+                &path,
+                Some(Box::new(move |start, end| {
+                    let bad = (start..end).contains(&BAD);
+                    if bad {
+                        reads += 1;
+                    }
+                    if bad && reads == from {
+                        fs::rename(&drive, drive.with_extension("away")).unwrap();
+                        fs::write(&drive, vec![1u8; 4 << 20]).unwrap();
+                    }
+                    bad.then(|| error(BAD_SECTOR))
+                })),
+            );
+            let out = folder.0.join("out");
+            let job = job();
+            let ended = run_here(&job, &path, &ids, &out);
+            let state = job.snapshot();
+            if ended.is_err() {
+                assert_eq!(ended, Err(DISCONNECTED.to_owned()));
+                assert_eq!(state.partial, 0, "{from}");
+                assert!(!names(&out).iter().any(|name| name.contains("100000")));
+            } else {
+                // Not swapped at all: fewer reads than that touch the place.
+                assert_eq!((state.saved, state.partial), (3, 1));
+                assert!(from == 0 || from > 5, "{from}");
+            }
+            device::release(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_ends_a_file_at_its_next_read() {
+        // While whole files are copied, and while a damaged one is retried.
+        // The first is in the middle of a file of many reads.
+        for (len, at) in [(4 * MIB, 1), (MIB, 1), (MIB, 4), (MIB, 12), (MIB, 16)] {
+            let (folder, path, ids) = session_of(&format!("cancel-{len}-{at}"), len);
+            let job = job();
+            let (cancelled, reads) = (Arc::clone(&job), Arc::new(Mutex::new(0)));
+            let counted = Arc::clone(&reads);
+            device::set_fault(
+                &path,
+                Some(Box::new(move |start, end| {
+                    let mut reads = lock(&counted);
+                    *reads += 1;
+                    if *reads == at {
+                        cancelled.cancel();
+                    }
+                    (start..end).contains(&BAD).then(|| error(BAD_SECTOR))
+                })),
+            );
+            let out = folder.0.join("out");
+            assert_eq!(run_here(&job, &path, &ids, &out), Ok(()));
+            let state = job.snapshot();
+            assert_eq!((state.partial, state.failed), (0, 0));
+            assert_eq!(names(&out).len() as u64, state.saved);
+            assert!(!names(&out).iter().any(|name| name.contains("tmp")));
+            // At most the one it was in the middle of, past the cache.
+            assert!(*lock(&reads) <= at + 1, "{len} {at}");
+            device::release(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_of_which_nothing_reads_has_failed() {
+        let (folder, path, ids) = session_of("nothing", MIB);
+        device::set_fault(
+            &path,
+            Some(Box::new(|start, end| {
+                (start < 2 * MIB && end > MIB).then(|| error(BAD_SECTOR))
+            })),
+        );
+        let out = folder.0.join("out");
+        let job = job();
+        assert_eq!(run_here(&job, &path, &ids, &out), Ok(()));
+        let state = job.snapshot();
+        assert_eq!((state.saved, state.partial), (3, 0));
+        assert_eq!((state.failed, state.unreadable), (1, 1));
+        assert_eq!(names(&out).len(), 3);
         device::release(&path).unwrap();
     }
 }

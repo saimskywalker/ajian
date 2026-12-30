@@ -321,7 +321,12 @@ the timeline, documents, audio, and the metadata with its source. Previews
 are decoded in a worker and never written to the source.
 
 Restored files are never changed in any way; they are byte-for-byte what was
-found.
+found. The one exception is a file that lies partly on places the drive cannot
+read: what is missing is filled with zeros at its right place, the name says
+`(sebagian)` or `(partial)`, and the file is never counted as whole or
+verified. Such files are read last, with a limit on how often a failing drive
+is asked again. When less than a tenth could be read, or less than half and
+not the start, the file has failed.
 
 ## 8. Rawa Rontek: repair
 

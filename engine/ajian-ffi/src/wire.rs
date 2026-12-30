@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::erase_wire::Part;
 use crate::query::Query;
 
+fn partial_mark() -> String {
+    "partial".to_owned()
+}
+
 /// One request, named by its `method`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
@@ -135,6 +139,10 @@ pub(crate) enum Request {
         dest: PathBuf,
         /// A new folder to make inside `dest` for this restore.
         folder: String,
+        /// What stands in brackets in the name of a file that could not be
+        /// read completely, in the user's language.
+        #[serde(default = "partial_mark")]
+        partial_mark: String,
     },
     RestorePoll {
         job: u64,

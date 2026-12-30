@@ -243,12 +243,14 @@ fn dispatch(request: Request) -> Result<serde_json::Value> {
             ids,
             dest,
             folder,
+            partial_mark,
         } => json(restore::start(
             image.as_deref(),
             &session,
             ids,
             &dest,
             &folder,
+            partial_mark,
         )?),
         Request::RestorePoll { job } => json(jobs::restore(job)?.snapshot()),
         Request::RestoreCancel { job } => {
