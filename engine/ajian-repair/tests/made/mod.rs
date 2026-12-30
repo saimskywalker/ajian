@@ -801,3 +801,29 @@ pub fn many_sets(len: usize) -> Vec<u8> {
     }
     data
 }
+
+/// H.264 media, and how many key frames it has. Each has many slices and
+/// comes after a gap that ends in many units which may stand before a
+/// picture.
+pub fn long_looks(spec: &Spec) -> (Vec<u8>, u32) {
+    let first = make(spec);
+    let mut data = first.data[first.video[0].0..][..first.video[0].1].to_vec();
+    let mut key = Vec::new();
+    for address in 0..1900 {
+        let mut b = Bits::default();
+        b.ue(address).ue(7).ue(0).u(spec.frame_num_bits, 0);
+        b.ue(0).u(6, 0).u(2, 0).se(3).ue(0).se(0).se(0).align(true);
+        key.extend(nal(&[0x65], &[&b.bytes()[..], &[0x55; 250]].concat()));
+    }
+    let keys = 6;
+    for _ in 0..keys {
+        // No gap of the reference ends within the last unit.
+        let units = nal(&[9], &[0xF0]).repeat(75);
+        let last = nal(&[6], &[0xAA; 40]);
+        data.extend(noise(1207 - units.len() - last.len(), 3));
+        data.extend([units, last, key.clone()].concat());
+    }
+    // Room for the work.
+    data.resize(data.len() + (4 << 20), 0);
+    (data, keys)
+}

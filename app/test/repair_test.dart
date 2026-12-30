@@ -26,6 +26,7 @@ Map<String, String> _guesses(AppLocalizations l) => {
   'average_frame_rate': l.rrGuessAverageFrameRate,
   'frame_rate_from_sound': l.rrGuessFrameRateFromSound,
   'settings_not_confirmed': l.rrGuessSettingsNotConfirmed,
+  'settings_disputed': l.rrGuessSettingsDisputed,
   'display_order': l.rrGuessDisplayOrder,
   'no_keyframe': l.rrGuessNoKeyframe,
   'rotation': l.rrGuessRotation,
@@ -252,6 +253,57 @@ void main() {
       expect(find.text(l.rrNoDamage), findsNothing);
     });
 
+    testWidgets('a contradiction is said at the top, in $where', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      final repairer = FakeRepairer();
+      final pickers = RepairPickers(videos: ['/t/in/a.mp4', '/t/other.mp4']);
+      await pumpRepair(
+        tester,
+        repairer,
+        locale: locale,
+        size: size,
+        textScale: scale,
+        pickers: pickers,
+      );
+      await _start(tester, l);
+      repairer.finish(
+        const RepairReport(
+          rebuilt: true,
+          video: (length: Duration(seconds: 65), width: 1920, height: 1080),
+          sound: RepairSound.found,
+          soundLength: Duration(seconds: 65),
+          mediaBytes: 100,
+          usedBytes: 100,
+          outputBytes: 110,
+          guesses: ['constant_frame_rate', 'settings_disputed'],
+        ),
+      );
+      await nextPoll(tester);
+      final warning = find.text(l.rrGuessSettingsDisputed);
+      expect(warning, findsOneWidget);
+      // Right after the title, before anything else is said.
+      double top(Finder finder) => tester.getTopLeft(finder).dy;
+      expect(top(find.text(l.rrDone)), lessThan(top(warning)));
+      expect(top(warning), lessThan(top(find.text(l.rrWatch))));
+      expect(top(warning), lessThan(top(find.text(l.rrNewFile))));
+      // It has a sign beside its colour, and a screen reader says it.
+      expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+      expect(
+        tester.getSemantics(warning),
+        isSemantics(label: l.rrGuessSettingsDisputed, isLiveRegion: true),
+      );
+      // The size is the healthy video's, so it is not stated.
+      expect(find.text(l.rrPictureUnsure('1:05')), findsOneWidget);
+      expect(find.textContaining('1920'), findsNothing);
+      expect(find.text(l.rrNoDamage), findsNothing);
+      expect(find.text(l.rrGuessConstantFrameRate), findsOneWidget);
+      await press(tester, l.rrChooseReference);
+      expect(flowOf(tester).reference, '/t/other.mp4');
+      semantics.dispose();
+    });
+
     testWidgets('every error has its words and a way on, in $where', (
       tester,
     ) async {
@@ -385,6 +437,8 @@ void main() {
     for (final (guess, offered) in [
       ('reference_not_used', true),
       ('rebuild_gives_little', true),
+      ('settings_disputed', true),
+      ('settings_not_confirmed', false),
       ('sound_not_checked', false),
     ]) {
       repairer.finish(
@@ -508,6 +562,8 @@ void main() {
     for (final (guesses, said) in [
       (const <String>[], true),
       (['rotation'], true),
+      (['settings_not_confirmed'], true),
+      (['settings_disputed'], false),
       (['sound_not_checked'], false),
       (['sound_unlike_aac'], false),
       (['video_not_checked'], false),

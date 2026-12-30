@@ -875,7 +875,9 @@ fn build(
         delays,
         sync: (keyframes < u64::from(frames)).then(|| std::mem::take(&mut walked.sync)),
     };
-    if !walked.confirmed || disputed {
+    if disputed {
+        guesses.push(Guess::SettingsDisputed);
+    } else if !walked.confirmed {
         guesses.push(Guess::SettingsNotConfirmed);
     }
     if turned(&track.template).unwrap_or(false) {

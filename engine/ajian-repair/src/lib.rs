@@ -26,7 +26,7 @@
 //! with the input and measured with `ajian-formats`; a file that does not
 //! hold together is removed and reported as an error. What cannot be checked
 //! here is whether the pictures look right, because nothing is decoded: see
-//! [`Guess::SettingsNotConfirmed`].
+//! [`Guess::SettingsNotConfirmed`] and [`Guess::SettingsDisputed`].
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

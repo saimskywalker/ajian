@@ -68,6 +68,12 @@ pub enum Guess {
     /// and codec settings with. If the reference was made with another
     /// picture size, the video will not look right. Decode a frame to know.
     SettingsNotConfirmed,
+    /// Some pictures of the recording come with a picture size or codec
+    /// settings of their own that contradict the reference's. They may be left
+    /// over from an older recording, or the reference is the wrong one and the
+    /// video will not look right. Said instead of
+    /// [`Self::SettingsNotConfirmed`].
+    SettingsDisputed,
     /// The order frames are shown in could not be read; motion may stutter.
     DisplayOrder,
     /// No frame says that decoding can start at it; the first is marked.
@@ -124,6 +130,10 @@ impl fmt::Display for Guess {
             Self::SettingsNotConfirmed => {
                 "picture size and codec settings are the reference's; \
                  the recording itself cannot confirm them"
+            }
+            Self::SettingsDisputed => {
+                "picture size and codec settings are the reference's, but parts of \
+                 the recording say otherwise; the picture may be wrong"
             }
             Self::DisplayOrder => "frames are shown in the order they are stored",
             Self::NoKeyframe => "the first frame is marked as a place to start",

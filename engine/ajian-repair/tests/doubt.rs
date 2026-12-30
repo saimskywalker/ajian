@@ -1013,7 +1013,7 @@ fn remains_of_another_video_never_refuse_a_recording() {
                         // The two beside the damage may be lost with it.
                         assert!(own.count() + 2 >= left.count(), "{name}");
                         assert!(doubts(&report), "{name}");
-                        let warned = report.guesses.contains(&Guess::SettingsNotConfirmed);
+                        let warned = report.guesses.contains(&Guess::SettingsDisputed);
                         // A picture that is cut off may not be recognised. It
                         // is damage then, which the report names.
                         assert!(warned || cut > 0, "{name}: {report:?}");
@@ -1043,7 +1043,7 @@ fn a_recording_is_refused_only_when_most_of_it_speaks_against_the_reference() {
         let reason = |data: &[u8]| match repair(data, Some(&good.data)) {
             Err(Error::ReferenceMismatch(why)) => Some(why),
             Ok((_, report)) => {
-                assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+                assert!(report.guesses.contains(&Guess::SettingsDisputed));
                 None
             }
             Err(other) => panic!("{other}"),
@@ -1238,14 +1238,14 @@ fn an_edge_that_looks_like_a_usual_gap_does_not_refuse_a_recording() {
         let mut data = [old, &noise(1207, 3)].concat();
         data.extend(&own.data[own.video[2].0..own.media.1]);
         let (_, report) = repair(&data, Some(&good.data)).unwrap();
-        assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+        assert!(report.guesses.contains(&Guess::SettingsDisputed));
         // Without anything at the edge, the key frames that follow and have
         // no sets tell the two apart.
         let (own, good) = pair(&Spec { codec, ..SPEC });
         let mut data = old.to_vec();
         data.extend(&own.data[own.video[1].0..own.media.1]);
         let (_, report) = repair(&data, Some(&good.data)).unwrap();
-        assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+        assert!(report.guesses.contains(&Guess::SettingsDisputed));
     }
 }
 
@@ -1355,7 +1355,37 @@ fn settings_that_change_do_not_refuse_the_part_before() {
             for (have, &(at, len)) in samples(&file, 0).iter().zip(&first.video) {
                 assert!(*have == &first.data[at..at + len]);
             }
-            assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+            assert!(report.guesses.contains(&Guess::SettingsDisputed));
+        }
+    }
+}
+
+#[test]
+fn sets_only_before_the_first_key_frame_give_the_warning() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        for group in [300, 60, 12] {
+            let spec = Spec {
+                group,
+                frames: 300,
+                ..small(codec)
+            };
+            let first = make(&spec);
+            let rest = make(&Spec {
+                sets_inside: false,
+                ..spec
+            });
+            let mut data = first.data[first.video[0].0..][..first.video[0].1].to_vec();
+            data.extend(&rest.data[rest.video[0].0 + rest.video[0].1..rest.media.1]);
+            let good = make(&Spec { codec, ..SPEC });
+            match repair(&data, Some(&good.data)) {
+                Ok((_, report)) => {
+                    assert!(report.guesses.contains(&Guess::SettingsDisputed));
+                    assert!(!report.guesses.contains(&Guess::SettingsNotConfirmed));
+                }
+                // With one key frame, nothing says that it may be right.
+                Err(Error::ReferenceMismatch(_)) => assert_eq!(group, 300, "{codec:?}"),
+                Err(error) => panic!("{codec:?} {group}: {error}"),
+            }
         }
     }
 }
@@ -1396,6 +1426,94 @@ fn remains_do_not_replace_the_picture_parameter_sets() {
         Some(&&made.data[last.0..last.0 + last.1])
     );
     assert!(samples(&file, 0).len() >= 47);
+}
+
+#[test]
+fn old_key_frames_at_uneven_distances_do_not_refuse_a_recording() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let old = make(&small(codec));
+        let old = &old.data[old.video[0].0..][..old.video[0].1];
+        let sizes = Spec {
+            codec,
+            audio: Audio::None,
+            other: 1200,
+            other_varies: 20,
+            frames: 300,
+            group: 300,
+            ..SPEC
+        };
+        let own = make(&sizes);
+        let good = make(&Spec {
+            frames: 600,
+            seed: 9,
+            ..sizes
+        });
+        // Each old key frame ends in a gap like many others. The last places
+        // are nearly even, but not even enough.
+        for places in [[0, 100, 250], [0, 2, 152], [0, 100, 224]] {
+            let mut data = Vec::new();
+            for (i, place) in places.into_iter().enumerate() {
+                let next = places.get(i + 1);
+                let end = next.map_or(own.media.1, |&next| own.video[next].0);
+                data.extend([old, &noise(1207, 3)].concat());
+                data.extend(&own.data[own.video[place + 2].0.min(end)..end]);
+            }
+            let (_, report) = repair(&data, Some(&good.data))
+                .unwrap_or_else(|error| panic!("{codec:?} {places:?}: {error}"));
+            assert!(report.guesses.contains(&Guess::SettingsDisputed));
+        }
+    }
+}
+
+#[test]
+fn a_recording_is_not_said_to_contradict_when_it_does_not() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let (made, good) = pair(&Spec { codec, ..SPEC });
+        let (_, report) = repair(&made.headless(), Some(&good.data)).unwrap();
+        assert!(report.guesses.contains(&Guess::SettingsNotConfirmed));
+        assert!(!report.guesses.contains(&Guess::SettingsDisputed));
+    }
+}
+
+#[test]
+fn looking_back_from_a_key_frame_can_be_stopped() {
+    let sizes = Spec {
+        audio: Audio::None,
+        other: 1200,
+        other_varies: 20,
+        ..SPEC
+    };
+    let good = make(&Spec {
+        frames: 600,
+        ..sizes
+    });
+    let (data, keys) = made::long_looks(&sizes);
+    let size = data.len() as u64;
+    let (broken, good) = (MemSource::new(data), MemSource::new(good.data));
+    let mut asked = 0;
+    let _ = Plan::new(&broken, Some(&good), &Limits::default(), &mut |progress| {
+        asked += u32::from(progress.total == size);
+        tools::go(progress)
+    });
+    // Between two frames alone, it would be asked once for each.
+    assert!(
+        asked > 2 * keys,
+        "asked {asked} times for {keys} key frames"
+    );
+}
+
+#[test]
+fn a_damaged_first_box_is_not_copied() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let (made, good) = pair(&Spec { codec, ..SPEC });
+        for size in [8, 10, 15] {
+            let mut data = made.cut(made.media.1 - made.media.0);
+            assert_eq!(&data[4..8], b"ftyp");
+            data[..4].copy_from_slice(&u32::to_be_bytes(size));
+            let (file, _) = repair(&data, Some(&good.data)).unwrap();
+            assert_eq!(&file[..16], &good.data[..16], "{codec:?} {size}");
+        }
+    }
 }
 
 #[test]

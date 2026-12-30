@@ -779,6 +779,14 @@
       }
     }
   },
+  "rrPictureUnsure": "Gambar: {length}. Ukurannya belum pasti.",
+  "@rrPictureUnsure": {
+    "placeholders": {
+      "length": {
+        "type": "String"
+      }
+    }
+  },
   "rrNoPicture": "Gambar: tidak ada di file baru.",
   "rrSound": "Suara: {length}",
   "@rrSound": {
@@ -826,6 +834,7 @@
   "rrGuessAverageFrameRate": "Kecepatan gambar di video sehat berubah-ubah, jadi dipakai rata-ratanya. Gerakan bisa terlalu cepat atau lambat.",
   "rrGuessFrameRateFromSound": "Kecepatan gambar dipilih supaya gambar sama panjang dengan suaranya. Gerakan bisa terlalu cepat atau lambat.",
   "rrGuessSettingsNotConfirmed": "Ukuran dan pengaturan gambar diambil dari video sehat. Rekaman ini tidak bisa memastikannya. Kalau aslinya berbeda, gambarnya akan kacau.",
+  "rrGuessSettingsDisputed": "Beberapa bagian rekaman ini menunjukkan ukuran gambar atau pengaturan yang berbeda dari video sehat. Gambarnya bisa salah. Simpan video yang rusak dan coba video sehat lain.",
   "rrGuessDisplayOrder": "Urutan tampil gambar tidak terbaca. Gerakan bisa tersendat.",
   "rrGuessNoKeyframe": "Tidak ada gambar yang pasti bisa menjadi awal. Bagian awal bisa tampak kacau atau tidak muncul.",
   "rrGuessRotation": "Arah gambar mengikuti video sehat. Kalau kameranya dipegang berbeda, gambarnya bisa miring atau terbalik.",

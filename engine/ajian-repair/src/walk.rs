@@ -210,6 +210,24 @@ pub(crate) fn walk(
     Ok((walker.out, walker.video))
 }
 
+/// The distance that most of `spacings` have, if they are regular. There have
+/// to be two, and up to three have to agree. Of more, a third may differ: a
+/// key frame can be lost, or be added where the picture changes.
+fn regular(spacings: &mut [usize]) -> Option<usize> {
+    spacings.sort_unstable();
+    let count = spacings.len();
+    let usual = *spacings.get(count >> 1).filter(|_| count >= 2)?;
+    let near = |&&spacing: &&usize| spacing <= most_near(usual) && usual <= most_near(spacing);
+    let odd = count.saturating_sub(spacings.iter().filter(near).count());
+    let allowed = if count > 3 { count / 3 } else { 0 };
+    (odd <= allowed).then_some(usual)
+}
+
+/// The longest distance that still counts as the same as `spacing`.
+fn most_near(spacing: usize) -> usize {
+    spacing.saturating_add(spacing >> 3)
+}
+
 /// The nearest number to `last` with these low bits (H.264 8.2.1.1, H.265
 /// 8.3.1).
 fn nearest(last: i64, value: u32, bits: u32) -> i64 {
@@ -295,7 +313,7 @@ impl<'r> Walker<'r, '_, '_, '_> {
             let mut cut = false;
             match self.video.sample_at(self.reader, pos, end) {
                 Found::Sample(sample) => {
-                    self.push_video(pos, &sample);
+                    self.push_video(pos, &sample, end)?;
                     pos = pos.saturating_add(sample.size);
                     continue;
                 }
@@ -392,7 +410,8 @@ impl<'r> Walker<'r, '_, '_, '_> {
         self.out.drifts |= lead < least.saturating_sub(slack) || lead > most.saturating_add(slack);
     }
 
-    fn push_video(&mut self, offset: u64, sample: &Sample) {
+    /// Takes the frame at `offset`, in media that ends at `end`.
+    fn push_video(&mut self, offset: u64, sample: &Sample, end: u64) -> Result<(), Error> {
         if std::mem::take(&mut self.out.cut) {
             // The frame that was cut off is not the last one after all.
             self.account(Fit::Unknown, 0);
@@ -421,7 +440,7 @@ impl<'r> Walker<'r, '_, '_, '_> {
         if picture.sync && !self.theirs && !self.skipped {
             // A recording that has its sets in the media has them here. Right
             // after damage they may be lost.
-            self.look_back(offset, sample);
+            self.look_back(offset, sample, end)?;
             if !self.theirs {
                 self.end_stretch(false);
                 self.own_key = true;
@@ -483,20 +502,27 @@ impl<'r> Walker<'r, '_, '_, '_> {
             self.out.sync.push(number);
         }
         self.push_run(false, offset, 1, sample.size);
+        Ok(())
     }
 
     /// Looks for sets right before the key frame at `offset`. They may have
     /// been taken for the end of the sound or of other data.
-    fn look_back(&mut self, offset: u64, sample: &Sample) {
+    fn look_back(&mut self, offset: u64, sample: &Sample, end: u64) -> Result<(), Error> {
         if sample.agrees {
-            return;
+            return Ok(());
         }
-        let end = offset.saturating_add(sample.size);
+        let next = offset.saturating_add(sample.size);
         let from = self.ended.max(offset.saturating_sub(SETS));
         for at in from..offset {
-            self.video.sample_at(self.reader, at, end);
+            // A picture of many slices is read again from every unit here.
+            self.tell(offset, end)?;
+            if self.reader.spent() {
+                break;
+            }
+            self.video.sample_at(self.reader, at, next);
         }
         self.dispute(from, offset, Fit::Known, 0);
+        Ok(())
     }
 
     /// Starts counting the display order again.
@@ -890,13 +916,9 @@ impl<'r> Walker<'r, '_, '_, '_> {
     /// frames of one recording, and the frames between them are too. Where
     /// they are not, only the frames before such a gap are disputed.
     fn judge_loose(&mut self) {
-        self.spacings.sort_unstable();
-        let middle = self.spacings.get(self.spacings.len() >> 1).copied();
-        let usual = middle
-            .filter(|_| self.spacings.len() >= 2)
-            .map_or(0, |usual| usual.saturating_add(usual >> 2));
+        let usual = regular(&mut self.spacings);
         for &(frames, sure) in &self.loose {
-            if frames > usual {
+            if usual.is_none_or(|usual| frames > most_near(usual)) {
                 let free = frames.saturating_sub(sure);
                 self.out.undisputed = self.out.undisputed.saturating_add(free);
             }

@@ -7,8 +7,8 @@ use crate::reader::{Reader, to_u64};
 
 /// How many boxes are walked at the top level.
 const MAX_TOP_BOXES: u32 = 1 << 16;
-/// The largest `ftyp` box that is copied.
-const MAX_FTYP: u64 = 4096;
+/// The sizes of an `ftyp` box that is copied. A smaller one cannot be whole.
+const FTYP: std::ops::RangeInclusive<u64> = 16..=4096;
 /// How far from the end of the file a lost index is looked for.
 const TAIL: u64 = 64 << 20;
 /// How much of it is searched at a time.
@@ -92,7 +92,7 @@ pub(crate) fn locate(
             }
             break;
         };
-        if &kind == b"ftyp" && len <= MAX_FTYP && parts.ftyp.is_empty() {
+        if &kind == b"ftyp" && FTYP.contains(&len) && parts.ftyp.is_empty() {
             parts.ftyp = read(reader, pos, len);
         } else if &kind == b"moov" && parts.movie.is_none() {
             parts.movie = index(

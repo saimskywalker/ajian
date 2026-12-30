@@ -333,14 +333,22 @@ For an MP4 or MOV without a usable index:
   refused for this only when no set in the recording says the same as its own,
   and either every part with frames starts with such a picture, or the first
   part does, there are at least two such pictures, and more than three quarters
-  of all frames lie in such parts. In every other case the file is written, with
-  the doubt in the report.
+  of all frames lie in such parts. In every other case the file is written, and
+  the report says `SettingsDisputed` instead of `SettingsNotConfirmed`: parts of
+  the recording contradict the reference, so the picture may be wrong. The app
+  says this next to the title, does not state the picture size as a fact, and
+  offers to try another healthy video.
+- A recording of another size that has its sets only before its first key frame
+  looks the same as a good one behind the remains of an older one. It is written
+  with that warning, however many key frames it has.
 - Between the frames may lie data whose size changes all the time, such as
   measurements or sound of a kind that is not known. A gap of that kind may hide
   where an older recording ends. The frames behind it then count against the
   reference only when at least three pictures speak against it, at regular
-  distances. So a recording of another size may only get the warning when it has
-  few key frames, or when it is damaged.
+  distances: up to three distances must all be within an eighth of the middle
+  one, and of more than three at least two thirds. So a recording of another
+  size may only get the warning when it has few key frames, or when it is
+  damaged.
 - A good recording without a set that agrees with the reference can still be
   refused for what is left of an older one at its start, in three cases. The
   leftovers end exactly where one of its frames ends, or before a gap or sound
