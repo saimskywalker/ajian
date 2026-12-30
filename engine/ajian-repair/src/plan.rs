@@ -170,7 +170,8 @@ impl Plan {
         } else {
             parts.ftyp.clone()
         };
-        build(learned, walked, &parts.media, head)
+        let disputed = video.conflict.is_some();
+        build(learned, walked, &parts.media, head, disputed)
     }
 
     /// What the repaired file will be. True once [`Plan::check`] passed.
@@ -667,19 +668,27 @@ fn matches_reference(
     reader: &mut Reader<'_>,
     parts: &Parts,
 ) -> Result<(), Error> {
-    let mismatch = |why: String| Err(Error::ReferenceMismatch(why));
+    // Where the recording starts with a picture that contradicts the
+    // reference, that is the clearest reason for whatever else speaks against
+    // it.
+    let conflict = video.conflict.as_ref().filter(|_| !walked.agrees);
+    let starts = walked.starts_disputed == Some(true);
+    let clearest = conflict.filter(|_| starts);
+    let mismatch = |why: String| {
+        let why = clearest.map_or(why, |conflict| conflict.why.clone());
+        Err(Error::ReferenceMismatch(why))
+    };
     let frames = walked.video_sizes.len();
-    if let Some((width, height)) = video.conflict
-        && !walked.confirmed
-    {
-        let (own_width, own_height) = reference.video.dimensions();
-        return mismatch(if (width, height) == (own_width, own_height) {
-            "the recording was made with other codec settings".to_owned()
-        } else {
-            format!(
-                "the recording is {width}x{height}, but the reference is {own_width}x{own_height}"
-            )
-        });
+    // Damaged places and space that was reserved may hold parts of another
+    // video, whose sets say nothing about this recording. It is refused only
+    // when they cannot be from there: when nothing else is found, or when the
+    // recording starts with them, there are several, and they come with more
+    // than three quarters of the frames. Otherwise the report has a doubt.
+    if let Some(conflict) = conflict {
+        let most = walked.undisputed.saturating_mul(4) < frames;
+        if walked.undisputed == 0 || (conflict.pictures >= 2 && starts && most) {
+            return mismatch(conflict.why.clone());
+        }
     }
     if frames == 0 {
         let video = parts.media.iter().any(|&(at, _)| any_video(reader, at));
@@ -689,7 +698,7 @@ fn matches_reference(
                     .to_owned(),
             )
         } else if reader.spent() {
-            mismatch("no frame of the recording can be read with it".to_owned())
+            mismatch("no video was found that fits it, and there may be none".to_owned())
         } else {
             Err(Error::NoVideo)
         };
@@ -709,12 +718,14 @@ fn matches_reference(
     Ok(())
 }
 
-/// Builds the plan for a recording whose media was walked.
+/// Builds the plan for a recording whose media was walked. `disputed` says that
+/// some of it needs other settings than the reference's.
 fn build(
     reference: Reference,
     mut walked: Walked,
     ranges: &[(u64, u64)],
     head: Vec<u8>,
+    disputed: bool,
 ) -> Result<Plan, Error> {
     let lost = || Error::CheckFailed("its index could not be written".to_owned());
     let mut guesses = Vec::new();
@@ -864,7 +875,9 @@ fn build(
         delays,
         sync: (keyframes < u64::from(frames)).then(|| std::mem::take(&mut walked.sync)),
     };
-    if !walked.confirmed {
+    if disputed {
+        guesses.push(Guess::SettingsDisputed);
+    } else if !walked.confirmed {
         guesses.push(Guess::SettingsNotConfirmed);
     }
     if turned(&track.template).unwrap_or(false) {

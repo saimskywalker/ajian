@@ -59,6 +59,35 @@ class RepairNoticeText extends ConsumerWidget {
   }
 }
 
+/// A warning that must not be missed: with a sign, a frame and bold text, so
+/// that it does not depend on its colour.
+class RepairWarning extends StatelessWidget {
+  const RepairWarning(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      border: Border.all(color: AjianColors.warning, width: 1.5),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(
+          Icons.warning_amber_rounded,
+          size: 22,
+          color: AjianColors.warning,
+        ),
+        const SizedBox(width: 10),
+        Expanded(child: EraseNotice(text)),
+      ],
+    ),
+  );
+}
+
 /// The title of a part of a card.
 class RepairLabel extends StatelessWidget {
   const RepairLabel(this.text, {super.key});

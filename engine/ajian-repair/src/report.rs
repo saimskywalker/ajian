@@ -68,6 +68,12 @@ pub enum Guess {
     /// and codec settings with. If the reference was made with another
     /// picture size, the video will not look right. Decode a frame to know.
     SettingsNotConfirmed,
+    /// Some pictures of the recording come with a picture size or codec
+    /// settings of their own that contradict the reference's. They may be left
+    /// over from an older recording, or the reference is the wrong one and the
+    /// video will not look right. Said instead of
+    /// [`Self::SettingsNotConfirmed`].
+    SettingsDisputed,
     /// The order frames are shown in could not be read; motion may stutter.
     DisplayOrder,
     /// No frame says that decoding can start at it; the first is marked.
@@ -90,9 +96,9 @@ pub enum Guess {
     /// How far apart sound and picture start in the reference could not be
     /// kept, because the recording does not say when they started.
     SoundStart,
-    /// The recording's own index fits only the start, and the reference does
-    /// not fit the recording or cannot be used, so only the start was kept.
-    /// There may be more in the recording.
+    /// The recording's own index fits only the start, and no new index could
+    /// be built with the reference, because that does not fit or for another
+    /// reason. Only the start was kept. There may be more in the recording.
     ReferenceNotUsed,
     /// The recording's own index fits only the start. That was kept, because
     /// a rebuild with the reference does not give clearly more, or only with
@@ -125,6 +131,10 @@ impl fmt::Display for Guess {
                 "picture size and codec settings are the reference's; \
                  the recording itself cannot confirm them"
             }
+            Self::SettingsDisputed => {
+                "picture size and codec settings are the reference's, but parts of \
+                 the recording say otherwise; the picture may be wrong"
+            }
             Self::DisplayOrder => "frames are shown in the order they are stored",
             Self::NoKeyframe => "the first frame is marked as a place to start",
             Self::Rotation => "the picture is turned as in the reference",
@@ -141,7 +151,7 @@ impl fmt::Display for Guess {
             Self::SoundStart => "sound and picture may not start as far apart as in the reference",
             Self::ReferenceNotUsed => {
                 "only the start that the recording's own index fits is kept, \
-                 because the reference does not match or cannot be used; \
+                 because no new index could be built with the reference; \
                  there may be more"
             }
             Self::RebuildGivesLittle => {

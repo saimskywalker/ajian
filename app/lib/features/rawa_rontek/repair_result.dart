@@ -27,6 +27,12 @@ class RepairDone extends ConsumerWidget {
     'sound_unlike_aac',
   };
 
+  /// The recording contradicts the healthy video. Said at the top, not in the
+  /// list of doubts.
+  static const _disputed = 'settings_disputed';
+
+  bool get _isDisputed => report.guesses.contains(_disputed);
+
   /// How much of the recording is in the new file. Rounded down, so that all
   /// of it is only said when it is.
   static String _part(int used, int total) =>
@@ -34,7 +40,9 @@ class RepairDone extends ConsumerWidget {
 
   List<String> _facts(AppLocalizations l, Fmt fmt) => [
     report.rebuilt ? l.rrRebuilt : l.rrKept,
-    if (report.video case final video?)
+    if (report.video case final video? when _isDisputed)
+      l.rrPictureUnsure(fmt.clock(video.length))
+    else if (report.video case final video?)
       l.rrPicture(fmt.clock(video.length), '${video.width}', '${video.height}')
     else
       l.rrNoPicture,
@@ -52,7 +60,9 @@ class RepairDone extends ConsumerWidget {
     if (report.usedBytes < report.mediaBytes) l.rrShareRest,
     if (report.damagedPlaces > 0)
       l.rrDamaged(fmt.count(report.damagedPlaces))
-    else if (!report.stoppedEarly && !report.guesses.any(_unchecked.contains))
+    else if (!report.stoppedEarly &&
+        !_isDisputed &&
+        !report.guesses.any(_unchecked.contains))
       l.rrNoDamage,
     if (report.lastFrameCut) l.rrCut,
     if (report.stoppedEarly) l.rrStoppedEarly,
@@ -75,10 +85,13 @@ class RepairDone extends ConsumerWidget {
         report.damagedPlaces > 0 &&
         report.usedBytes < report.mediaBytes;
     final anotherMayHelp = report.guesses.any(
-      const {'reference_not_used', 'rebuild_gives_little'}.contains,
+      const {_disputed, 'reference_not_used', 'rebuild_gives_little'}.contains,
     );
     // Two that are newer than this version read the same.
-    final doubts = {for (final guess in report.guesses) guessText(l, guess)};
+    final doubts = {
+      for (final guess in report.guesses)
+        if (guess != _disputed) guessText(l, guess),
+    };
     return ErasePage(
       title: 'Rawa Rontek',
       mark: repairMark,
@@ -94,6 +107,10 @@ class RepairDone extends ConsumerWidget {
               Text(l.simulatedWrite, style: AjianText.muted),
             ],
             const SizedBox(height: 10),
+            if (_isDisputed) ...[
+              RepairWarning(guessText(l, _disputed)),
+              const SizedBox(height: 10),
+            ],
             EraseNotice(l.rrWatch),
             const SizedBox(height: 18),
             RepairLabel(l.rrNewFile),

@@ -88,7 +88,7 @@ pub enum Audio {
     Opus,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Spec {
     pub codec: Codec,
     pub audio: Audio,
@@ -104,6 +104,9 @@ pub struct Spec {
     pub slices: u32,
     /// Parameter sets before every keyframe.
     pub sets_inside: bool,
+    /// Those sets come with another one for half the size, under a number
+    /// that no frame uses.
+    pub spare_set: bool,
     /// The number of the picture parameter set the frames use. Only 0 is in
     /// the index; others come with `sets_inside`.
     pub pps_id: u32,
@@ -113,6 +116,19 @@ pub struct Spec {
     /// Offsets are 64 bits long.
     pub long_offsets: bool,
     pub frame_num_bits: u32,
+    /// Frames from one key frame to the next.
+    pub group: usize,
+    /// The picture parameter sets of an H.264 recording say that pictures
+    /// are coded another way, which the slices then keep to.
+    pub plain_coding: bool,
+    /// The key frames of an H.265 recording do not start the numbers again.
+    pub open_groups: bool,
+    /// Bits without a meaning in the slices of an H.265 recording.
+    pub extra_bits: usize,
+    /// Frames in a video chunk.
+    pub per_chunk: usize,
+    /// The profile that an H.264 recording names.
+    pub profile: u32,
     /// Bytes of a third, unknown track after every video chunk.
     pub other: usize,
     /// How much more some chunks of that track have, up to this.
@@ -146,10 +162,17 @@ pub const SPEC: Spec = Spec {
     sound_late: 0,
     slices: 1,
     sets_inside: false,
+    spare_set: false,
     pps_id: 0,
     trailing_units: false,
     long_offsets: false,
     frame_num_bits: 4,
+    profile: 77,
+    group: 12,
+    plain_coding: false,
+    open_groups: false,
+    extra_bits: 0,
+    per_chunk: PER_CHUNK,
     other: 0,
     other_varies: 0,
     other_every: 1,
@@ -166,12 +189,12 @@ const PCM_PER_CHUNK: usize = 1600;
 /// Frames in a video chunk.
 pub const PER_CHUNK: usize = 2;
 
-fn avc_sps(spec: &Spec) -> Vec<u8> {
+fn avc_sps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
-    b.u(8, 77)
+    b.u(8, spec.profile)
         .u(8, 0)
         .u(8, 40)
-        .ue(0)
+        .ue(id)
         .ue(spec.frame_num_bits - 4);
     b.ue(0).ue(2).ue(1).u(1, 0);
     b.ue(spec.width / 16 - 1).ue(spec.height / 16 - 1);
@@ -179,11 +202,11 @@ fn avc_sps(spec: &Spec) -> Vec<u8> {
     nal(&[0x67], &b.bytes())
 }
 
-fn avc_pps(id: u32) -> Vec<u8> {
+fn avc_pps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
     b.ue(id)
         .ue(0)
-        .u(1, 1)
+        .u(1, u32::from(!spec.plain_coding))
         .u(1, 0)
         .ue(0)
         .ue(0)
@@ -201,7 +224,7 @@ fn avc_pps(id: u32) -> Vec<u8> {
     nal(&[0x68], &b.bytes())
 }
 
-fn hevc_sps(spec: &Spec) -> Vec<u8> {
+fn hevc_sps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
     b.u(4, 0).u(3, 0).u(1, 1);
     b.u(8, 1)
@@ -209,7 +232,7 @@ fn hevc_sps(spec: &Spec) -> Vec<u8> {
         .u(32, 0x9000_0000)
         .u(16, 0)
         .u(8, 120);
-    b.ue(0)
+    b.ue(id)
         .ue(1)
         .ue(spec.width)
         .ue(spec.height)
@@ -221,13 +244,13 @@ fn hevc_sps(spec: &Spec) -> Vec<u8> {
     nal(&[0x42, 1], &b.bytes())
 }
 
-fn hevc_pps(id: u32) -> Vec<u8> {
+fn hevc_pps(spec: &Spec, id: u32) -> Vec<u8> {
     let mut b = Bits::default();
     b.ue(id)
         .ue(0)
         .u(1, 0)
         .u(1, 0)
-        .u(3, 0)
+        .u(3, spec.extra_bits as u32)
         .u(8, 0x55)
         .align(true);
     nal(&[0x44, 1], &b.bytes())
@@ -276,10 +299,13 @@ fn frame(
                 } else if !b_frame {
                     b.u(1, 0);
                 }
-                if !key {
+                if !key && !spec.plain_coding {
                     b.ue(0);
                 }
-                b.se(3).ue(0).se(0).se(0).align(true);
+                b.se(3).ue(0).se(0).se(0);
+                if !spec.plain_coding {
+                    b.align(true);
+                }
                 vec![if key {
                     0x65
                 } else if b_frame {
@@ -298,13 +324,23 @@ fn frame(
                     let blocks = spec.width.div_ceil(64) * spec.height.div_ceil(64);
                     b.u((blocks - 1).ilog2() + 1, blocks / spec.slices * slice);
                 }
+                for _ in 0..spec.extra_bits {
+                    b.u(1, 0);
+                }
                 b.ue(if key { 2 } else { u32::from(!b_frame) });
-                if !key {
-                    b.u(8, shown % 256);
+                let first = if spec.open_groups {
+                    number / spec.group * spec.group
+                } else {
+                    0
+                };
+                if !key || spec.open_groups {
+                    b.u(8, (first as u32 + shown) % 256);
                 }
                 b.u(1, 1).align(false);
                 vec![
-                    if key {
+                    if key && spec.open_groups {
+                        21 << 1
+                    } else if key {
                         19 << 1
                     } else if b_frame {
                         0
@@ -484,17 +520,25 @@ pub fn make(spec: &Spec) -> Made {
     let (mut video, mut sound, mut other) = (Vec::new(), Vec::new(), Vec::new());
     let mut sync = Vec::new();
     let mut delays = Vec::new();
-    // Groups of 12 frames: I, then P and B in turn when there are B-frames.
+    // Groups of frames, usually 12: I, then P and B in turn when there are B-frames.
     let mut frame_num = 0;
     let sets: Vec<Vec<u8>> = match spec.codec {
-        Codec::Avc => vec![avc_sps(spec), avc_pps(0), avc_pps(spec.pps_id)],
-        Codec::Hevc => vec![hevc_sps(spec), hevc_pps(0), hevc_pps(spec.pps_id)],
+        Codec::Avc => vec![
+            avc_sps(spec, 0),
+            avc_pps(spec, 0),
+            avc_pps(spec, spec.pps_id),
+        ],
+        Codec::Hevc => vec![
+            hevc_sps(spec, 0),
+            hevc_pps(spec, 0),
+            hevc_pps(spec, spec.pps_id),
+        ],
     };
     for number in 0..spec.frames {
-        let place = number % 12;
+        let place = number % spec.group;
         let key = place == 0;
-        let last = place == 11 || number + 1 == spec.frames;
-        let b_frame = spec.b_frames && !key && place % 2 == 0;
+        let last = place + 1 == spec.group || number + 1 == spec.frames;
+        let b_frame = spec.b_frames && !key && place.is_multiple_of(2);
         let shown = match (spec.b_frames, key) {
             (true, false) if b_frame => place - 1,
             (true, false) if !last => place + 1,
@@ -506,6 +550,17 @@ pub fn make(spec: &Spec) -> Made {
             sync.push(number as u32 + 1);
         }
         let at = start + media.len();
+        if key && spec.spare_set {
+            let half = Spec {
+                width: spec.width / 2,
+                height: spec.height / 2,
+                ..spec.clone()
+            };
+            media.extend(match spec.codec {
+                Codec::Avc => avc_sps(&half, 1),
+                Codec::Hevc => hevc_sps(&half, 1),
+            });
+        }
         if key && spec.sets_inside {
             media.extend([&sets[0][..], &sets[2]].concat());
         }
@@ -516,7 +571,7 @@ pub fn make(spec: &Spec) -> Made {
                 Codec::Hevc => (nal(&[62 << 1, 1], &[7; 20]), nal(&[36 << 1, 1], &[])),
             };
             media.extend(unit);
-            if place == 11 {
+            if place + 1 == spec.group {
                 media.extend(end);
             }
         }
@@ -525,8 +580,8 @@ pub fn make(spec: &Spec) -> Made {
             frame_num += 1;
         }
         video.push((at, start + media.len() - at));
-        if (number + 1) % PER_CHUNK == 0 || number + 1 == spec.frames {
-            let chunk = number / PER_CHUNK;
+        if (number + 1) % spec.per_chunk == 0 || number + 1 == spec.frames {
+            let chunk = number / spec.per_chunk;
             let mut unknown = |media: &mut Vec<u8>, salt: u64| {
                 let here = if spec.other_alone {
                     chunk % 3 == 1
@@ -625,7 +680,7 @@ pub fn make(spec: &Spec) -> Made {
         } else {
             0
         },
-        stbl(entry, &video, PER_CHUNK, times, &extra),
+        stbl(entry, &video, spec.per_chunk, times, &extra),
     );
     match spec.audio {
         Audio::None => {}
@@ -727,4 +782,48 @@ pub fn nested(len: usize) -> Vec<u8> {
         *byte = [0, 0, 0x40, 0, 0x65, *byte | 1][i % 6];
     }
     data
+}
+
+/// H.264 media made to be slow: long rows of picture parameter sets, each
+/// followed by a picture of many tiny slices that need one of them.
+pub fn many_sets(len: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    let sets: Vec<Vec<u8>> = (0..1000).map(|n| avc_pps(&SPEC, 1 + n % 255)).collect();
+    while data.len() < len {
+        data.extend(sets.concat());
+        for address in 0..1000 {
+            let mut b = Bits::default();
+            b.ue(address).ue(5).ue(1).u(4, 1).u(6, 2);
+            b.u(1, 0).u(1, 0).u(1, 0).ue(0).se(3).ue(0).se(0).se(0);
+            b.align(true).u(8, 0x55).u(8, 0x80);
+            data.extend(nal(&[0x41], &b.bytes()));
+        }
+    }
+    data
+}
+
+/// H.264 media, and how many key frames it has. Each has many slices and
+/// comes after a gap that ends in many units which may stand before a
+/// picture.
+pub fn long_looks(spec: &Spec) -> (Vec<u8>, u32) {
+    let first = make(spec);
+    let mut data = first.data[first.video[0].0..][..first.video[0].1].to_vec();
+    let mut key = Vec::new();
+    for address in 0..1900 {
+        let mut b = Bits::default();
+        b.ue(address).ue(7).ue(0).u(spec.frame_num_bits, 0);
+        b.ue(0).u(6, 0).u(2, 0).se(3).ue(0).se(0).se(0).align(true);
+        key.extend(nal(&[0x65], &[&b.bytes()[..], &[0x55; 250]].concat()));
+    }
+    let keys = 6;
+    for _ in 0..keys {
+        // No gap of the reference ends within the last unit.
+        let units = nal(&[9], &[0xF0]).repeat(75);
+        let last = nal(&[6], &[0xAA; 40]);
+        data.extend(noise(1207 - units.len() - last.len(), 3));
+        data.extend([units, last, key.clone()].concat());
+    }
+    // Room for the work.
+    data.resize(data.len() + (4 << 20), 0);
+    (data, keys)
 }

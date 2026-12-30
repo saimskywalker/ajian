@@ -37,11 +37,12 @@ void main() {
       expect(run.exitCode, 0, reason: '${run.stderr}');
     }
 
-    void record(String name, int seconds) => ffmpeg([
-      ...['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30'],
+    void record(String name, int seconds, [String size = '320x240']) => ffmpeg([
+      ...['-f', 'lavfi', '-i', 'testsrc2=size=$size:rate=30'],
       ...['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000'],
       ...['-t', '$seconds', '-c:v', 'libx264', '-preset', 'veryfast'],
-      ...['-pix_fmt', 'yuv420p', '-c:a', 'aac', at(name)],
+      ...['-pix_fmt', 'yuv420p', '-bsf:v', 'dump_extra=freq=keyframe'],
+      ...['-c:a', 'aac', at(name)],
     ]);
     record('good.mp4', 3);
     record('whole.mp4', 5);
@@ -93,6 +94,20 @@ void main() {
         ..sort(),
       ['broken.mp4', 'good.mp4', 'new.mp4', 'whole.mp4'],
     );
+    expect(done.report!.guesses, isNot(contains('settings_disputed')));
     expect(repairer.shown('/a\u200bb'), r'/a\u{200b}b');
+
+    // The start of an older video of another size, left in the middle.
+    record('old.mp4', 5, '640x480');
+    final old = File(at('old.mp4')).readAsBytesSync();
+    final from = String.fromCharCodes(old).indexOf('mdat') + 4;
+    final middle = cut.length ~/ 2;
+    broken.writeAsBytesSync(
+      [...cut]..setRange(middle, middle + 60000, old, from),
+    );
+    final mixed = await repair(at('good.mp4'), at('mixed.mp4'));
+    expect(mixed.phase, RepairPhase.done);
+    expect(mixed.report!.guesses, contains('settings_disputed'));
+    expect(mixed.report!.guesses, isNot(contains('settings_not_confirmed')));
   }, skip: skip);
 }

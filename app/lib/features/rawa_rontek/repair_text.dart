@@ -9,6 +9,7 @@ String guessText(AppLocalizations l, String guess) => switch (guess) {
   'average_frame_rate' => l.rrGuessAverageFrameRate,
   'frame_rate_from_sound' => l.rrGuessFrameRateFromSound,
   'settings_not_confirmed' => l.rrGuessSettingsNotConfirmed,
+  'settings_disputed' => l.rrGuessSettingsDisputed,
   'display_order' => l.rrGuessDisplayOrder,
   'no_keyframe' => l.rrGuessNoKeyframe,
   'rotation' => l.rrGuessRotation,

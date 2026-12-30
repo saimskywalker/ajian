@@ -80,6 +80,10 @@ from. Internal SSDs and snapshots come after version 1.
       compatible license.
 - [ ] Container-guided reassembly when the index survives.
 - [ ] De-interleaving of cameras that record two files at once.
+- [ ] Parameter sets of a recording whose first frame is lost: they are only
+      tried after the reference's, to the end of the file, so frames of H.265
+      can be shown in the wrong order. Trust them again once enough frames
+      agree.
 - [ ] JPEG partial decode.
 - [ ] Benchmark: videos that play to the end, before and after.
 
